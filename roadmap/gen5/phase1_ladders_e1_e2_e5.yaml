@@ -1,0 +1,95 @@
+# Pinpoint-Gen5 Stage 332 Phase 1 Experimental Ladder Configuration
+# Ladders: E1 (3D Calorimeter Desaturation & Neutrino Kinematics),
+#          E2 (3D Silicon Micro-Vertex Tracking, Highland-MCS, MaskFormer Kill Gate & Weak-Decay LCAG/Topographs),
+#          E5-E (Empirical-Bayes 9/9 Student-t(nu=3) Regional PV Pull Closure)
+#
+# Blinding & Data Governance:
+#   - Official Bonn Pinpoint_G4 MC 10085-10088 ONLY (r <= 14).
+#   - ZERO access to Dev-Holdout (r == 15, chmod 444), Cal-A, Cut-B, Confirm, sealed_truth_meta,
+#     MC 10081-10084, or v6_clean_v3.
+
+stage: 332
+phase: "phase1_e1_e2_ladders"
+branch: "feat/stage332-gen5-phase1-ladders"
+seal_audit_guard:
+  enforce: true
+  max_allowed_r_mod20: 14
+  forbidden_tokens: ["Cal-A", "Cut-B", "Confirm", "sealed_truth_meta", "10081", "10082", "10083", "10084", "v6_clean_v3", "dev_holdout"]
+
+caches:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/cache"
+  loader: "analysis.flavour.gen5.fast_csr_loader.open_fast_csr_shard"
+  shards:
+    train: "train80k_ht_csr.npz"
+    dev_screen: "dev_screen_csr.npz"
+    dev_val: "dev_val_csr.npz"
+    legacy_tune8k: "legacy_tune8k_p0_csr.npz"
+  eval_only_r11_sidecars:
+    front30_truth_tracks: "dev_val_front30_truth_tracks.npz"
+    bar_truth_edep: "dev_val_bar_truth_edep.npz"
+
+shared_harness:
+  module: "analysis.flavour.gen5.phase1_multimodal_3d"
+  backbone_class: "Gen5Multimodal3DNet"
+  fusion: "GN3RegisterCrossModalFusion (4 registers + 2-layer Pre-LN MHSA + SwiGLU -> 256d)"
+  head_a:
+    classification: "Menon Logit-Adjusted CE (7-class -> 4-class FP32 marginalization, within-class balanced HT weights)"
+    nsbi_ratios: "5-process symmetric-focus pairwise logistic Bregman loss"
+    charm: "Dedicated W184 charm head (3-way disambiguated Charm AUROCs)"
+    vertex: "Zero-offset Student-t(nu=3) PV/SV with decoupled silicon vs scintillator heads"
+  head_b:
+    class: "SpectralNormNPHead (L <= 2.0, hard stop-grad)"
+    objective: "Dual-band [0.1%, 1%] RU-KL-DRO (lambda_kl=1.50) + frozen full-dataset INFERNO"
+  pv_pull_calibration:
+    class: "EmpiricalBayesPVPullCalibrator"
+    target: "9/9 Student-t(nu=3) regional pulls in [0.85, 1.15] on Dev-Val r==11"
+  scorecard: "analysis.flavour.gen5.eval_scorecard.evaluate_universal_scorecard"
+
+e1_calorimeter_kinematics_ladder:
+  runner: "analysis.flavour.gen5.run_phase1_e1_ladder"
+  module: "analysis.flavour.gen5.calorimeter_desat"
+  output_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase1/e1_ladder_results.json"
+  seeds_deployable: [42, 43]
+  rungs:
+    E1-A: {deployable: true, description: "Legacy unfixed-Z / static_scint_stations / 2048-cap / binary-pixel 3D baseline"}
+    E1-B: {deployable: true, description: "+ P0 dbbdb51 geometry (-10/+16.01 mm Z, causal 54-st, 1st-PE walk, in-bore/non-bore split)"}
+    E1-C: {deployable: true, description: "+ 4,096-cl cap + single-pixel edep_mip (2x MIP conversion tag)"}
+    E1-D: {deployable: true, description: "+ DAMPE 3-ch flank-halo desaturator (E_hat = E_floor*(1 + sat*softplus(f_desat)))"}
+    E1-E: {deployable: true, description: "+ Tungsten e/h compensation + heteroscedastic Cholesky Sigma_pT + scale-invariant NOMAD head"}
+    E1-F: {deployable: false, description: "Diagnostic correlated noise sweep (sigma_pT in {0.5,1.5,3,5,10} GeV + 12% neutral-hadron tail): scalar |pT|+pz only"}
+    E1-G: {deployable: false, description: "Diagnostic identical noise sweep + covariance-whitened NOMAD angles (cos phi_lH, Q_T, chi2_pT)"}
+    E1-H: {deployable: false, description: "Non-deployable neutrino-subtracted exact kinematic oracle ceiling (Full-Target & Front30_obs)"}
+  hard_gates:
+    f_desat_keep_gate: "Keep f_desat (E1-D) iff |err(p_T)| drops >= 10% OR Dev-Val Tau@1% FPR rises >= +0.3 pp; else KILL"
+    nomad_noise_robustness_check: "Quantify E1-G - E1-F at sigma_pT = 3.5 GeV"
+
+e2_silicon_tracking_lcag_ladder:
+  runner: "analysis.flavour.gen5.run_phase1_e2_ladder"
+  modules: ["analysis.flavour.gen5.silicon_tracker", "analysis.flavour.gen5.weak_decay_lcag"]
+  output_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase1/e2_ladder_results.json"
+  seeds_deployable: [42, 43]
+  rungs:
+    E2-A: {deployable: true, description: "Legacy greedy 3-hit tracklets (P0 Z, no dE/dx, no purity gate)"}
+    E2-B: {deployable: true, description: "+ Single-pixel dE/dx (2x MIP gamma->e+e- conversion veto)"}
+    E2-C: {deployable: true, description: "+ Vectorized FISTA/L0 non-negative sparse EM core peeling"}
+    E2-D: {deployable: true, description: "+ GN2 non-exclusive soft 3D tracklets (M_T <= 96) + purity gate + Student-t(nu=3) PV/SV fitter"}
+    E2-E: {deployable: true, description: "+ Directed Highland-MCS Kalman factor graph (1.427 X0 per 5 mm W) + GNC pruner"}
+    E2-F: {deployable: true, description: "Challenger: HEPTv2 LSH + MaskFormer (24 track + 8 conversion queries, Hungarian matching)"}
+    E2-G: {deployable: true, description: "+ Weak-decay-pruned LCAG pairwise ancestry matrix over top-20 purified silicon tracks"}
+    E2-H: {deployable: true, description: "+ Topographs latent parent-kinematics nodes (tau vs D/Ds/Lambda_c vs PV)"}
+    E2-I: {deployable: false, description: "Non-deployable MC-truth pix_dom_tid + weak-decay LCAG oracle ceiling on Dev-Val Front30_obs (8,540 ev)"}
+  hard_gates:
+    maskformer_kill_gate: "KILL MaskFormer (E2-F) unless it beats E2-E by >= +2.0 pp Front30_obs Tau@1% FPR"
+    front30_pv_xy_target_mm: 0.50
+    front30_tau_vs_w184_charm_auroc_target: 0.87
+
+figures:
+  output_dir_eos: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase1/figures"
+  output_dir_brain: "/afs/cern.ch/user/x/xcheng/.gemini/antigravity-cli/brain/12ec4c03-51fe-47ca-961d-9799d0171d9d"
+  dpi: 300
+  language: "English"
+  files:
+    - "fig1_stage332_e1_desat_and_kinematics_ladder.png"
+    - "fig2_stage332_e1_noisy_resolution_nomad_vs_scalar.png"
+    - "fig3_stage332_e2_tracking_purity_and_lcag_ladder.png"
+    - "fig4_stage332_phase1_9x9_pulls_and_pareto_verdicts.png"
