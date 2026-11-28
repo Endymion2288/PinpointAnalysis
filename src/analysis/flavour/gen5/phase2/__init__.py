@@ -1,0 +1,96 @@
+"""Pinpoint-Gen5 Phase 2 (`EC-1 .. EC-6`) Six-Paradigm Falsification Package (Stage 333).
+
+Modules:
+  - `common_phase2.py`: Universal Phase 2 data loader, `Phase2ModelInterface`,
+    anti-collapse primitives (`QKNormMultiheadAttention`, `PreLNResGate*`),
+    `E1-E` warm-start 2-epoch freeze -> `0.15x`-LR co-adaptation (`Delta D5`),
+    Stage-2 observable-stratum-routed `StratumRoutedNPHead` (`Delta D3`),
+    Focal+Menon `LCAG` loss & 1-prong weak summary (`Delta D4`),
+    `(1 + 12/n_r)` sparse-stratum EB PV pull calibrator (`Delta D5`),
+    frozen `EC-1` embedding cache (for `EC-4`), and paired Go/Kill scorecard tools.
+  - `ec1_gn2_kin_np.py`: `EC-1` (`Pinpoint-GN2KinNP`) upgraded monolithic anchor.
+  - `ec2_spconv_lca.py`: `EC-2` (`Pinpoint-SpConvLCA`) 100% zero-Transformer SpConv/Acorn/Recoil-LCAG.
+  - `ec3_condense_hgp.py`: `EC-3` (`Pinpoint-CondenseHGP-Res`) GravNet/OC + QK-Norm HGPflow + Raw Highway.
+  - `ec4_hypothesis_sbi.py`: `EC-4` (`Pinpoint-HypothesisSBI`) Sobol-QMC CARL IWAE on frozen `EC-1` latents.
+  - `ec5_direct_np_nsbi.py`: `EC-5` (`Pinpoint-DirectNP-NSBI`) zero-object QK-Norm PET-LSH-Lip + SALLY.
+  - `ec6_regime_moe.py`: `EC-6` (`Pinpoint-Gen5-RegimeNP`) Top-2 4-regime observable specialist MoE.
+  - `run_phase2_ec_shootout.py`: Unified CLI runner & aggregator.
+"""
+
+from analysis.flavour.gen5.phase2.common_phase2 import (
+    PHASE1_E1_CKPT_TEMPLATE,
+    PHASE2_CKPT_DIR,
+    PHASE2_F30_TAIL_DIM,
+    PHASE2_FIGURES_DIR,
+    PHASE2_LCAG_STATS_DIM,
+    PHASE2_NON_F30_TAIL_DIM,
+    PHASE2_RESULTS_ROOT,
+    PHASE2_ROUTE_DIM,
+    PHASE2_RUNS_DIR,
+    PHASE2_SCHEMES,
+    PHASE2_SCORECARD_JSON,
+    PHASE2_Z_DIM,
+    Phase2CSRLoader,
+    Phase2ModelInterface,
+    Phase2TrainConfig,
+    PreLNResGate1D,
+    PreLNResGate2D,
+    QKNormMultiheadAttention,
+    SparseSafeEmpiricalBayesPVPullCalibrator,
+    StratumRoutedNPHead,
+    attach_nsbi_pred_obs,
+    compare_phase2_models_paired,
+    compute_focal_menon_lcag_loss,
+    evaluate_phase2_go_kill_gates,
+    evaluate_phase2_scorecard,
+    extract_lcag_genealogy_stats,
+    extract_phase2_headline,
+    extract_phase2_meta,
+    fit_stratum_routed_head_b_on_train,
+    infer_phase2_model,
+    load_frozen_ec1_embeddings,
+    load_phase2_shard_context,
+    load_pretrained_e1_cal_encoder,
+    resolve_e1_ckpt_path,
+    save_frozen_ec1_embeddings,
+    train_phase2_scheme,
+)
+
+__all__ = [
+    "PHASE1_E1_CKPT_TEMPLATE",
+    "PHASE2_CKPT_DIR",
+    "PHASE2_F30_TAIL_DIM",
+    "PHASE2_FIGURES_DIR",
+    "PHASE2_LCAG_STATS_DIM",
+    "PHASE2_NON_F30_TAIL_DIM",
+    "PHASE2_RESULTS_ROOT",
+    "PHASE2_ROUTE_DIM",
+    "PHASE2_RUNS_DIR",
+    "PHASE2_SCHEMES",
+    "PHASE2_SCORECARD_JSON",
+    "PHASE2_Z_DIM",
+    "Phase2CSRLoader",
+    "Phase2ModelInterface",
+    "Phase2TrainConfig",
+    "PreLNResGate1D",
+    "PreLNResGate2D",
+    "QKNormMultiheadAttention",
+    "SparseSafeEmpiricalBayesPVPullCalibrator",
+    "StratumRoutedNPHead",
+    "attach_nsbi_pred_obs",
+    "compare_phase2_models_paired",
+    "compute_focal_menon_lcag_loss",
+    "evaluate_phase2_go_kill_gates",
+    "evaluate_phase2_scorecard",
+    "extract_lcag_genealogy_stats",
+    "extract_phase2_headline",
+    "extract_phase2_meta",
+    "fit_stratum_routed_head_b_on_train",
+    "infer_phase2_model",
+    "load_frozen_ec1_embeddings",
+    "load_phase2_shard_context",
+    "load_pretrained_e1_cal_encoder",
+    "resolve_e1_ckpt_path",
+    "save_frozen_ec1_embeddings",
+    "train_phase2_scheme",
+]

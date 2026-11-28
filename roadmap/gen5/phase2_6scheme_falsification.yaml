@@ -1,0 +1,142 @@
+# Pinpoint-Gen5 Stage 333 Phase 2 (`EC-1 .. EC-6`) Six-Paradigm Falsification Configuration
+#
+# Blinding & Data Governance (`Gen5SealAuditGuard`):
+#   - Official Bonn Pinpoint_G4 MC 10085-10088 ONLY (r <= 14).
+#   - ZERO access to Dev-Holdout (r == 15, chmod 444), Cal-A (16..17), Cut-B (18..19), Confirm,
+#     sealed_truth_meta/, MC 10081-10084, or v6_clean_v3.
+
+stage: 333
+phase: "phase2_ec1_ec6_falsification"
+branch: "feat/stage333-gen5-phase2-ec1-ec6"
+base_commit: "99917e1"
+seal_audit_guard:
+  enforce: true
+  max_allowed_r_mod20: 14
+  forbidden_tokens: ["Cal-A", "Cut-B", "Confirm", "sealed_truth_meta", "10081", "10082", "10083", "10084", "v6_clean_v3", "dev_holdout"]
+
+caches:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/cache"
+  loader: "analysis.flavour.gen5.phase2.common_phase2.Phase2CSRLoader"
+  shards:
+    train: "train80k_ht_csr.npz"
+    dev_screen: "dev_screen_csr.npz"
+    dev_val: "dev_val_csr.npz"
+  eval_only_r11_sidecars:
+    front30_truth_tracks: "dev_val_front30_truth_tracks.npz"
+    bar_truth_edep: "dev_val_bar_truth_edep.npz"
+
+phase1_empirical_anchors:
+  e1_e_calorimeter_winner:
+    ckpt_template: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase1/checkpoints/e1_e_s{seed}.pt"
+    full_ba4_pct: 53.52
+    full_tau_at_1pct_fpr_pct: 4.26
+    front30_tau_at_1pct_fpr_pct: 4.07
+    front30_tau_vs_w184_charm_auroc: 0.6966
+    front30_pv_xy_median_mm: 0.731
+  e2_g_silicon_lcag_winner:
+    ckpt: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase1/checkpoints/best_e2_e2_g.pt"
+    full_ba4_pct: 54.53
+    front30_ba4_pct: 61.65
+    front30_tau_at_1pct_fpr_pct: 4.30
+    front30_tau_vs_w184_charm_auroc: 0.7684
+    front30_pv_xy_median_mm: 0.293
+    gated_purity_strict_pct: 91.0
+  e2_i_silicon_oracle_ceiling:
+    front30_ba4_pct: 87.68
+    front30_tau_at_1pct_fpr_pct: 54.77
+    front30_tau_vs_w184_charm_auroc: 0.8211
+  phase1_hard_verdicts:
+    maskformer_e2_f: "KILL_MASKFORMER (-0.94 pp vs >= +2.0 pp gate; EC-3 pivoted to GravNet/OC + HGPflow)"
+    topographs_e2_h: "DROP_TOPOGRAPHS (-0.0458 F30 Charm & violates EC-2 zero-Transformer rule)"
+
+shared_phase2_contract:
+  module: "analysis.flavour.gen5.phase2.common_phase2"
+  interface_class: "Phase2ModelInterface"
+  stage1_training:
+    epochs: 16
+    optimizer: "AdamW"
+    lr: 1.5e-3
+    weight_decay: 2.0e-4
+    cal_warmup_epochs: 2
+    cal_lr_mult: 0.15
+    f30_aux_weight: 0.40
+    grad_cap_ratio: 0.50
+    grad_cap_every: 8
+    sv_coord_scale_mm: 10.0
+  stage2_calibration:
+    head_b_class: "StratumRoutedNPHead"
+    front30_tail_dim: 551
+    non_front30_tail_dim: 272
+    max_lipschitz: 2.0
+    lambda_kl: 1.50
+    lambda_inferno: 0.08
+    pv_pull_calibrator: "SparseSafeEmpiricalBayesPVPullCalibrator"
+    sparse_n_threshold: 500
+    sparse_margin_k: 12.0
+  preflight_health_gate: "tests/test_gen5_phase2_health.py"
+
+schemes:
+  EC-1:
+    name: "Pinpoint-GN2KinNP"
+    module: "analysis.flavour.gen5.phase2.ec1_gn2_kin_np"
+    factory: "build_ec1_model"
+    seeds: [42, 43]
+    batch_size: 128
+    backend_tier: "tier1_mig_12347g"
+    go_gate: "Beat E1-E by >= +0.5 pp Full Tau@1% AND >= +2.5 pp Front30 Tau@1%; Full BA4 >= 54.5%, F30 Charm >= 0.75, PV XY <= 0.50 mm, 9/9 pulls"
+    kill_condition: "Halt Phase 2 and audit silicon-calorimeter fusion if fails to beat E1-E by >= +0.5 pp Full or >= +2.5 pp F30"
+  EC-2:
+    name: "Pinpoint-SpConvLCA"
+    module: "analysis.flavour.gen5.phase2.ec2_spconv_lca"
+    factory: "build_ec2_model"
+    seeds: [42, 43]
+    batch_size: 128
+    zero_transformer_required: true
+    backend_tier: "tier1_mig_12347g"
+    go_gate: "F30 Charm >= EC-1 + 0.025 (DeLong p < 0.05) OR within 0.5 pp Full Tau@1% at <= 0.75x VRAM + PV XY <= 0.35 mm, 9/9 pulls"
+    kill_condition: "Keep as zero-Transformer backup or graft Acorn+Recoil-LCAG into EC-6 Expert E1 if wins on Front30 alone"
+  EC-3:
+    name: "Pinpoint-CondenseHGP-Res"
+    module: "analysis.flavour.gen5.phase2.ec3_condense_hgp"
+    factory: "build_ec3_model"
+    seeds: [42, 43]
+    batch_size: 96
+    backend_tier: "kubeflow_a100_40gb"
+    go_gate: "Beat BOTH EC-1 & EC-2 by >= +1.5 pp F30 Tau@1% OR >= +1.0 pp Full Tau@1% (p < 0.01), with z_hybrid > z_raw_only"
+    kill_condition: "HARD KILL explicit panoptic PF deconvolution permanently if gain < +1.0 pp F30 AND < +0.6 pp Full OR OC purity < 55%"
+  EC-4:
+    name: "Pinpoint-HypothesisSBI"
+    module: "analysis.flavour.gen5.phase2.ec4_hypothesis_sbi"
+    factory: "build_ec4_model"
+    seeds: [42]
+    batch_size: 512
+    frozen_ec1_probe: true
+    backend_tier: "local_or_tier1"
+    go_gate: "Beat identical-backbone EC-1 s42 by >= +1.0 pp Full Tau@1% (p < 0.005), median IWAE ESS >= 6/32, Hermans coverage error < 5%"
+    kill_condition: "HARD KILL latent marginalization immediately if ESS < 6/32 OR delta Full Tau@1% < +1.0 pp"
+  EC-5:
+    name: "Pinpoint-DirectNP-NSBI"
+    module: "analysis.flavour.gen5.phase2.ec5_direct_np_nsbi"
+    factory: "build_ec5_model"
+    seeds: [42, 43]
+    batch_size: 64
+    include_bar_csr: true
+    backend_tier: "kubeflow_a100_40gb"
+    go_gate: "Beat EC-1 by >= +1.0 pp ScintOnly Tau@1% OR >= +0.8 pp Full Tau@0.1% OR >= +10% Dev-Val Z0_sys, passing 5/5 ATLAS NSBI gates"
+    kill_condition: "Drop raw PET-LSH trunk and salvage SALLY + 5-proc CARL + INFERNO if fails to beat EC-1 on ScintOnly_obs"
+  EC-6:
+    name: "Pinpoint-Gen5-RegimeNP"
+    module: "analysis.flavour.gen5.phase2.ec6_regime_moe"
+    factory: "build_ec6_model"
+    seeds: [42, 43]
+    batch_size: 128
+    backend_tier: "tier1_mig_12347g"
+    go_gate: "Beat EC-1 by >= +2.0 pp F30 Tau@1% AND >= +0.8 pp Full Tau@1% (p < 0.01), F30 Charm >= 0.80, PV XY <= 0.32 mm, 9/9 pulls"
+    kill_condition: "Collapse MoE experts to single best backbone while retaining StratumRoutedNPHead & 4-regime NSBI if EC-6 - EC-1 < +1.5 pp F30"
+
+outputs:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase2"
+  runs_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase2/runs"
+  checkpoints_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase2/checkpoints"
+  figures_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase2/figures"
+  scorecard_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase2/phase2_6scheme_scorecard.json"
