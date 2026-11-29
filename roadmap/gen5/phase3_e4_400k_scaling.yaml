@@ -1,0 +1,152 @@
+# Pinpoint-Gen5 Stage 334 Phase 3 (`E4` `400k` Hard-Negative Scaling & Unified Architecture)
+#
+# Blinding & Data Governance (`Gen5SealAuditGuard`):
+#   - Official Bonn Pinpoint_G4 MC 10085-10088 ONLY (r <= 14; Dev-Train mining strictly r in 0..9).
+#   - ZERO access to Dev-Holdout (r == 15, chmod 444), Cal-A (16..17), Cut-B (18..19), Confirm,
+#     sealed_truth_meta/, MC 10081-10084, or v6_clean_v3.
+
+stage: 334
+phase: "phase3_e4_400k_unified_scaling"
+branch: "feat/stage334-gen5-phase3-e4-unified"
+base_commit: "8f9dfc4"
+seal_audit_guard:
+  enforce: true
+  max_allowed_r_mod20: 14
+  train_mining_max_r_mod20: 9
+  forbidden_tokens: ["Cal-A", "Cut-B", "Confirm", "sealed_truth_meta", "10081", "10082", "10083", "10084", "v6_clean_v3", "dev_holdout"]
+
+caches:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/cache"
+  dev_train_index_parquet: "dev_train_index.parquet"
+  parquet_engine: "polars==0.18.13"  # C6: pyarrow lacks zstd; use polars .read_parquet / .groupby
+  pass1_scores_parquet: "pass1_dev_train_scores.parquet"
+  shards:
+    train80k: "train80k_ht_csr.npz"
+    train400k: "train400k_ht_csr.npz"
+    dev_screen: "dev_screen_csr.npz"
+    dev_val: "dev_val_csr.npz"
+  train400k_manifest: "train400k_ht_manifest.json"
+  population_non_empty_r0_9: 2547939
+
+engineering_corrections:
+  C1_mc_flux_target_density: "u_c(x) = pi_c(x), ht_weight = 1/pi_i, sum == 2,547,939.0 (rel_err < 1e-4)"
+  C2_observable_per_regime_cutoffs: "Pass-1 tau_r^(5%), tau_r^(15%) strictly per reg in {2, 3} across all bg; Gate-A == 0.0 on rn_log_u7"
+  C3_3stratum_head_b_and_symmetric_eb: "StratumRoutedNPHeadV3 (Front30 / Scint+Interm / InBore) + SymmetricSparseSafeEBPVPullCalibrator ([0.94, 1.06] * raw_q68)"
+  C4_bayes_calibrated_lcag: "lcag_logits + 0.35 * log_pi before F.softmax in extract_lcag_genealogy_stats_v3 (24d)"
+  C5_gpu_requirements: "CUDACapability >= 7.5 || H100 MIG [12347]g (strictly exclude V100 sm_70); unset PYTORCH_CUDA_ALLOC_CONF"
+  C6_polars_io: "Exclusively polars.read_parquet / write_parquet with polars 0.18.13 .groupby()"
+  C7_ram_and_zero_disk_200k: "mmap_mode='r' FastCSRShard (drop redundant bar_flanks -> ~5.2 GB EOS); 14.5 GB RAM + 25 GB scratch disk for GPU jobs (matches MIG 1g.12gb + A100/H100), 32 GB for E4-0 Pass-2 CPU; E4-B 200k via in-memory subsetting (0 GB extra EOS)"
+
+phase3_shared_contract:
+  module: "analysis.flavour.gen5.phase3.rn_la_and_stage2"
+  model_module: "analysis.flavour.gen5.phase3.unified_spconv_moe_pvsi"
+  miner_module: "analysis.flavour.gen5.phase3.mine_train400k_ht"
+  runner_module: "analysis.flavour.gen5.phase3.run_phase3_e4_scaling"
+  preflight_test: "tests/test_gen5_phase3_scaling.py"
+  stage1_defaults:
+    epochs: 16
+    batch_size: 128
+    lr: 1.5e-3
+    weight_decay: 2.0e-4
+    cal_warmup_epochs: 2
+    cal_lr_mult: 0.15
+    f30_aux_weight: 0.40
+    stream_aux_weight: 0.15
+    grad_cap_ratio: 0.50
+    grad_cap_every: 8
+  stage2_defaults:
+    head_b_class: "StratumRoutedNPHeadV3"
+    f30_tail_dim: 562
+    scint_tail_dim: 275
+    inbore_tail_dim: 275
+    max_lipschitz: 2.0
+    lambda_kl: 1.50
+    lambda_inferno: 0.08
+    pv_pull_calibrator: "SymmetricSparseSafeEBPVPullCalibrator"
+
+train400k_strata_targets:
+  S1_front30_obs: {n_pool: 86112, pi_400k: 1.0, n_400k: 86112, n_200k: 86112}
+  S2_interm150_obs: {n_pool: 2088, pi_400k: 1.0, n_400k: 2088, n_200k: 2088}
+  S3a_scintonly_tau: {n_pool: 188998, pi_400k: 0.5, n_400k: 94499, n_200k: 33884}
+  S3b_inbore_tau: {n_pool: 34535, pi_400k: 0.5, n_400k: 17268, n_200k: 6192}
+  S4a_nonsi_top5_bg: {n_pool: 111811, pi_400k: 1.0, n_400k: 111811, n_200k: 40091}
+  S4b_nonsi_mid10_bg: {n_pool: 223620, pi_400k: 0.2, n_400k: 44724, n_200k: 16036}
+  S4c_nonsi_bulk85_bg: {n_pool: 1900775, pi_400k: 0.022884, n_400k: 43498, n_200k: 15597}
+  total: {n_pool: 2547939, n_400k: 400000, n_200k: 200000}
+
+rungs:
+  E4-0:
+    wave: 0
+    role: "Streaming Two-Pass 2.55M -> 400k HT Miner (frozen 0.5*EC-2_s42 + 0.5*EC-6_s42)"
+    pass1_shards: 4
+    pass1_resources: {gpus: 1, cpus: 6, memory_mb: 14500, disk_gb: 25}
+    pass2_resources: {gpus: 0, cpus: 16, memory_mb: 32768, disk_gb: 30}
+    gate: "seal_violations == 0, Gate-A == 0.0, HT rel_err < 1e-4 globally & per class, 86,112 F30, 111,811 Top-5% bg"
+  E4-A:
+    wave: 0
+    model: "PinpointGen5UnifiedNet"
+    factory: "build_unified_model"
+    pool: "train80k"
+    weight_mode: "phase2_bal_ht"
+    stage2_use_ht: true
+    seeds: [42, 43]
+    resources: {gpus: 1, cpus: 4, memory_mb: 14500, disk_gb: 25}
+    gate: "Pure Architecture Gate: F30 T@1% >= 11.0%, F30 Charm >= 0.785, Full T@1% >= 7.85%, Z0_sys >= 40.5, 9/9 pulls; prune Stream B if F30 gain vs EC-2 < +1.5 pp"
+  E4-B:
+    wave: 1
+    model: "PinpointGen5UnifiedNet"
+    factory: "build_unified_model"
+    pool: "train400k_inmemory_200k"
+    weight_mode: "rn_la"
+    stage2_use_ht: true
+    seeds: [42, 43]
+    resources: {gpus: 1, cpus: 4, memory_mb: 14500, disk_gb: 25}
+    gate: "Establishes 80k -> 200k scaling slope (0 GB extra EOS)"
+  E4-C:
+    wave: 1
+    model: "PinpointGen5UnifiedNet"
+    factory: "build_unified_model"
+    pool: "train400k"
+    weight_mode: "scalar_ht"
+    stage2_use_ht: true
+    seeds: [42]
+    resources: {gpus: 1, cpus: 4, memory_mb: 14500, disk_gb: 25}
+    gate: "Paired control vs E4-E s42 measuring RN-LA - Scalar_wHT gain in Tau@1%, Tau@0.1%, ECE"
+  E4-D:
+    wave: 1
+    model: "PinpointGen5UnifiedNet"
+    factory: "build_unified_model"
+    pool: "train400k"
+    weight_mode: "naive_unweighted"
+    stage2_use_ht: false
+    seeds: [42]
+    resources: {gpus: 1, cpus: 4, memory_mb: 14500, disk_gb: 25}
+    gate: "Mandatory negative control confirming severe prior shift / calibration failure without RN-LA or HT"
+  E4-E:
+    wave: 1
+    model: "PinpointGen5UnifiedNet"
+    factory: "build_unified_model"
+    pool: "train400k"
+    weight_mode: "rn_la"
+    stage2_use_ht: true
+    seeds: [42, 43, 44]
+    resources: {gpus: 1, cpus: 4, memory_mb: 14500, disk_gb: 25}
+    gate: "Flagship Exit Gate: E4-E - E4-A >= +2.0 pp Full T@1% (>= 9.8%) & >= +0.8 pp Full T@0.1% (>= 2.8%), F30 T@1% >= 15.0%, F30 Charm >= 0.805, PV XY <= 0.21 mm, 9/9 pulls (3/3), 5/5 ATLAS gates, Z0_sys >= 45.0"
+  E4-F:
+    wave: 1
+    model: "SpConvLCARawPETNet"
+    factory: "build_e4f_zero_mha_model"
+    zero_mha_required: true
+    pool: "train400k"
+    weight_mode: "rn_la"
+    stage2_use_ht: true
+    seeds: [42, 43]
+    resources: {gpus: 1, cpus: 4, memory_mb: 14500, disk_gb: 25}
+    gate: "100% Zero-Transformer backup + heterogeneous ensemble partner (pivot to 200k if E4-E - E4-B < +0.30 pp Full T@0.1%)"
+
+outputs:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase3"
+  runs_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase3/runs"
+  checkpoints_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase3/checkpoints"
+  figures_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase3/figures"
+  scorecard_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase3/phase3_e4_scaling_scorecard.json"
