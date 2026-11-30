@@ -1,0 +1,220 @@
+# Pinpoint-Gen5 Stage 335 Phase 4 (Steps 4A + 4B + 4C):
+# Full 5/5 ATLAS NSBI Closure, 5-Systematic Stress Audit, 5+2 Ensemble + 800k/0B Saturation Gate,
+# and Cryptographic Pre-Holdout Freeze Manifest.
+#
+# MANDATORY BLINDING & STOP-AT-4C CONTRACT (`Gen5SealAuditGuard(allow_untouched_holdout=False)`):
+#   - Official Bonn Pinpoint_G4 MC 10085-10088 ONLY (`r <= 14`; training/mining strictly `r in 0..9`,
+#     `dev_screen r == 10`, `dev_val r == 11`).
+#   - ZERO reads/touches/stats of `Dev-Holdout (r == 15, chmod 444)`, `Cal-A (16..17)`,
+#     `Cut-B (18..19)`, `Confirm`, `sealed_truth_meta/`, `MC 10081-10084`, or `v6_clean_v3`.
+#   - Step 4D (`r == 15` one-shot confirmation) is STRICTLY FORBIDDEN until explicit human sign-off
+#     on `phase4_pre_holdout_freeze_manifest.json`.
+
+stage: 335
+phase: "phase4_nsbi_closure_5syst_ensemble_freeze"
+branch: "feat/stage335-gen5-phase4-nsbi-ensemble"
+base_commit: "06bfc3b"
+stop_at_step: "4C_pre_holdout_freeze"
+
+seal_audit_guard:
+  enforce: true
+  allow_untouched_holdout: false
+  max_allowed_r_mod20: 14
+  train_mining_max_r_mod20: 9
+  dev_screen_r_mod20: 10
+  dev_val_r_mod20: 11
+  forbidden_tokens:
+    - "Cal-A"
+    - "Cut-B"
+    - "Confirm"
+    - "sealed_truth_meta"
+    - "10081"
+    - "10082"
+    - "10083"
+    - "10084"
+    - "v6_clean_v3"
+    - "dev_holdout"
+
+caches:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/cache"
+  parquet_engine: "polars==0.18.13"  # Exclusively polars.read_parquet / write_parquet / .groupby()
+  pass1_scores_parquet: "pass1_dev_train_scores.parquet"
+  shards:
+    train400k: "train400k_ht_csr.npz"
+    train800k: "train800k_ht_csr.npz"
+    dev_screen: "dev_screen_csr.npz"
+    dev_val: "dev_val_csr.npz"
+  train800k_manifest: "train800k_ht_manifest.json"
+  population_non_empty_r0_9: 2547939
+  train800k_eos_max_gib: 9.5
+
+shared_contracts:
+  nsbi_module: "analysis.flavour.gen5.phase4.nsbi_spline_and_sally"
+  stress_module: "analysis.flavour.gen5.phase4.systematics_stress_audit"
+  pretrain_module: "analysis.flavour.gen5.phase4.phase0b_relational_pretrain"
+  runner_module: "analysis.flavour.gen5.phase4.mine_train800k_and_run_p4"
+  plotter_module: "analysis.flavour.gen5.phase4.plot_phase4_nsbi_and_freeze"
+  preflight_test: "tests/test_gen5_phase4_nsbi_and_stress.py"
+  legacy_nsbi_atlas_untouched: true
+
+nsbi_calibration_and_sally:
+  calibrator_class: "MonotoneISplineCARLCalibrator"
+  n_basis: 8
+  knot_quantiles: [0.005, 0.995]
+  balanced_5050_knots: true
+  squasher: "softclip"
+  softclip_beta: 3.0
+  g_min_cap: 3.5
+  g_max_cap: 6.0
+  top1_factor: 0.020
+  max_top1_share: 0.025
+  reg_c: 1.0e-3
+  obs_tilt_kliep_weight: 0.5
+  obs_tilt_reg_phi: 2.0e-2
+  obs_tilt_quantiles:
+    s_np: [0.02, 0.34, 0.66, 0.98]
+    log1p_scint_pe: [0.02, 0.34, 0.66, 0.98]
+    pi0_em_frac: [0.02, 0.50, 0.98]
+  brentq_inside_squasher: true
+  squasher_inside_lbfgs: true
+  sally_class: "PostHocSallyRegressor"
+  phase4_syst_names:
+    - "escale_birks"
+    - "pix_dark_diff"
+    - "w184_charm_frag"
+    - "tau_pol_va"
+    - "flux_nc_tail"
+  sally_ridge_alpha: 10.0
+  sally_clf_C: 0.05
+  sally_clip_abs: 1.5
+  sally_one_sided_systs: ["pix_dark_diff"]
+  blender_class: "RegimeSimplexBlender"
+  blender_alpha_grid_step: 0.05
+  blender_interm150_pool_min_tau: 25
+  dual_z0_modes:
+    primary:
+      name: "physical_2t_hllhc_mc8588_exact"
+      s_tau_target: 40.0
+      b_tot_target: 13300.0
+      share_mode: "mc8588_exact"
+    secondary_sensitivity:
+      name: "physical_2t_hllhc_stage330_fiducial"
+      s_tau_target: 40.0
+      b_tot_target: 13300.0
+      share_mode: "stage330_fiducial"
+    continuity_reference:
+      name: "dev_val_mc_yield"
+      n_sig_val: 22998
+      n_bkg_val: 229669
+  atlas_5_gates_targets:
+    gate1_max_abs_slope_err_max: 0.05
+    gate1_target: 0.03
+    gate2_mean_chi2_ndof_max: 1.30
+    gate2_target: 1.25
+    gate3_all5_mean_chi2_ndof_max: 1.30
+    gate3_target: 1.25
+    gate4_mseed_z0_cv_pct_max: 5.0
+    gate4_target: 4.0
+    gate5_unbinned_ge_binned_tol: 0.02
+    all_5_available_required: true
+  frequentist_closure:
+    wilks_null_toys: 2000
+    hermans_sbc_draws: 500
+    hermans_max_abs_err_max: 0.035
+    hermans_mean_abs_err_max: 0.025
+    mp_context: "spawn"
+
+systematics_stress_suite_dbbdb51_to_48a9e3d:
+  hit_perturb_events: 24000  # 100% of 8,540 Front30_obs + 15,460 stratified ScintOnly/InBore/Interm150
+  escale_birks:
+    escale_sigma: 0.05
+    sipm_sat_cap_pe: 14400.0
+    bar_min_pe: 3.0
+    birks_kB_mm_per_mev: 0.126
+    pe_per_mev_shift: "380 -> 103"
+  pix_dark_diff:
+    dark_rate_per_pixel: 1.0e-5
+    n_planes: 15
+    diffusion_split_frac_nom: 0.25
+    diffusion_split_frac_plus1: 0.35
+    diffusion_sigma_um: 3.0
+    max_false_front30_routing_rate: 1.0e-6
+    min_delta_f30_ba4_pp: -0.8
+  w184_charm_frag:
+    rate_shift: 0.25
+    frag_tilt_sigma: 0.20
+  tau_pol_va:
+    transition: "dbbdb51 pol(0) -> 48a9e3d SM V-A"
+    analyzing_powers: {tau_e: -0.3333333333, tau_mu: -0.3333333333, tau_had: 0.45}
+    mean_weight_tol: 1.0e-9
+  flux_nc_tail:
+    flux_rate_shift: 0.10
+    flux_spectral_tilt: 0.12
+    nc_rate_shift: 0.30
+    nc_tail_tilt: 0.25
+
+train800k_ht_strata:
+  target_n: 800000
+  seed: 2026335
+  tau_non_si_frac: 1.0
+  mid10_bg_frac: 1.0
+  S1_front30_obs: {n_pool: 86112, pi: 1.0, n_800k: 86112}
+  S2_interm150_obs: {n_pool: 2088, pi: 1.0, n_800k: 2088}
+  S3a_scintonly_tau: {n_pool: 188998, pi: 1.0, n_800k: 188998}
+  S3b_inbore_tau: {n_pool: 34535, pi: 1.0, n_800k: 34535}
+  S4a_top5_bg: {n_pool: 111811, pi: 1.0, n_800k: 111811}
+  S4b_mid10_bg: {n_pool: 223620, pi: 1.0, n_800k: 223620}
+  S4c_bulk85_bg: {n_pool: 1900775, pi: 0.080407, n_800k: 152836, max_ht_weight: 12.44}
+  kish_neff_800k: 267308.4
+
+steps_and_jobs:
+  step4a_closure:
+    description: "Zero-training Step 4A NSBI 5/5 + 5-syst stress closure on existing E4-E(s42..44) + E4-F(s42,43)"
+    models_e4e: ["e4_e_s42", "e4_e_s43", "e4_e_s44"]
+    models_e4f: ["e4_f_s42", "e4_f_s43"]
+    resources: {gpus: 1, cpus: 12, memory_mb: 24576, cuda_cap_min: 7.5}
+    gate: "ALL 5/5 ATLAS gates available & PASS, Hermans < 3%, PixDark false F30 < 1e-6"
+  step4b_mine_800k:
+    description: "CPU HT selection + extraction of train800k_ht_csr.npz (<= 9.5 GiB) reusing Pass-1 parquet"
+    schedd_preference: "bigbird20.cern.ch"
+    resources: {gpus: 0, cpus: 16, memory_mb: 49152, disk_gb: 45, job_flavour: "workday"}
+  step4b_e4e_seeds_45_46:
+    description: "2 additional E4-E 400k RN-LA seeds (s45, s46) completing 5+2 ensemble"
+    seeds: [45, 46]
+    hyperparams: {epochs: 10, cal_warmup_epochs: 1, batch_size: 128, lr: 1.5e-3, weight_mode: "rn_la"}
+    resources: {gpus: 1, cpus: 4, memory_mb: 20480, disk_gb: 30, cuda_cap_min: 8.0, job_flavour: "testmatch"}
+    kubeflow_fallback: {gpu: "A100_solo", active_deadline_seconds: 28800}
+  step4b_e4g_800k_probe:
+    description: "800k RN-LA scaling saturation probe (E4-G s42)"
+    seeds: [42]
+    hyperparams: {epochs: 8, cal_warmup_epochs: 1, batch_size: 128, lr: 1.5e-3, weight_mode: "rn_la"}
+    resources: {gpus: 1, cpus: 4, memory_mb: 32768, disk_gb: 45, cuda_cap_min: 8.0, disallow_mig_1g: true, job_flavour: "testmatch"}
+    kubeflow_fallback: {gpu: "A100_solo", active_deadline_seconds: 43200}
+  step4b_e5_0b_pretrain_probe:
+    description: "Phase 0B simulation-relational pretrain (6 ep) -> 10 ep RN-LA fine-tune (E5-0B s42)"
+    seeds: [42]
+    pretrain_hyperparams: {epochs: 6, batch_size: 128, lr: 1.5e-3, cal_warmup_epochs: 1, infonce_temp: 0.15, infonce_weight: 0.15}
+    finetune_hyperparams: {epochs: 10, batch_size: 128, lr: 1.0e-3, cal_warmup_epochs: 1, weight_mode: "rn_la"}
+    resources: {gpus: 1, cpus: 4, memory_mb: 24576, disk_gb: 30, cuda_cap_min: 8.0, job_flavour: "testmatch"}
+  step4c_saturation_gate_and_freeze:
+    upgrade_delta_full_t1_pp_min: 0.60
+    upgrade_mcnemar_p_max: 0.005
+    default_verdict_if_not_met: "LOCK_400K_5PLUS2_ENSEMBLE"
+    exit_targets:
+      full_t1_pct_min: 15.5
+      full_t01_pct_min: 5.4
+      f30_t1_pct_min: 23.3
+      f30_charm_auc_min: 0.855
+      pv_pulls_9_of_9: true
+      atlas_5_of_5_gates: true
+      seal_violations: 0
+
+outputs:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4"
+  runs_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4/runs"
+  logs_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4/logs"
+  checkpoints_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4/checkpoints"
+  figures_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4/figures"
+  step4a_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4/phase4_step4a_closure.json"
+  freeze_manifest_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase4/phase4_pre_holdout_freeze_manifest.json"
+  condor_dir: "~/condor/Pinpoint/stage335_phase4"
