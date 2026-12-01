@@ -1,0 +1,227 @@
+# Pinpoint-Gen5 Stage 336 Phase 5:
+# 800k 3-Family SWA Ensemble + Mathematically Exact 5/5 ATLAS NSBI Closure
+# & Cryptographic Pre-Holdout Freeze Manifest.
+#
+# MANDATORY BLINDING & STOP-BEFORE-HOLDOUT CONTRACT (`Gen5SealAuditGuard(allow_untouched_holdout=False)`):
+#   - Official Bonn Pinpoint_G4 MC 10085-10088 ONLY (`r <= 14`; training strictly `r in 0..9`,
+#     `dev_screen r == 10`, `dev_val r == 11`).
+#   - ZERO reads/touches/stats of `Dev-Holdout (r == 15, chmod 444)`, `Cal-A (16..17)`,
+#     `Cut-B (18..19)`, `Confirm`, `sealed_truth_meta/`, `MC 10081-10084`, or `v6_clean_v3`.
+#   - ZERO edits to frozen Stage 331-335 files (`phase1..phase4`, `nsbi_atlas.py`, `seal_and_splits.py`).
+
+stage: 336
+phase: "phase5_800k_3family_swa_full_atlas_closure"
+branch: "feat/stage336-gen5-phase5-800k-closure"
+base_commit: "2d92722"
+stop_before_holdout: true
+
+seal_audit_guard:
+  enforce: true
+  allow_untouched_holdout: false
+  max_allowed_r_mod20: 14
+  train_max_r_mod20: 9
+  dev_screen_r_mod20: 10
+  dev_val_r_mod20: 11
+  forbidden_tokens:
+    - "Cal-A"
+    - "Cut-B"
+    - "Confirm"
+    - "sealed_truth_meta"
+    - "10081"
+    - "10082"
+    - "10083"
+    - "10084"
+    - "v6_clean_v3"
+    - "dev_holdout"
+
+caches:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/cache"
+  shards:
+    train800k: "train800k_ht_csr.npz"  # 8.337 GiB compressed / 12.982 GiB uncompressed; 100% tau + F30 + I150 + Top-15% bg
+    dev_screen: "dev_screen_csr.npz"
+    dev_val: "dev_val_csr.npz"
+  train800k_kish_neff: 267308.4
+
+shared_contracts:
+  nsbi_closure_module: "analysis.flavour.gen5.phase5.nsbi_phase5_closure"
+  models_module: "analysis.flavour.gen5.phase5.models_phase5"
+  trainer_module: "analysis.flavour.gen5.phase5.train_phase5_800k"
+  unit_tests: "tests/test_gen5_phase5_closure_and_models.py"
+  frozen_stage331_335_untouched: true
+
+nsbi_phase5_closure:
+  calibrator_class: "FusedRegimeISplineCARLCalibrator"
+  decouple_gate2_and_lr_cap: false  # STRICTLY FORBIDDEN: identical g_cal_va enters Gate 1, Gate 2, NSBI, Wilks, Hermans
+  sufficient_stat_fusion:
+    regime_groups: ["Si (reg in {0,1})", "NonSi (reg in {2,3})"]
+    alpha_min: 0.10
+    beta_min: 0.00
+    fit_split: "dev_screen"
+  unified_softclip_ispline:
+    n_basis: 10
+    balanced_5050_knots: true
+    g_min_cap: 3.5
+    g_max_cap: 6.25  # Locked Goldilocks Pareto winner (#489): G2 adj 1.181 PASS, G4 2t CV 4.18% PASS
+    top1_factor: 0.025
+    max_top1_share: 0.025
+    softclip_beta: 3.0
+    kliep_weight: 0.50
+    reg_phi: 1.0e-2
+    obs_tilt_n_basis: 12
+    brentq_martingale_tol: 1.0e-9
+  morphing_class: "AsymmetricQuadraticMorphingRegressor"
+  morphing_spec:
+    smooth_cubic_spline_observables: ["s_np", "log1p_scint_pe", "pi0_em_frac"]
+    exclude_discrete_bar_counts: true
+    reweight_systs: ["w184_charm_frag", "tau_pol_va", "flux_nc_tail"]
+    hit_perturb_systs: ["escale_birks", "pix_dark_diff"]
+    one_sided_systs: ["pix_dark_diff"]
+    clip_abs_reweight: 3.0
+    clip_abs_hit_perturb: 2.5
+    brentq_norm_tol: 1.0e-9
+  engine_class: "WhitenedQuadraticNSBIEngine"
+  solver:
+    method: "L-BFGS-B"
+    maxiter: 400
+    maxcor: 20
+    ftol: 1.0e-12
+    gtol: 1.0e-6
+    require_100pct_converged: true
+    asimov_grad_inf_norm_max: 1.0e-9
+    asimov_mu_hat_abs_err_max: 1.0e-4
+  frequentist_closure:
+    wilks_null_toys: 2000
+    wilks_converged_min: 0.99
+    wilks_ks_p_min: 0.01
+    hermans_sbc_draws: 1000  # Bumped 500->1000 (#496/#497) after diagonal Fisher preconditioning; SE@0.5: 2.24%->1.58%
+    hermans_mu_range: [0.3, 2.5]
+    hermans_max_abs_err_max: 0.035
+    hermans_mean_abs_err_max: 0.025
+    report_ccgv_t_tilde: true
+  dual_z0_modes:
+    primary:
+      name: "physical_2t_hllhc_mc8588_exact"
+      s_tau_target: 40.0
+      b_tot_target: 13300.0
+      target_z0_min: 0.90
+      target_z0_max_honest: 1.40
+    secondary_sensitivity:
+      name: "physical_2t_hllhc_stage330_fiducial"
+      s_tau_target: 40.0
+      b_tot_target: 13300.0
+    continuity_reference:
+      name: "dev_val_mc_yield"
+
+three_family_800k_models:
+  swa_helper_class: "LastKEpochSWAHelper"
+  swa_last_k: 3  # Uniform average of epochs {6, 7, 8} BEFORE Stage-2 & EB PV calibration (0 BatchNorm)
+  families:
+    family1_e5_unified_swa:
+      model_class: "PinpointGen5UnifiedNet"
+      scheme_id: "E5-Unified-SWA"
+      approx_params_m: 7.78
+      attention_modules: 0
+      train_split: "train800k"
+      epochs: 8
+      cal_warmup_epochs: 1
+      batch_size: 128
+      lr: 1.5e-3
+      weight_mode: "rn_la"
+      anchor_seeds_existing: ["e4_g_s42", "e4_g_s43"]
+      new_swa_seeds: [44, 45]
+    family2_e5_attnreg_birksdr_swa:
+      model_class: "E5AttnRegTwinNet"
+      scheme_id: "E5-AttnRegTwin-BirksDR"
+      approx_params_m: 8.20
+      fusion_module: "QKNormGN3RegisterFusion"
+      n_registers: 4
+      max_attn_logit_scale: 15.0
+      online_birks_dr_prob: 0.25  # Train-only mild physical +/-5% E-scale, Birks [0,0.25], PixDark 1e-5 + diff [0,0.35]; 0% at eval
+      train_split: "train800k"
+      epochs: 8
+      cal_warmup_epochs: 1
+      batch_size: 128
+      lr: 1.5e-3
+      weight_mode: "rn_la"
+      seeds: [42, 43]
+    family3_e5_zeromha_moe_swa:
+      model_class: "E5ZeroMHAMoENet"
+      scheme_id: "E5-ZeroMHA-MoE"
+      approx_params_m: 6.80
+      attention_modules: 0
+      moe_spine: "SwiGLU + Depthwise-Conv1D 4-Regime Specialist Top-2 MoE"
+      train_split: "train800k"
+      epochs: 8
+      cal_warmup_epochs: 1
+      batch_size: 128
+      lr: 1.5e-3
+      weight_mode: "rn_la"
+      seeds: [42, 43]
+
+compute_schedule:
+  already_running_or_done:
+    - "E4-G s42 (done, phase4/runs/e4_g_s42.json)"
+    - "E4-G s43 (HTCondor bigbird20.cern.ch 1587986.0 -> phase5/runs/)"
+    - "E5-0B s42 (Kubeflow AMD MI100 #1, TTL 17:38 CET -> phase4/runs/)"
+  wave_5a_htcondor_mig:
+    schedd: "bigbird20.cern.ch"
+    jobs: ["e5_unified_swa s44", "e5_unified_swa s45", "e5_zeromha_moe_swa s42", "e5_zeromha_moe_swa s43"]
+    resources:
+      request_gpus: 1
+      require_gpus: '(((Capability =!= undefined && Capability >= 8.0) || regexp("H100", DeviceName)) && GlobalMemoryMb >= 10000)'
+      request_cpus: 5
+      request_memory_mb: 14500
+      request_disk_kb: 35000000
+      job_flavour: "testmatch"
+    est_wall_hours: 18
+  wave_5b_kubeflow_nvidia:
+    jobs: ["e5_attnreg_birksdr_swa s42", "e5_attnreg_birksdr_swa s43"]
+    gpu_priority: ["NVIDIA-H100-NVL (94GB)", "NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition", "NVIDIA-H100-NVL (mig-3g.47gb)"]
+    active_deadline_seconds: 57600
+  wave_5b_kubeflow_amd:
+    jobs: ["e5_unified_swa s46 OR e5_0b_800k s42 (if E5-0B passes promotion gate)"]
+    gpu: "AMD_Radeon_PRO_MI100 (fp16 via sitecustomize + Dual Gate-A)"
+    active_deadline_seconds: 64800
+  wave_5c_closure_and_freeze:
+    target_ensemble: "3-family (4+2+2) RegimeSimplexBlender + Step 5C 5/5 ATLAS + Wilks 2000 + Hermans 500"
+    est_wall_minutes: 55
+
+e5_0b_promotion_gate:
+  baseline: "E4-E s42 (Full T@1%=14.77%, F30 T@1%=20.35%, F30 Charm=0.8409, F30 PV XY=0.205 mm)"
+  require_seal_violations: 0
+  require_pv_pulls: "9/9"
+  min_delta_full_t1_pp_or: 0.50
+  min_delta_f30_t1_pp_or: 1.00
+  max_mcnemar_p: 0.01
+
+exit_criteria:
+  dev_val_r11_headline:
+    full_t1_pct_min: 19.5
+    full_t01_pct_min: 7.8
+    f30_t1_pct_min: 27.0
+    f30_ba4_pct_min: 68.2
+    f30_charm_auroc_min: 0.858
+    f30_pv_xy_mm_max: 0.195
+    ensemble_eb_pv_pulls_9_of_9: true
+  atlas_5_of_5_gates:
+    gate1_pass: true
+    gate2_mean_chi2_ndof_max: 1.30
+    gate3_mean_and_all5_max: 1.30
+    gate4_mc_and_2t_cv_pct_max: 5.0
+    gate5_pass: true
+  dual_z0_converged_100pct: true
+  physical_2t_z0_min: 0.90
+  wilks_2000_pass: true
+  hermans_500_pass: true
+  seal_violations: 0
+  dev_holdout_r15_untouched: true
+
+outputs:
+  root: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5"
+  runs_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5/runs"
+  checkpoints_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5/checkpoints"
+  logs_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5/logs"
+  figures_dir: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5/figures"
+  step5a_400k_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5/phase5_step5a_400k_closure.json"
+  freeze_manifest_json: "/eos/home-x/xcheng/FASER/Pinpoint/results/gen5/phase5/phase5_pre_holdout_freeze_manifest.json"
+  condor_dir: "~/condor/Pinpoint/stage336_phase5"

@@ -1,0 +1,68 @@
+"""Stage 336 Phase 5: 800k 3-Family Scaling & Mathematically Exact 5/5 ATLAS NSBI Closure.
+
+Strictly read-only on Stage 331-335 files (`phase1..phase4`, `nsbi_atlas.py`, `seal_and_splits.py`).
+All modules enforce `Gen5SealAuditGuard(allow_untouched_holdout=False)` (`r_mod20 <= 14` ONLY;
+`Dev-Holdout r == 15` remains strictly sealed until explicit human authorization).
+"""
+
+from analysis.flavour.gen5.phase5.nsbi_phase5_closure import (
+    PHASE5_CACHE_DIR,
+    PHASE5_CKPT_DIR,
+    PHASE5_FIGURES_DIR,
+    PHASE5_FREEZE_MANIFEST_JSON,
+    PHASE5_RESULTS_ROOT,
+    PHASE5_RUNS_DIR,
+    PHASE5_STEP5A_JSON,
+    AsymmetricQuadraticMorphingRegressor,
+    Bag5ResMLPCARLCalibrator,
+    Bag5ResMLPFoldParams,
+    Bag5ResMLPProcessParams,
+    FusedRegimeISplineCARLCalibrator,
+    FusedRegimeProcessParams,
+    RegimeSimplexBlenderPhase5,
+    WhitenedQuadraticNSBIEngine,
+    align_phase5_quadratic_tangents_to_nsbi_base7,
+    apply_bagged_resmlp_carl,
+    apply_fused_regime_ispline_carl,
+    build_morphing_spline_features,
+    build_resmlp_carl_features,
+    evaluate_phase5_full_nsbi_closure,
+    fit_asymmetric_quadratic_morphing,
+    fit_bagged_resmlp_carl,
+    fit_fused_regime_ispline_carl,
+    fit_regime_simplex_blender_phase5,
+    run_phase5_hermans_sbc,
+    run_phase5_wilks_null_toys,
+    whitened_discovery_test,
+)
+
+__all__ = [
+    "PHASE5_RESULTS_ROOT",
+    "PHASE5_RUNS_DIR",
+    "PHASE5_CKPT_DIR",
+    "PHASE5_CACHE_DIR",
+    "PHASE5_FIGURES_DIR",
+    "PHASE5_STEP5A_JSON",
+    "PHASE5_FREEZE_MANIFEST_JSON",
+    "FusedRegimeProcessParams",
+    "FusedRegimeISplineCARLCalibrator",
+    "fit_fused_regime_ispline_carl",
+    "apply_fused_regime_ispline_carl",
+    "Bag5ResMLPFoldParams",
+    "Bag5ResMLPProcessParams",
+    "Bag5ResMLPCARLCalibrator",
+    "build_resmlp_carl_features",
+    "fit_bagged_resmlp_carl",
+    "apply_bagged_resmlp_carl",
+    "build_morphing_spline_features",
+    "AsymmetricQuadraticMorphingRegressor",
+    "fit_asymmetric_quadratic_morphing",
+    "align_phase5_quadratic_tangents_to_nsbi_base7",
+    "WhitenedQuadraticNSBIEngine",
+    "whitened_discovery_test",
+    "run_phase5_wilks_null_toys",
+    "run_phase5_hermans_sbc",
+    "RegimeSimplexBlenderPhase5",
+    "fit_regime_simplex_blender_phase5",
+    "evaluate_phase5_full_nsbi_closure",
+]
