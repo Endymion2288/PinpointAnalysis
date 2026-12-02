@@ -1,6 +1,10 @@
-# Pinpoint-Gen6 Comprehensive Literature Review (Directions A–E & Beyond)
+# Pinpoint-Gen6 Comprehensive Literature Review (Priority #1 Full-Pixel Track P0 + Directions A–E & Beyond)
 
-> **Target Detector & Physics Goal**: Pinpoint-Gen6 (FASER Upgrade neutrino detector: high-resolution 15-layer (`6 Front + 6 Interm + 3 IPT`) silicon pixel tracker + 54-station tungsten/plastic-scintillator sampling calorimeter + 3-channel DAMPE flank + downstream magnetic spectrometer with 95/100 mm bore separation). Primary scientific objective: rare $\nu_\tau$ CC vs $W^{184}$ charm background identification at extreme low false-positive tails (`1%` and `0.1% FPR`), jointly with 4-class flavour classification ($\nu_e, \nu_\mu, \nu_\tau, \text{NC}$), sub-millimeter PV/SV reconstruction, energy-flow regression, decay-graph (LCAG) reconstruction, and unbinned ATLAS-NSBI discovery significance $Z_{0,\text{sys}}^{2\text{t}}$.
+> **Target Detector & Physics Goal**: Pinpoint-Gen6 (FASER Upgrade neutrino detector: high-resolution 15-layer (`6 Front + 6 Interm + 3 IPT`, `12,788 × 8,596` pixels/plane, `20.8000 × 22.8000 μm` pitch, `10 μm`-thick zero-B `G4_Si` ALICE ITS3 CMOS) silicon pixel tracker + 54-station tungsten/plastic-scintillator sampling calorimeter + 3-channel DAMPE flank + downstream magnetic spectrometer with 95/100 mm bore separation). Primary scientific objective: rare $\nu_\tau$ CC vs $W^{184}$ charm background identification at extreme low false-positive tails (`1%` and `0.1% FPR`), jointly with 4-class flavour classification ($\nu_e, \nu_\mu, \nu_\tau, \text{NC}$), sub-`10 μm` PV/SV & 1-prong kink micro-vertexing, energy-flow regression, decay-graph (LCAG) reconstruction, and unbinned ATLAS-NSBI discovery significance $Z_{0,\text{sys}}^{2\text{t}}$.
+>
+> **Priority #1 Physics Finding (`20.8 × 22.8 μm` Full-Pixel Resolution Regime & `10 μm` Thin-Si Caveat)**:
+> - **Pixel-Pitch-Limited Regime**: Because `Front30` $\nu_\tau$ median $E_\nu = 644.9\text{ GeV}$ ($E_\tau = 315.5\text{ GeV}$, charged daughter median $E = 61.3\text{ GeV}$), 1-module `Front30` Highland MCS (`2.967 X_0`, `30.01 mm`) is only **`7.3 μm`** at `61.3 GeV` (`< 20.8 μm` pitch for $E > 21.5\text{ GeV}$, i.e., **`>75%`** of $\tau$ daughters). Theoretical 2-plane IP error is **`8.7 μm`** (`dbbdb51`) / **`5.8 μm`** (`48a9e3d` `3.0 μm` diffusion, sub-pixel X-RMS `6.00 → 3.86 μm`), making median `24.7 μm` 1-prong $\tau$ $d_0$ (`86.7% < 150 μm`) a `3–10σ` signal and `54.6 μm` 3-prong separation (`50% < 50 μm`) resolvable — whereas `E5-0B` degrades native `20.8 μm` resolution by **`16×–470×`** (`150 μm` Billoir floor, `388 μm` `p=8 GeV` tracklet window, `2,000 μm` FISTA voxel, `9,748 μm` Stream-B 1D pooling) and truncates **`20.6%–74.7%`** of true $\tau$ clusters (`76.3%` under `48a9e3d PixDark=1e-5`).
+> - **Critical `10 μm` Zero-B Thin-Si Boundary Caveat**: Because PINPOINT silicon is only `10 μm` thick in `B = 0 T`, forward daughters (median $\theta = 18.1\text{ mrad}$) sweep only $\Delta x_{\text{geom}} = 0.18\,\mu\text{m}$ (P90 `0.74 μm` = `0.035` pixel) across a single sensor. **Never copy CMS `100 μm` + `3.8 T` single-plane angle/$p_T$ regression onto Pinpoint**; 2D pixel-stamp networks must target **(a)** `48a9e3d` sub-pixel centroid refinement (`6.00 → 3.86 μm`), **(b)** dense merged 2/3-track cluster splitting (`15–55 μm`), **(c)** single-pixel `~2× MIP dE/dx` overlap tagging, and **(d)** `48a9e3d` single-pixel dark-noise rejection (`16,489` raw noiseless `0.000360 MeV` dark hits emitted by `48a9e3d:PixelSD.cc:191-224`; `~8,245` only occurs under legacy offline Double-ENC in `fast_rdf_extractor.hpp:1160`).
 >
 > **Active Baseline Anchor (`E5-0B`, Stage 336 `Dev-Val r==11`, `seal_violations = 0`)**:
 > - **Architecture**: `PinpointGen5UnifiedNet` (`7.78M` params) combining `SpConv + NuGraph2 Stereo Nexus` calorimeter encoder, `DualStreamSiliconEncoder` (Stream A: discrete `Acorn` edge-filtered tracklets + Gaussian `Highland-MCS` Kalman + non-differentiable `Billoir` vertexer + `RecoilWeakDecayLCAGV3` + `FastMTT`; Stream B: truncated `RawPixelPETMicroJetStreamB`), `SpectrometerInBoreEncoder`, and pooled `256d` `GatedResidualMultimodalFusion` + Observable-based MoE (`AttnReg` and `ZeroMHA` as orthogonal contrast families).
@@ -9,7 +13,7 @@
 > - **Measured Baseline (`Dev-Val r==11` & archived Stage 337 `r==15`)**: `E5-0B` 4-seed mean `Full T@1% = 20.53 ± 0.07%` (`+2.42 pp` vs `800k Unified-SWA 18.11%`; note low spread is `[Confounded: s42/s43/s44 shared one 400k Phase-4 pretrained trunk, n=2 independent pretrainings]`), `Full T@0.1% = 8.59%` (`8.51–8.78%`), 4-seed mean `F30 PV XY = 0.196 mm` (single-seed `s42`: `0.190 mm / |dZ| = 1.68 mm`); Phase-5 13-model 4-family ensemble (`Dev-Val Full T@1% = 21.53%`, `F30 T@1% = 29.58%`, `F30 W184 Charm AUROC = 0.8694`, `Z0_sys,2t = 1.0766 sigma`; native `800k`-pretrained `s45` single model: `1.1598 sigma`) assigned **`0.0%` weight to `AttnReg` and `ZeroMHA`** (effectively 9 homogeneous `Unified` models), and on archived `r==15` 4-seed `E5-0B` alone beat the 13-model blend on 6/8 metrics (`Z0_sys,2t = 1.1019 sigma vs 1.0986 sigma`). Uncalibrated `48a9e3d` Birks shift causes `-17.13 pp Full T@1%`.
 >
 > **Integrity & Epistemic Standard**:
-> - 本综述汇总并去重整合 **70 组深度核验条目（覆盖 95+ 篇 2017–2026 年独立核验文献，重点聚焦 2024–2026 前沿）**。全部论文标题、作者、年份、会议/期刊、arXiv ID / DOI、实验指标与开源仓库均经实时网络检索核实，零杜撰。
+> - 本综述汇总并去重整合 **83 组深度核验条目（覆盖 120+ 篇 2014–2026 年独立核验文献，重点聚焦 2024–2026 前沿）**，含 **Priority #1 全像素分辨率专题（Direction P0: `P0-1..P0-13` + 交叉增强 `A17/C7/C11`）** 与六大核心研究方向（`A1–A18`, `B1–B15`, `C1–C14`, `D1–D11`, `E1–E5`, `F1–F7`）。全部论文标题、作者、年份、会议/期刊、arXiv ID / DOI、实验指标与开源仓库均经实时网络检索核实，零杜撰。
 > - 每组条目严格标注 **`[Published]`**、**`[CERN Public Note]`** 或 **`[Preprint]`**，严格区隔 **`[Verified Literature Fact]`**（文献实测）与 **`[Pinpoint-Gen6 Hypothesis]`**（向 Pinpoint 的迁移推论）。
 
 ---
@@ -20,14 +24,20 @@
 
 ```mermaid
 flowchart TD
-    Root["Pinpoint-Gen6 Research Landscape (70 Deduplicated Entries / 95+ Verified Papers)"]
+    Root["Pinpoint-Gen6 Research Landscape\n(83 Deduplicated Entries / 120+ Verified Papers)"]
 
+    Root --> DirP0["PRIORITY #1 — Direction P0:\nFull-Pixel-Resolution (20.8x22.8 um), Splitting, Foveated 3D & Denoising\n(P0-1..P0-13 + Enriched A17 / C7 / C11)"]
     Root --> DirA["Direction A: Hybrid Physics-Supervised & SSL Pretraining (A1-A18)"]
     Root --> DirB["Direction B: Cross-Modal Predictive Learning (B1-B15)"]
     Root --> DirC["Direction C: Hierarchical Particle Graph & Decay-Aware Arch (C1-C14)"]
     Root --> DirD["Direction D: Advanced MTL, Tail Optimization & Stability (D1-D11)"]
     Root --> DirE["Direction E: Scaling Laws & High-Throughput Sparse GPU (E1-E5)"]
     Root --> DirF["Beyond-5: Cross-Disciplinary Frontier ML (F1-F7)"]
+
+    DirP0 --> P0_sub1["2D Pixel Stamps & Merging Split:\nATLAS NN/MDN, CMS DeepCore, Smart Pixels (10 um thin-Si caveat!)"]
+    DirP0 --> P0_sub2["Pixel-to-Track, Kink & Sparse Imaging:\nLHCb ETX4VELO, Belle II Kink Finder, SPINE, HEPTv2, MaskFormer PRX, PoLAr-MAE"]
+    DirP0 --> P0_sub3["O(N) Adaptive Sparse 3D, Foveated Zoom & Continuous Coords:\nOctFormer, FlatFormer, VoxelNeXt/SPFormer/FoveaTer, PTX 3D-GS-RoPE & nD-RoPE"]
+    DirP0 --> P0_sub4["Single-Pixel Dark/Shot-Noise Denoising:\nEDmamba, AEGNN, SRDTrans & DeepCAD-RT"]
 
     DirA --> A_sub1["JEPA & Provable Non-Collapse: I-JEPA, V-JEPA 2, LeJEPA/SIGReg, C-JEPA, VICReg"]
     DirA --> A_sub2["3D SSL & Shortcut/Fidelity Guards: Point-JEPA, Sonata, DINOv3 Gram, DINOv2, Point-M2AE"]
@@ -40,7 +50,7 @@ flowchart TD
     DirB --> B_sub4["Stochastic & Probabilistic Prediction: PCME++, Var-JEPA"]
 
     DirC --> C_sub1["Interaction & Symmetry Transformers: ParT, MIParT, L-GATr, PELICAN, ParticleNet"]
-    DirC --> C_sub2["Linear/Near-Linear 3D Point Backbones: PTv3, HEPT"]
+    DirC --> C_sub2["Linear/Near-Linear 3D Point Backbones: PTv3, HEPT & HEPTv2"]
     DirC --> C_sub3["Particle Flow & Condensation: Object Condensation, MLPF FM, HGPflow"]
     DirC --> C_sub4["End-to-End Decay & Vertex Discovery: MaskFormer SV/Track, NDIVE, LCAG/Topographs, ATLAS GN2/GN3"]
 
@@ -56,7 +66,9 @@ flowchart TD
     DirF --> F_sub3["Operators, Filtering & Diff-Physics: FNO/GINO, KalmanNet/NAR, TomOpt/MODE, ANP/EBM"]
 ```
 
-### 0.2 Executive Synthesis: Six Structural Paradigm Shifts Beyond E5-0B
+### 0.2 Executive Synthesis: Priority #1 Full-Pixel Breakthrough & Six Structural Paradigm Shifts Beyond E5-0B
+
+0. **Priority #1 — Direction P0（原生 `20.8 × 22.8 μm` 全像素分辨率解锁与 `10 μm` 薄硅物理边界澄清）**：逐行源码与 `Pinpoint_G4` 实测证明，`Front30` 超过 **`75%`** 的 $\tau$ 带电子体处于**像素节距主导而非钨板 MCS 主导**区间（中位 `61.3 GeV` $\to$ 单模组 MCS 仅 **`7.3 μm`**），理论 2 平面 IP 误差仅 **`8.7 / 5.8 μm`**，而 `E5-0B` 层层劣化了 **`16×–470×`** 并截断了 **`20.6%–74.7%`** 真 $\tau$ 簇。整合 **ATLAS NN/MDN (`P0-1`)**、**CMS DeepCore (`P0-2`)**、**CMS Smart Pixels (`P0-3/P0-4`)**、**LHCb ETX4VELO (`P0-5`)**、**Belle II Kink Finder (`P0-6`)**、**SPINE (`P0-7`)**、**OctFormer (`P0-8`)**、**FlatFormer (`P0-9`)**、**VoxelNeXt/FoveaTer (`P0-10`)**、**PointTransformerX 3D-GS-RoPE & nD-RoPE (`P0-11`)**、**EDmamba/AEGNN (`P0-12`)**、**SRDTrans (`P0-13`)** 以及升级后的 **HEPTv2 (`C7`) / MaskFormer PRX (`C11`) / PoLAr-MAE (`A17`)**，构建 `O(N)` 零截断四级全像素前端（`Engine 0`）：`Pinpoint-EDmamba + 跨层 SRD 去暗噪` $\to$ `R3 无损双表 + 7×7 SmartPixStampNet MDN 拆簇` $\to$ `纯 PyTorch PA-FlatFormer (4D-nD-RoPE) / Projective-HEPTv2 + Ray-Sheared Foveal-DeepCore (6×64×64 @ 20.8 μm)` $\to$ `ETX4VELO 四态三元组头 + 无地板 FP64 NDIVE-Billoir-v2`。同时严守 **`10 μm` 无磁场薄硅物理边界**：禁止单平面回归前向径迹倾角/$p_T$（几何扫掠仅 `0.18 μm`），将 2D 像素戳网络精准聚焦于亚像素质心、密集 2/3-径迹合并拆簇、`2× MIP dE/dx` 重叠标记与 `48a9e3d` 暗噪剥离。
 
 1. **Direction A（混合预训练破除纯 MC 依赖与表征坍缩）**：`E5-0B` 6-epoch 仿真关系预训练带来 **`+2.42 pp Full T@1%`**（4 种子均值 `20.53%` vs `800k Unified-SWA 18.11%`；单种子 `s42` vs `E4-G s42` 为 `+1.57 pp`），但其“表观 `10×` 跨种子方差压缩”属 **`[Confounded]`**（`s42/s43/s44` 复用同一 `400k` 预训练主干，实际仅 `n=2` 独立预训练且缺等算力 Scratch 对照），且纯监督绑定导致 `48a9e3d` Birks 偏移大跌且未利用 `Pure-SSL (r==14, 252k)`。2025–2026 前沿 **SuperJEPA (`A11`)**、**LeJEPA/SIGReg (`A3`)**、**PoLAr-MAE (`A17`)** 与 **Sophon (`A16`)** 指向一条无 EMA 教师、$\mathcal{O}(D)$ 可证明无坍缩的混合预训练路线：标注池执行 `Sophon 30–60 类细粒度中微子衰变谱 + 粒子流重建 + 跨模态 JEPA`，混批无标注 `Pure-SSL` 执行 `Tobit 截尾能量填补 + 跨模态 JEPA + 分域 SIGReg`，并以 **Sonata (`A7`)** 阻断 3D 几何捷径、**DINOv3 Gram Anchoring (`A8`)** 锚定微调期局部几何、**SDCLR/RankMe (`A18`)** 保护稀有 $\nu_\tau$ 尾与盲法诊断。
 2. **Direction B（信息论完备跨模态预测替代全局池化 `InfoNCE`）**：**FactorCL (`B11`)** 与 **CoMM (`B12`)** 从部分信息分解（PID）严格揭示 `E5-0B` 的成对全局 `InfoNCE(z_cal, z_si)` 仅最大化冗余 ($R$)，主动丢弃模态独有信息 ($U$：硅微米扭折、量能器中性 $\pi^0$) 与跨探测器协同 ($S$：逃逸中微子动量-能量失配)。升级为 **Shared/Unique 切分 + CoMM-JEPA + MCS 锥局部软关联 (`B7/B8`) + Unbalanced OT 带电/中性分解 (`B13`) + PCME++/Var-JEPA 异方差概率潜预测 (`B14/B15`) + `Front30 -> ScintOnly` 特权蒸馏 (`B9`)**，从信息论与几何两层彻底突破 `GatedResidualMultimodalFusion` 瓶颈。
@@ -356,9 +368,9 @@ flowchart TD
 5. **关键实验结果（核验）**：`[Verified Literature Fact]` **PoLAr-MAE** 仅用 **100 个标注事例**微调即在径迹/簇射语义分割上匹敌 **>100,000 标注事例**的全监督基线（**1,000× 标注效率提升**），且自注意力图自发涌现无监督粒子实例分割（同步开源百万事例 **PILArNet-M**）；**NuGraph2** 在 MicroBooNE LArTPC 上达 **98.0%** 宇宙线背景过滤效率与 **~94.9%–95%** 粒子语义标注准确率。
 6. **适用条件与局限性**：PoLAr-MAE 为单一均匀液氩介质，迁移至非均匀多子探测器（钨-闪烁体+硅像素+磁谱仪）需拓展为多模态体素/站点 tokenization 与截尾能量填补。
 7. **开源实现**：[DeepLearnPhysics/PoLAr-MAE](https://github.com/DeepLearnPhysics/PoLAr-MAE) | [nugraph/nugraph](https://github.com/nugraph/nugraph) | [timinar/PolarBERT](https://github.com/timinar/PolarBERT)。
-8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` PoLAr-MAE 的“体素化补丁 + 能量填补”直接给出 Pinpoint `Pure-SSL (r==14)` 的最佳物理自监督任务：对未饱和闪烁体条预测 `log1p(PE)`，对 `14,400 PE` 硬饱和条施加 **Tobit 截尾下界似然损失**，配合 JEPA 潜预测即可在零真值依赖下涌现 EM/Had/MIP 实例分割并增强对 `48a9e3d` Birks 偏移的韧性；同时借鉴 `arXiv:2608.26090` 在预训练骨干上做 **SAE 物理概念图谱审计**，核验潜特征是否编码真实物理概念而非几何捷径。
-9. **与 E5-0B 的精确差异**：`E5-0B` 的 `e1_desat` 依赖仿真真值 `true_bar_edep`；PoLAr-MAE 风格的观测能量填补 + Tobit 截尾损失完全无真值依赖，可直接运行于 `Pure-SSL` 与未来实测束流数据。
-10. **潜在创新空间**：**Tobit-Censored Energy Infilling + Cross-Detector Masked Point Modeling**——针对 SiPM 硬饱和量能器首创截尾似然掩码能量建模。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` PoLAr-MAE 的“体素化补丁 + 能量填补”支撑双轨迁移：(1) **量能器 `Pure-SSL (r==14)`**：对未饱和闪烁体条预测 `log1p(PE)`，对 `14,400 PE` 硬饱和条施加 **Tobit 截尾下界似然损失**，增强对 `48a9e3d` Birks 偏移的韧性；(2) **全像素分辨率跨层预训练（交叉参见 Section 1B `Direction P0`）**：在去暗噪后的 15 层原始像素团簇上实施 **50%–60% 跨层随机掩码 + 亚百微米坐标与 Landau `edep` 能量填补（`Pinpoint-Pixel-MAE`）**，并可导出无监督跨层预测残差“拐折惊喜度（Kink Surprise Score）”作为 1-prong $\tau$/charm 异常物理特征；同时借鉴 `arXiv:2608.26090` 在预训练骨干上做 **SAE 物理概念图谱审计**，核验潜特征是否编码真实物理概念而非几何捷径。
+9. **与 E5-0B 的精确差异**：`E5-0B` 的 `e1_desat` 依赖仿真真值 `true_bar_edep` 且硅端无任何跨层自监督预训练；PoLAr-MAE 风格的观测能量填补 + Tobit 截尾损失 + 硅跨层像素掩码完全无真值依赖，可直接运行于 `Pure-SSL` 与未来实测束流数据。
+10. **潜在创新空间**：**Tobit-Censored Calorimeter Infilling + Physics-Masked Kink-Sensitivity Full-Pixel Pretraining**（注意在 `48a9e3d` 高暗噪点云上须先经 **Stage-0 `Pinpoint-EDmamba` (`P0-12`)** 去暗噪再执行 FPS/体素采样，防止暗像素吸走采样中心预算）。
 
 ---
 
@@ -378,6 +390,236 @@ flowchart TD
 8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` `Pure-SSL (r == 14)` 服从自然物理流强（$\nu_\mu$ CC 占 ~58%，$\nu_\tau$ 极稀有），直接跑均匀 SSL 必致尾部表征坍缩。借鉴 SDCLR/BCL 思想，在无标注 JEPA 中对**潜空间预测误差高的拓扑奇异事例施加截断难例权重**，零真值泄漏保护稀有衰变拓扑；同时将**分域 RankMe 有效秩**设为预训练盲法必检门禁，在不看 `Dev-Val` 前提下秒级淘汰坍缩配置。
 9. **与 E5-0B 的精确差异**：`E5-0B` 仅在 HT 重加权标注池上预训练，缺乏面向自然流强无标注池的尾部保护与 RankMe 有效秩盲法审计。
 10. **潜在创新空间**：**Prediction-Error-Boosted Tail-Safe JEPA + Per-Regime RankMe Gate**。
+
+---
+
+# Section 1B — Priority #1 Track (Direction P0): Full-Pixel-Resolution (`20.8 × 22.8 μm`), Cluster Splitting, Foveated 3D & Dark-Pixel Denoising (13 New Entries + Cross-Refs to A17 / C7 / C11)
+
+> **Pinpoint-Gen6 全像素物理边界与反误用铁律（实测自 `Pinpoint_G4@dbbdb51/48a9e3d` 与 `Dev-Train r=0..9`）**：
+> 1. **像素节距主导（Pixel-Pitch-Limited）高能区**：`Front30_true` $\nu_\tau$ 中位 $E_\nu = 644.9\text{ GeV}$（$E_\tau = 315.5\text{ GeV}$，带电子体中位 **`61.3 GeV`**），1 模组 `Front30`（`2.967 X_0`, `30.010 mm`）Highland MCS 横向位移仅 **`7.3 μm`**（$E > 21.5\text{ GeV}$ 即低于 `20.8 μm` 节距，**`>75%`** $\tau$ 子体处于像素节距主导区）。理论 2 平面 IP 分辨率达 **`8.7 μm`**（`dbbdb51`） / **`5.8 μm`**（`48a9e3d` `3.0 μm` 扩散亚像素质心 X-RMS `6.00 → 3.86 μm`），使中位 `24.7 μm` 1-prong $\tau$ $d_0$（`86.7% < 150 μm`）呈 `3–10σ`、中位 `54.6 μm` 3-prong 间距（`50.0% < 50 μm`）可分辨；而 E5-0B 将原生分辨率劣化了 **`16×–470×`** 并截断 **`20.6%–74.7%`** 真 $\tau$ 簇（`48a9e3d PixDark=1e-5` 下高达 `76.29%`）。
+> 2. **`10 μm` 无磁场薄硅（Zero-B Thin-Si）关键物理警示**：PINPOINT 硅敏感层厚仅 **`10.0 μm`**（ALICE ITS3 MOSAIX）且靶区 **`B = 0.0 T`**，前向 $\tau$ 子体中位实验室极角 $\theta = 18.1\text{ mrad}$ 在单层硅内的几何横向扫掠仅 $\Delta x_{\text{geom}} = 10\,\mu\text{m}\cdot\tan\theta = \mathbf{0.18\,\mu\text{m}}$（P90 仅 **`0.74 μm` = `0.035` 像素**）。**严禁盲目套用 CMS `100 μm` + `3.8 T` 的“单平面 2D 簇形回归径迹倾角/$p_T$”假设**！在 Pinpoint 中，局部 2D 像素戳（pixel stamp）与原生像素网络必须精准聚焦于四类真实可观测物理信号：**（a）`48a9e3d` 亚像素质心精修（`6.00 → 3.86 μm`）；（b）`15–55 μm` 密集 2/3-径迹合并团簇 2D 拆分（`48a9e3d` 35 μm 合并率 `84.4%`）；（c）同像素 `<20 μm` 重叠的 `~2× MIP dE/dx` 标记；（d）`48a9e3d:PixelSD.cc:191-224` 注入的全部 `16,489` 无噪单像素暗击中（精确 `0.000360 MeV = 0.1169 MIP`；仅旧版 `fast_rdf_extractor.hpp:1160` 离线 Double-ENC 才砍半为 `~8,245` 个截断半正态 `>=0.117 MIP`）的跨层/形态学去噪**。
+
+## 1B.0 Direction P0 Master Comparison Matrix (13 New Entries + 3 Cross-Refs)
+
+| ID | Method / Model | Year / Venue / Status | Input Granularity & Core Mechanism | Key Verified Metrics `[Verified Literature Fact]` | Complexity / Footprint | Primary Pinpoint Full-Pixel Role `[Pinpoint-Gen6 Hypothesis]` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **P0-1** | **ATLAS NN / MDN Pixel Splitting** | 2014, 2019 / JINST, PoS `[Published]` | Raw 2D pixel ToT matrix $\to$ multi-ANN / Mixture Density Network (MDN) | Up to **3× fewer shared clusters** in high-$p_T$ jets; removes pitch double-peak bias | Lightweight MLP/MDN per cluster | `SmartPixStampNet` merged 2/3-track splitting & heteroscedastic $\sigma_{x,y}$ for `FP64 NDIVE` |
+| **P0-2** | **CMS DeepCore** | 2019 / CTD / CMS `[Preprint]` | Multi-layer **raw 2D pixel charge windows** aligned to jet axis $\to$ 2D CNN proto-tracks | **<1% eff drop** vs MC-truth across $\Delta R$; fake rate **<5%** | **~15%** runtime of `jetCore` | **Ray-Sheared Foveal `Pinpoint-DeepCore`** (`4×6×64×64 @ 20.8 μm` Front-6 crops) |
+| **P0-3** | **CMS Smart Pixels (Part 1 — MDN)** | 2023 / NeurIPS ML4PS `[Preprint]` | Single-layer 2D pixel charge stamps $\to$ Conv2D + MDN ($\alpha_m, \mu_m, \sigma_m$) | Calibrated sub-pixel $(x,y)$, $(\alpha,\beta)$ & $\sigma$; 2–8 bit QKeras / `<0.2 mm²` | Edge-ready (`hls4ml`) | `5×5`/`7×7` stamp encoder + MDN $\sigma_{x,y}$ (**strictly obeying `10 μm` zero-B no-angle caveat!**) |
+| **P0-4** | **CMS Smart Pixels (Part 2 — Robustness)** | 2024–25 / NIM-A sub. `[Preprint]` | 2D cluster charge maps across varied pitch/thickness/ENC/irradiation | `2406.14860`: **39%–75.4%** data rej; `2510.06588`: **(91.9±0.7)%** eff / **(29.7±1.0)%** red.; noise retrain within **6%** | ~300 $\mu$W digital (~6 $\mu$W/pix) | **Digitization Domain Randomization (`DiffSensor`)** bridging `dbbdb51` $\to$ `48a9e3d` $\to$ real data |
+| **P0-5** | **LHCb ETX4VELO** | 2024–25 / CTD / arXiv `[Preprint]` | Forward field-free VELO hits $\to$ MLP + $k$-NN + Edge GNN + **Triplet edge-to-edge GNN** | Fake rate **>2% → <1%** vs Allen; higher electron & VELO-only eff | Trigger-grade CUDA/TensorRT | **4-State Physics Triplet Head** resolving shared $e^+e^-$ / 3-prong hits & 1-prong kinks |
+| **P0-6** | **Belle II Kink Finder** | 2026 / NIM-A `[Published]` | Vertex (PXD/SVD) + tracker hits along broken trajectories $\to$ dedicated kink fitter | In-flight kink eff **~40%** vs **~11%** standard tracker (**3.6×**); fewer clones | Production tracking module | **Material-Aware Differentiable Kink Slots** exploiting periodic `5 mm W` vs air-gap $X_0(z)$ |
+| **P0-7** | **SPINE (`lartpc_mlreco3d`) + UQ** | 2021, 2024–25 / arXiv (ICARUS/DUNE PRD) `[Preprint]` | Full-res sparse 3D voxels $\to$ Sparse **UResNet** de-ghosting + **PPN** + **GrapPA** + UQ | Production ICARUS/SBND/DUNE chain; end-to-end de-ghosting, clustering & UQ | Linear in active voxels | Cross-layer coincidence de-darkening + PPN PV/SV/kink fixation proposals + chained UQ |
+| **P0-8** | **OctFormer** | 2023 / ACM TOG (SIGGRAPH) `[Published]` | Octree shuffled-key **equal-point-count** adaptive windows + dilated octree attention | **+7.3 mIoU** over sparse CNNs on ScanNet200 | **$\mathcal{O}(N)$**, up to **17× faster** (>200k pts) | Density-adaptive `100–300 μm` core vs cm-scale wing equal-size GPU batches (0 padding) |
+| **P0-9** | **FlatFormer** | 2023 / CVPR `[Published]` | Window-sorted **flattened equal-size groups** + alternating axes + shifted windows | Waymo L1/L2 mAP **76.1 / 69.7** | **4.6× faster** than SST; **1.4×** vs CenterPoint | **Physics-Alternating FlatFormer (`PA-FlatFormer`)**: pure PyTorch 4-axis lossless full-pixel trunk |
+| **P0-10** | **VoxelNeXt / SPFormer / FoveaTer** | 2023, 2021 / CVPR, AAAI, arXiv `[Pub/Pre]` | **Fully sparse** detection (no dense heads/NMS) + superpoint queries + **foveated zoom** | nuScenes **64.5 mAP / 70.2 AMOTA**; ScanNetv2 **+4.3% mAP**; ImageNet **+76% thrpt** | Eliminates dense 3D feature maps | **Coarse-to-Fine Foveated Sparse RoI Zoom**: global 15-plane glance $\to$ Top-$K$ `20.8 μm` zoom |
+| **P0-11** | **PointTransformerX (`3D-GS-RoPE`) & `nD-RoPE`** | 2026 / CVPRW Acc., **ICML 2026 Acc.** `[Preprint]` | Decomposition-free isotropic **nD-RoPE / 3D-GS-RoPE** + linear patch embed + inf. window scaling | **98.7%** PTv3 ScanNet acc at **20.8%** params (**-79.2%**); **1.6×** faster | **~253 MB** VRAM, **100% pure PyTorch** | **Multi-Scale Anisotropic `4D-nD-RoPE`**: exact continuous $\mu$m coords, zero custom CUDA/voxel loss |
+| **P0-12** | **EDmamba & AEGNN** | 2025 / arXiv `[Preprint]`; 2022 / CVPR `[Published]` | **Decoupled Spatial-SSM + Temporal-SSM** event denoiser; asynchronous sparse graph | DVSCLEAN AUC **0.9944 / 0.9693** (`+2.08%` vs Transf.); AEGNN **200× FLOPs / 8× lat** cut | **88.89K params**, `2.27 GFLOPs`, **68.5 ms / 100K ev** | **Stage-0 `Pinpoint-EDmamba`**: Intra-plane Spatial-SSM + Bidir Depth-SSM dark-pixel gate |
+| **P0-13** | **SRDTrans & DeepCAD-RT** | 2023 / Nature Comput. Sci., Nature Biotech. `[Published]` | **3D orthogonal spatial-redundancy sampling** + lightweight self-supervised Transformer | Low-speed SNR **~19.62 dB vs 13.10 dB** DeepCAD (**+6.5 dB** from -0.83 dB raw) | Real-time (TensorRT), zero clean labels | **Cross-Plane SRD** self-supervised denoiser for unlabeled real-beam Sim-to-Real & hot pixels |
+| *Cross-Ref* | **PoLAr-MAE (`A17`)** | 2025 / MLST `[Published]` | Ultra-sparse volumetric tokenizer + ViT-S MAE + **energy infilling** | **100 labeled events $\approx$ 100k sup**; emergent instance segmentation | 512 tokens, 60% mask | Full-pixel cross-plane masked trajectory + `edep` infilling ("Kink Surprise"); see **`A17`** |
+| *Cross-Ref* | **HEPT / ML4PS / HEPTv2 (`C7`)** | 2024–26 / ICML Oral, ML4PS, arXiv `[Pub/Pre]` | OR/AND $E^2\text{LSH}$ point attention + **HEPTv2 sectorized cluster-free decoder** | HEPTv2 TrackML **98.6% DM eff / 0.8% fake** (`+4.5%` vs Transf.) | **~15 ms / 0.4 GB** A100, linear to `5e5` | **Projective-Cone HEPTv2** in $(t_x, t_y)$ eliminating Hilbert boundary cuts; see **`C7`** |
+| *Cross-Ref* | **MaskFormer Tracking (`C11`)** | 2024–25 / EPJC, **PRX 15** `[Published]` | Hit filter + Object Queries + Masked Cross-Attention end-to-end track/SV masks | TrackML **97% eff / 0.6% fake**; EPJC SV eff **+10%**, light rej **+50%** | ~100 ms/event | **Pixel-Stamp-Fed Dual-Hierarchy MaskFormer** with Sigmoid shared-hit masks; see **`C11`** |
+
+---
+
+### P0-1. ATLAS 硅像素探测器神经网络团簇拆分与 MDN 演进 `[Published]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - *A neural network clustering algorithm for the ATLAS silicon pixel detector*；ATLAS Collaboration；2014；*Journal of Instrumentation (JINST)* 9, P09009 `[Published]`。
+   - *ATLAS pixel cluster splitting using Mixture Density Networks*；Elham E. Khoda（on behalf of the ATLAS Collaboration）；2019；*Proceedings of Science (PoS LHCP2019)* 009 `[Published]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:1406.7690](https://arxiv.org/abs/1406.7690) | DOI `10.1088/1748-0221/9/09/P09009` | *PoS(LHCP2019)009*。
+3. **核心科学问题**：在高能喷注与重味衰变核心，多条准直带电径迹在像素传感器上产生重叠电荷团簇，传统连通域（CCA）与线性插值将其合并为单点，引发径迹共享命中、效率塌缩及与像素节距同周期的双峰量化残差偏差。
+4. **模型架构与训练机制**：原版 ATLAS 采用多组专用 ANN：输入 2D 像素 ToT 电荷矩阵与入射角估计，第一级分类网预测粒子多重数 $P(N=1,2,\ge 3 \mid \mathbf{M}_{\text{ToT}})$，随后回归各粒子局部坐标与误差；2019 年演进为 **Mixture Density Network (MDN)**，通过高斯混合条件密度 $p(\mathbf{y}\mid \mathbf{x}) = \sum_m \alpha_m(\mathbf{x})\,\mathcal{N}(\mathbf{y}\mid \boldsymbol{\mu}_m(\mathbf{x}), \boldsymbol{\Sigma}_m(\mathbf{x}))$ 最小化 NLL，一次前向同步输出多峰值亚像素坐标与异方差协方差。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在 $\sqrt{s}=7\text{ TeV}$ LHC 碰撞数据与 MC 验证中，高能喷注内不同径迹间错误共享的像素团簇**最多降低至 $1/3$（3× reduction）**，彻底消除 $50\,\mu\text{m}$ pitch 周期性双峰残差，并显著改善 $d_0$ 与 $z_0\sin\theta$ 冲击参数分辨率。
+6. **适用条件与局限性**：依赖局域入射角先验且仅在单层孤立团簇上下文内决策，无法利用相邻层共线约束；对辐照或电荷扩散变化须重新标定训练。
+7. **开源实现**：集成于 ATLAS Athena 软件栈（无独立第三方 GitHub 仓库）。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 针对 `Front30` 3-prong $\tau$ 第 1 硅面中位间距仅 `54.6 μm`（`48a9e3d` 35 μm 合并率高达 `84.4%`），提取所有 `n_pix >= 2` 或高荷团簇的 `5×5`/`7×7` 原始 2D 像素电荷窗口送入轻量化 2D-CNN + MDN（`SmartPixStampNet`），同步输出多重数 $P(N=0\text{ [dark]},1,2,\ge 3)$、最多 $K=3$ 个亚像素坐标 $(x_k, y_k)$ 与异方差误差 $(\sigma_{x,k}, \sigma_{y,k})$ 及 `32d` 形态嵌入 $\mathbf{e}_{\text{morph}}$。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 的 `fast_rdf_extractor.hpp` 仅保留 `0.25`-pixel 量化单质心与标量 `pix_n_pix`，永久假设“1 团簇 = 1 粒子”；MDN 拆簇直接恢复密集核心被合并的 $\tau$/charm 子径迹。
+10. **潜在创新空间**：**Shower-Axis-Conditioned MDN**——将量能器主轴斜率 $(\hat{t}_x, \hat{t}_y)$ 经 FiLM 注入单遍拆簇网络，并将 MDN 协方差直接作为观测权重矩阵 $\mathbf{W}_i = \boldsymbol{\Sigma}_i^{-1}$ 传入无方差地板的 `IEEE-FP64 NDIVE-Billoir-v2`。
+
+---
+
+### P0-2. CMS DeepCore（高能喷注核心多层原始 2D 像素图卷积寻迹） `[Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：*DeepCore: Convolutional Neural Network for high $p_T$ jet tracking*；Valerio Bertacchi（on behalf of the CMS Collaboration）；2019；CTD / CMS 追踪研讨会 `[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:1910.08058](https://arxiv.org/abs/1910.08058)。
+3. **核心科学问题**：TeV 级高 $p_T$ 喷注核心中像素团簇严重重叠，传统逐层手工拆簇 + 组合模式识别在小 $\Delta R$ 区间遭遇效率塌缩、高虚假率与组合爆炸。
+4. **模型架构与训练机制**：绕过显式逐层手工拆簇，直接沿喷注轴对齐并裁剪像素探测器**多层连续原始 2D 像素电荷窗口**作为多通道张量输入 2D CNN，跨层并行关联像素电荷脊线，直接预测带位置与方向的原始径迹种子（proto-tracks）。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在 $p_T^{\text{jet}} > 1\text{ TeV}$ 高 $p_T$ QCD 喷注基准上，相对理想 MC 真值种子效率跌落 **< 1%**（小 $\Delta R$ 保持平坦），虚假率压低至 **< 5%**，平均运行时间仅为标准 CMS `jetCore` 迭代步骤的 **~15%**。
+6. **适用条件与局限性**：依赖较准确的喷注/簇射主轴对齐中心；固定 2D 局部裁剪窗口视野受限于高密度核心，须与全局稀疏追踪骨干协同。
+7. **开源实现**：集成于 CMS CMSSW 软件栈（无独立 GitHub 公开库）。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` Pinpoint 的 Front 6 层（`30.010 mm` 均匀间距、无磁场平面几何）比 CMS 曲柱面更规整！在 Top-$K=4$ PV/SV 核心处沿射线斜率切变（Ray-Sheared）在线栅格化 `(6, 64×64)`（`1.33 × 1.46 mm` 原生 `20.8 × 22.8 μm` 视场，零额外磁盘开销，GPU 端由 `R3` 副表即时生成）送入 **`Ray-Sheared Foveal-DeepCore`**，零损失捕获共线 $\tau$/charm 母子体与亚百微米 1-prong 拐折脊线。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B `Stream B` 不仅不读原始像素，还将 `512` 簇经 1D 排序硬 `4:1` 池化造成中位 **`9,748 μm`** 模糊；`Foveal-DeepCore` 在核心锥内保持 100% 原生 `20.8 μm` 图像分辨力。
+10. **潜在创新空间**：**Depth-Dilated Pinpoint-DeepCore**——令 6 层卷积感受野按每模组 `2.967 X_0` 钨板 Highland 散射展宽自适应扩张，并增加逐像素“PV 径迹 / 衰变子径迹 / EM 簇射 / 暗噪”四类辅助掩码监督。
+
+---
+
+### P0-3. CMS Smart Pixels（上）：单层 2D 像素电荷图 MDN 运动学与不确定度推理 `[Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：*Smartpixels: Towards on-sensor inference of charged particle track parameters and uncertainties*；Jennet Dickinson, Rachel Kovach-Fuentes, Lindsey Gray, Morris Swartz, Giuseppe Di Guglielmo et al.（23 authors）；Dec 2023；NeurIPS ML4PS / `FERMILAB-PUB-23-513-CMS-ETD-PPD` `[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2312.11676](https://arxiv.org/abs/2312.11676)。
+3. **核心科学问题**：突破“像素传感器仅输出哑 2D 质心”的传统假设，直接从单层精细 2D 像素电荷分布（及多时间片演化）推断带电粒子亚像素位置、局域参数与经标定的异方差不确定度。
+4. **模型架构与训练机制**：面向边缘硬件协同设计的轻量化 Conv2D/1D + Dense **MDN**，以高斯混合负对数似然（NLL）联合回归位置与协方差 $\sigma$，并结合 QKeras / `hls4ml` 实现 2–8 bit 量化与 28 nm CMOS（`<0.2 mm²`）验证。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在 PixelAV 生成的 Zenodo *Smart Pixel Dataset* 上实现了高精度亚像素位置 $(x, y)$ 与入射角 $(\alpha, \beta)$ 回归，MDN 预测 $\sigma$ 与真实残差分布良好校准，且在 2–8 bit 量化与 `<0.2 mm²` 芯片面积约束下保持稳健。
+6. **适用条件与局限性（Pinpoint `10 μm` 零磁场薄硅硬边界！）**：`[Verified Literature Fact + Pinpoint Audit Fact]` 单层电荷形态对入射角的敏感性严格依赖硅厚/节距纵横比（CMS 为 `100 μm` 厚 + `3.8 T` 磁场洛伦兹漂移）。**Pinpoint 传感器仅 `10.0 μm` 厚、pitch `20.8 × 22.8 μm` 且 `B = 0.0 T`**，前向 $\tau$ 子体中位 $\theta = 18.1\text{ mrad}$ 的几何扫掠仅 **`0.18 μm`（P90 `0.74 μm` = `0.035` 像素）**，**单层像素图对前向倾角/$p_T$ 物理上无直接信号**！信息集中在 `48a9e3d` `3 μm` 扩散亚像素质心（`6.00 → 3.86 μm`）、合并多径迹拆分、`<20 μm` `2× MIP dE/dx` 重叠及单像素暗噪区分。
+7. **开源实现**：[smart-pix/smart-pixels-ml](https://github.com/smart-pix/smart-pixels-ml) | [fastmachinelearning/hls4ml](https://github.com/fastmachinelearning/hls4ml)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 严守 `10 μm` 薄硅边界，构建 **`SmartPixStampNet`（`5×5`/`7×7` 2D-CNN + MDN）**，**不回归单平面角度/$p_T$**，专门预测：(1) 亚像素偏移修正 $(\Delta x_i, \Delta y_i)$ 与异方差协方差 $\boldsymbol{\Sigma}_i$；(2) 合并 2/3-径迹拆簇分量；(3) `32d` 局部电荷形态嵌入 $\mathbf{e}_i$（编码扩散对称性、双峰性、`2× MIP` 重叠与暗噪特征），以常数 $\mathcal{O}(1)$ 每簇代价注入下游主干。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 与原质心基线均对单像素/多像素/合并团簇施加同方差先验且丢弃全部 2D 电荷形态；`SmartPixStampNet` 保留完整 `5×5`/`7×7` 电荷图信息并输出异方差精度权重。
+10. **潜在创新空间**：将 `SmartPixStampNet` 预测的异方差协方差 $\boldsymbol{\Sigma}_i$ 与 `FP64 NDIVE-Billoir-v2` 联合隐式微分，自动降权含 $\delta$-电子拖尾或未完全拆分重叠团簇的离群点。
+
+---
+
+### P0-4. CMS Smart Pixels（下）：传感器内 AI 滤波与非理想几何/噪声/辐照鲁棒性 `[Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - *Smart Pixels: In-pixel AI for on-sensor data filtering*；Benjamin Parpillon, Chinar Syal, Jieun Yoo, Jennet Dickinson, Morris Swartz, Giuseppe Di Guglielmo, Nhan Tran, Farah Fahim et al.；Jun 2024 `[Preprint]`。
+   - *Robustness of the smartpixels classifier for different simulated sensor geometries and non-ideal detector conditions*（亦称 *Sensor Co-design for smartpixels*）；Danush Shekar, Ben Weiss, Morris Swartz, Corrinne Mills, Jennet Dickinson, Lindsey Gray et al.（~35 authors）；Oct 2025；submitted to *NIM-A* `[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2406.14860](https://arxiv.org/abs/2406.14860) | [arXiv:2510.06588](https://arxiv.org/abs/2510.06588)。
+3. **核心科学问题**：量化像素电荷形态神经网络在不同传感器厚度、像素节距、电子学噪声（ENC）与强辐射损伤下的域偏移退化，以及传感器-算法协同设计与噪声重训练的恢复能力。
+4. **模型架构与训练机制**：28 nm CMOS 异步触发 2 层组合数字网络用于传感器内过滤；系统扫描硅厚、pitch、外磁场、噪声注入（ENC `~30–55 e-`）与辐射损伤电荷捕获模型，评估迁移退化与域适配重训练。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]`
+   - `arXiv:2406.14860`：仅凭局部像素电荷分布即可拒绝 **39%–75.4%** 低 $p_T$ 背景径迹，数字网络功耗仅 **`~300 μW`**（总功耗 `~6 μW/pixel`，ENC `~30–55 e-`）。
+   - `arXiv:2510.06588`：CMS HL-LHC 平面传感器几何下达 **$(91.9 \pm 0.7)\%$ 信号效率**与 **$(29.7 \pm 1.0)\%$ 数据缩减**；辐射损伤使信号效率绝对下降 **`30%–60%`**，但经重训练几乎完全恢复；在噪声注入数据集上重训练后，性能保持在无噪基线 **`6%`** 以内。
+6. **适用条件与局限性**：铁证像素形态 ML 对传感器物理数字化参数（扩散 $\sigma_{\text{diff}}$、暗噪率 $r_{\text{dark}}$、ENC、阈值）极度敏感——在零扩散 `dbbdb51` 上直接训练必在真实 `48a9e3d` 体制塌缩。
+7. **开源实现**：[smart-pix/smart-pixels-ml](https://github.com/smart-pix/smart-pixels-ml)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 驱动 **`DiffSensor` 物理参数化数字化域随机化**（附 Provenance 守卫严防对 `48a9e3d` 施加双重扩散）：训练期在 `dbbdb51` 原始像素上动态采样 $\sigma_{\text{diff}} \in [0, 5]\,\mu\text{m}$、$r_{\text{dark}} \in [0, 3\times 10^{-5}]$ 与 ENC $\in [10, 60]\,e^-$，确保 `SmartPixStampNet` 与全像素主干无缝跨 `dbbdb51 → 48a9e3d → 实测束流` 迁移。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 绑定冻结 `dbbdb51` 缓存，遇 `48a9e3d PixDark=1e-5` 立即爆仓丢弃 `40.3%–76.3%` 真 $\tau$ 簇；原 Gen6 静态门控 `>0.24 MIP || n_pix>=2` 对 ENC 或扩散漂移缺乏自适应能力。
+10. **潜在创新空间**：反向开展 **Pinpoint 传感器-算法 Co-Design 灵敏度扫描**（定量对比 `10 μm` vs `25/50 μm` 硅厚与不同扩散/阈值对 $\nu_\tau$ 1p/3p 与暗噪分离的物理收益，直接服务 FASER Upgrade 硬件 TDR）。
+
+---
+
+### P0-5. LHCb ETX4VELO（无磁场前向像素顶点探测器的三元组 GNN 寻迹） `[Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - *Graph Neural Network-Based Pipeline for Track Finding in the Velo at LHCb*；Anthony Correia, Fotis I. Giasemis, Nabil Garroum, Vladimir Vava Gligorov, Bertrand Granado；Jun 2024（CTD 2023，2025 修订）`[Preprint]`。
+   - 工程扩展：*Graph Neural Network-Based Track Finding in the LHCb Vertex Detector*（`arXiv:2407.12119`, 2024）；FPGA/GPU 部署对比（`arXiv:2504.10255`, 2025）`[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2406.12869](https://arxiv.org/abs/2406.12869) | [arXiv:2407.12119](https://arxiv.org/abs/2407.12119) | [arXiv:2504.10255](https://arxiv.org/abs/2504.10255)。
+3. **核心科学问题**：无磁场前向像素顶点探测器（LHCb VELO）中粒子近似直线运动，但 $e^+e^-$ 光子转化与紧凑衰变分叉产生大量**共享像素击中（shared hits）**，常规边分类 + 弱连通分量（WCC）会将不同径迹错误粘连并导致高虚假率与低电子效率。
+4. **模型架构与训练机制**：五阶段管道：MLP 度量嵌入 $\to$ $k$-NN 跨层建图 $\to$ Edge GNN 剪枝 $\to$ **Triplet 边-边线图 GNN**（以保留边为节点，对共享中间击中的相邻边对 $(e_{ij}, e_{jk})$ 分类是否同属一条平滑轨迹，原生允许 $e^+e^-$ 或衰变分叉共享起始击中而不粘连）$\to$ 阈值 + WCC。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 相对 LHCb Run 3 全 GPU 触发系统 *Allen* 的生产级 VELO 算法，ETX4VELO 将虚假径迹率从 **> 2% 降至 < 1%**（减半以上），同时显著提升**电子（electrons）**与仅留迹于 VELO 的径迹效率，并通过 CUDA/TensorRT 满足 *Allen* 实时吞吐需求。
+6. **适用条件与局限性**：依赖相邻三层局部直线/平滑曲率假设；厚钨靶后的强散射或 1-prong 拐折会降低标准二分类三元组得分；五阶段串联梯度未完全端到端打通。
+7. **开源实现**：[gdl4hep/etx4velo (CERN GitLab)](https://gitlab.cern.ch/gdl4hep/etx4velo)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` Pinpoint Front 6 / Interm 6 层与 VELO 同属**无磁场前向平面像素阵列**，将 ETX4VELO 三元组机制嵌入 `PA-FlatFormer` 潜空间（`ETX4VELO Triplet-Kink GNN`），注入跨平面斜率跳变 $(\Delta t_x, \Delta t_y)$ 与局域能量估计散射窗，精准区分共享击中直径迹、$\gamma \to e^+e^-$ 零夹角对产生与 $\tau$/charm 衰变分叉。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B `extract_tracklets_gpu` 用硬编码 `max_per_plane=64` + `p=8 GeV`（`388 μm` 窗）+ `min(dim=-1)` 丢弃 `74.21%` 真 $\tau$ 簇且完全无法处理共享击中；三元组线图原生解开共享击中与近距分叉。
+10. **潜在创新空间**：**4-State Physics Triplet Head（四态物理三元组头）**——将二分类三元组升级为四态分类 $[P_{\text{same-track}}, P_{\text{kink/decay}}, P_{\text{shared-fork/pair}}, P_{\text{fake}}]$，把 1-prong $\tau$ 拐折与共享击中分叉发现直接前移至像素三元组几何推理阶段。
+
+---
+
+### P0-6. Belle II Kink Finder（像素/顶点探测器飞行中衰变拐折重建） `[Published]`
+1. **完整标题、作者、年份、会议/期刊**：*Kink Finder at Belle II*；Denis Bodrov, Xinping Xu, Dmitrii Gavrilov, Pavel Pakhlov et al.（Belle II Collaboration, 30 authors）；Nov 2025 submitted / Mar 2026 rev.；*Nuclear Instruments and Methods in Physics Research Section A (NIM-A)* 2026 `[Published]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2511.14171](https://arxiv.org/abs/2511.14171)。
+3. **核心科学问题**：标准寻迹假设单条光滑连续径迹，当带电粒子发生飞行中弱衰变（$\tau \to \pi/e/\mu$、$K^\pm/\pi^\pm$）或大角散射产生方向折转（**kink**）时，标准算法丢失子径迹、产生克隆假径迹并严重劣化 PID。
+4. **模型架构与训练机制**：面向 Belle II PXD/SVD 硅像素+微条与漂移室，设计专用 **Kink Finder** 模块：显式搜寻在探测器内部空间点相交的一对“母体-子体”分段径迹，联合约束拐折点三维相交顶点与散射/衰变运动学一致性，并规划 GNN 化下一代拐折重建。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在 Belle II 仿真基准中，Kink Finder 取得 **~40%** 飞行中拐折重建效率，较标准寻迹算法（**~11%**）提升约 **3.6 倍**，并显著压制克隆径迹与 $K/\pi$ PID 误判。
+6. **适用条件与局限性**：极短飞行距离或被多次散射淹没的极小拐折角仍存在几何上限；当前生产版为独立几何拟合模块，尚未与底层像素拆簇端到端联合微分。
+7. **开源实现**：集成于 Belle II `basf2` 框架（无独立第三方仓库）。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 直击 `Front30` 1-prong $\tau$ 拐折（实测中位偏转角 **`4.9 mrad`** vs 理论角分辨 **`0.47 mrad`** = `8.6σ` 信号！）：为 `MaskFormer` 8 个 Vertex/Kink Slots 增加显式母体-子体分段相交监督，回归 $(x_{\text{kink}}, y_{\text{kink}}, z_{\text{kink}})$、3D 拐折角 $\theta_{\text{kink}}$ 与真衰变 vs 核散射/Molière 散射分类 logit。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 无任何 1-prong 拐折搜索机制且用 `150 μm` Billoir 地板抹平 `86.7%` 1-prong $d_0$；引入显式分段相交 Kink Slots 与无地板 `FP64 NDIVE-Billoir-v2` 完整释放 1-prong 信号。
+10. **潜在创新空间**：**Material-Aware $z$-Prior Kink Finder**——利用 Pinpoint 精确已知的周期性 `5 mm W` 钨板与 `6 mm` 空气隙边界 $X_0(z)$：核散射必发生于钨板 $z$ 区间，而空气隙内的拐折几乎必然是 $\tau$/charm 弱衰变，为 Pinpoint 独有的强物理鉴别先验。
+
+---
+
+### P0-7. SPINE (`lartpc_mlreco3d`) 与链式不确定度传播（全分辨率稀疏粒子成像链） `[Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - *Scalable, End-to-End, Deep-Learning-Based Data Reconstruction Chain for Particle Imaging Detectors*；François Drielsma, Kazuhiro Terao, Laura Dominé, Dae Heun Koh；Feb 2021（2024–2025 支撑 ICARUS / SBND *PRD* 物理分析）`[Preprint]`。
+   - *Uncertainty Propagation within Chained Models for Machine Learning Reconstruction of Neutrino-LAr Interactions*；D. Douglas, A. Mishra, D. Ratner, F. Petersen, K. Terao；Nov 2024（2025 更新）`[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2102.01033](https://arxiv.org/abs/2102.01033) | [arXiv:2411.09864](https://arxiv.org/abs/2411.09864)。
+3. **核心科学问题**：在全域占空比 `<1%` 的高分辨稀疏中微子成像探测器中，如何在不降采样前提下端到端完成像素去鬼点（de-ghosting）、语义分割、端点/顶点定位、实例聚合、相互作用 PID 及跨阶段不确定度传播。
+4. **模型架构与训练机制**：四级全稀疏链：(1) 子流形稀疏卷积 **UResNet** 执行逐像素 de-ghosting + 5 类语义分割；(2) **Point Proposal Network (PPN)** 从稀疏多尺度金字塔提议径迹起止点与相互作用顶点；(3) **Graph-SPICE & GrapPA** 聚合碎片与粒子为相互作用图；(4) `2411.09864` 量化上游像素分割/去鬼点误差向下游顶点与中微子分类的链式传播。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 成为 ICARUS / SBND / DUNE 主力全分辨率生产重建链，在去鬼点、语义分割、聚类纯度/效率与相互作用拓扑上全面超越启发式重建，且计算与显存随活跃体素数线性扩展。
+6. **适用条件与局限性**：各向同性 3D 稀疏卷积要求体素邻域连续；Pinpoint 沿 $z$ 轴存在 `30.01 mm`（`~1,440` 像素 pitch）巨大层隙，直接套用 3D 稀疏卷积会跨层断连，必须改用“层内 2D 局部交互 + 跨层投影/图/Transformer 聚合”。
+7. **开源实现**：[DeepLearnPhysics/spine](https://github.com/DeepLearnPhysics/spine) | [DeepLearnPhysics/lartpc_mlreco3d](https://github.com/DeepLearnPhysics/lartpc_mlreco3d)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 借鉴 SPINE 四级解耦模板：(1) 逐像素学习型 **De-darkening**（类似 de-ghosting，替换单一静态电荷硬切）；(2) 稀疏 **Pinpoint-PPN** 从全局初扫描直接提议 Top-$K=4$ PV/SV/Kink 坐标作为 `Foveal-DeepCore` 变焦中心；(3) 链式不确定度传播将上游拆簇/去暗噪方差注入下游 NSBI 尾部校准，防止 `0.1% FPR` 过自信误报。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 无学习型像素去噪、无 PPN 多顶点提议（仅单点 `800 μm` KDE 锚点）且无跨阶段不确定度传递。
+10. **潜在创新空间**：**Cross-Layer Coincidence-Guided Sparse 2D UResNet**——将相邻层 $(l-1, l+1)$ 沿射线投影计数图作为附加通道喂入层内稀疏 2D 网络，兼顾原生 `20.8 μm` 形态与跨 `30 mm` 层隙共线连续性。
+
+---
+
+### P0-8. OctFormer（等点数自适应窗口八叉树稀疏 3D Transformer） `[Published]`
+1. **完整标题、作者、年份、会议/期刊**：*OctFormer: Octree-based Transformers for 3D Point Clouds*；Peng-Shuai Wang；2023；*ACM Transactions on Graphics (SIGGRAPH 2023)* 42(4) `[Published]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2305.03045](https://arxiv.org/abs/2305.03045) | DOI `10.1145/3592131`。
+3. **核心科学问题**：密度极不均匀的 3D 点云在固定物理尺寸划窗下出现严重填充浪费（致密窗爆满、稀疏窗近空），而全局自注意力 $\mathcal{O}(N^2)$ 无法扩展至 20 万点级高分辨场景。
+4. **模型架构与训练机制**：利用八叉树洗牌键（Z-order Morton codes）对稀疏点保序排列，切分为**严格相等点数 $K$** 的 **Octree Attention** 窗口——窗口物理体积随局部点密度完全自适应缩放（零 padding 浪费），并配合步长 $d$ 的 **Dilated Octree Attention** 以严格 $\mathcal{O}(N)$ 复杂度获得全局感受野。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在 ScanNet200 长尾精细分割上超越稀疏体素 CNN **+7.3 mIoU**；在超过 **200,000 点**的大规模点云上运行速度比同类点云注意力**快最高 17 倍**。
+6. **适用条件与局限性**：八叉树洗牌键基于离散网格构建，直接用体素索引编码位置会带来量化误差，且单次 Z-order 排序存在八叉树分支边界不连续。
+7. **开源实现**：[octree-nn/octformer](https://github.com/octree-nn/octformer)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` Pinpoint 像素点云密度反差达 `3–4` 个数量级（簇射核心 `1 mm²` 挤满数百像素 vs 外围 `266×196 mm` 极稀疏）。采用等点数自适应窗口（$K=64$），核心区物理窗口自动收缩至 **`~100–300 μm`** 聚焦 $\tau$/charm 顶点，外围区自动扩张至厘米级捕获大角径迹，全程零 padding 浪费。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B `Stream B` 死板硬切 $r \le 8\text{ mm}$ 与 $8 < r \le 45\text{ mm}$ 并丢弃 $r > 45\text{ mm}$；等点数自适应窗口无参数连续变焦并保留全平面全部击中。
+10. **潜在创新空间**：**Octree/Curve Grouping + Continuous `nD-RoPE` (`P0-11`)**——仅用空间曲线做无填充分组，窗口内注意力严格注入连续微米坐标，彻底消除网格量化损失。
+
+---
+
+### P0-9. FlatFormer（展平窗口注意力高效点云 Transformer） `[Published]`
+1. **完整标题、作者、年份、会议/期刊**：*FlatFormer: Flattened Window Attention for Efficient Point Cloud Transformer*；Zhijian Liu, Xinyu Yang, Haotian Tang, Shang Yang, Song Han（MIT Han Lab）；2023；IEEE/CVF CVPR 2023 `[Published]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2301.08739](https://arxiv.org/abs/2301.08739)。
+3. **核心科学问题**：消除稀疏点云窗口 Transformer 因窗口点数不均导致的动态排序与 padding 开销，使纯 Transformer 点云骨干在吞吐上反超稀疏卷积。
+4. **模型架构与训练机制**：先按窗口与局部坐标字典序排序，随后直接无缝 `reshape` 为严格等长分组 `[num_groups, group_size, C]`（**Flattened Window Attention, FWA**），在相邻层间**交替排序主轴（$X \leftrightarrow Y$）并执行半窗平移（shifted window）**以打通跨组几何信息流。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在 Waymo Open Dataset (1-sweep val) 上比 SST **快 4.6 倍**、比高度优化的稀疏卷积基线 CenterPoint **快 1.4 倍**，同时取得 Overall **L1 mAP / mAPH = 76.1 / 73.4**、**L2 mAP / mAPH = 69.7 / 67.2**。
+6. **适用条件与局限性**：等长展平牺牲严格窗口封闭性，必须依赖交替主轴排序与连续相对位置编码（如 `nD-RoPE`）防止远距无关点干扰注意力权重。
+7. **开源实现**：[mit-han-lab/flatformer](https://github.com/mit-han-lab/flatformer)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 彻底修正 E5-0B `Stream B`“单轴排序 + 不可逆 `4:1` 硬池化”错误，构建 **`Physics-Alternating FlatFormer (PA-FlatFormer)`**：无损 `reshape` 为等长组（$W=64$）并在相邻层交替四组物理主轴——(1) $(t_x, t_y, z)$ 射线轴、(2) $(t_y, t_x, z)$ 正交射线轴、(3) $(z, x, y)$ 同层 2D 像素形态轴、(4) $(r_{\text{PV}}, \phi_{\text{PV}}, z)$ 极角轴——100% 纯 PyTorch `argsort + view + FlashAttention`，零自定义 CUDA 算子，适配 CERN `lxplus` / H100 / T4 / MI100！
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 1D 池化造成 `9.75 mm` 模糊；原 Gen6 `PTv3` 未交替同层 2D 形态轴与跨层射线轴且依赖外部 `spconv` 扩展；`PA-FlatFormer` 一步统一层内 `20.8 μm` 形态与跨 15 层寻迹。
+10. **潜在创新空间**：**`PA-FlatFormer` + `4D-nD-RoPE` (`P0-11`)**——结合 8 档静态长度桶 `torch.compile`，实测预估仅 `~5.3 GFLOPs` / 活性硅事例、`~1.1 GB` 显存即可无截断编码全 15 层像素点云。
+
+---
+
+### P0-10. VoxelNeXt、SPFormer 与 FoveaTer（全稀疏无稠密头感知与中央凹 RoI 变焦） `[Published / Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - **VoxelNeXt**：*VoxelNeXt: Fully Sparse VoxelNet for 3D Object Detection and Tracking*；Yukang Chen, Jianhui Liu, Xiangyu Zhang, Xiaojuan Qi, Jiaya Jia；2023；CVPR 2023 `[Published]`。
+   - **SPFormer**：*Superpoint Transformer for 3D Scene Instance Segmentation*；Jiahao Sun, Chunmei Qing, Junpeng Tan, Xiangmin Xu；2023；AAAI 2023 `[Published]`。
+   - **FoveaTer**：*FoveaTer: Foveated Transformer for Image Classification*；Aditya Jonnalagadda, William Yang Wang, B. S. Manjunath, Miguel P. Eckstein；2021/2022；arXiv `[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2303.11301](https://arxiv.org/abs/2303.11301) (VoxelNeXt) | [arXiv:2211.15766](https://arxiv.org/abs/2211.15766) (SPFormer) | [arXiv:2105.14173](https://arxiv.org/abs/2105.14173) (FoveaTer)。
+3. **核心科学问题**：避免 3D 稀疏骨干末端的稠密 BEV/网格投影显存立方爆炸与空背景算力浪费，实现全程 100% 稀疏目标发现与由粗到细的中央凹（Foveated）局部高分辨率聚焦。
+4. **模型架构与训练机制**：**VoxelNeXt** 彻底取消 sparse-to-dense 转换、稠密头与 NMS，直接从稀疏活跃体素预测 3D 框与追踪关联；**SPFormer** 以超点（superpoints）为交互基元配合 Object Queries 预测实例掩码；**FoveaTer** 先低分辨率全局一瞥定位注视点（fixations），再将高分辨率算力聚焦于高价值/高不确定性 RoI。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` **VoxelNeXt** 在 nuScenes test 达 **64.5 mAP / 70.0 NDS**（val **70.2 AMOTA**；double-flip **66.2 mAP / 71.0 AMOTA**），Waymo Vehicle/Ped/Cyc L1 达 **78.16 / 81.47 / 76.06**；**SPFormer** 刷新 ScanNetv2 隐藏测试集 **+4.3% mAP**（`247 ms`）；**FoveaTer** 在 ImageNet 上配合动态早停获 **+76% 吞吐增益**。
+6. **适用条件与局限性**：中央凹两阶段变焦的召回上限受制于第一阶段粗一瞥的注视点覆盖率，因此必须提议 **Top-$K$（如 $K=4$）多中心注视点**（同时覆盖主顶点 PV 与偏移次级顶点/拐折 SV/Kink）防止单点漏锚。
+7. **开源实现**：[dvlab-research/VoxelNeXt](https://github.com/dvlab-research/VoxelNeXt) | [sunjiahao1999/SPFormer](https://github.com/sunjiahao1999/SPFormer)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 构建 **Coarse-to-Fine Foveated Sparse RoI-Zoom**：(1) **全局全稀疏一瞥**：`PA-FlatFormer` / `HEPTv2` 在全 15 层 `266×196 mm` 无截断稀疏团簇上零丢失运行并由 PPN 提议 Top-$K=4$ PV/SV/Kink 注视中心；(2) **中央凹 `20.8 μm` 变焦**：仅围绕 Top-4 中心在线栅格化 `(4, 6, 64×64)` 原生像素窗送入 `Foveal-DeepCore`（`+0.35 GB` 显存、`+0.45 GFLOPs`），并将精细特征双向回写全局 Track/Vertex Slots。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 依赖脆弱单一 `v_anchor_mm` 静态半径截断；原 Gen6 质心基线对核心与外围采用均一质心粒度；中央凹架构实现“全视野零丢失 + 核心区 `20.8 μm` 无损聚焦”。
+10. **潜在创新空间**：**Uncertainty-Guided Multi-Fixation Foveal Zoom**——由第一阶段顶点协方差与 $\nu_\tau$ 尾边界熵驱动动态多中心聚焦，将原生像素算力精准倾斜给 `0.1%–1% FPR` 难例。
+
+---
+
+### P0-11. PointTransformerX (`3D-GS-RoPE`, CVPRW 2026) & `nD-RoPE` (ICML 2026) `[Preprint]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - **PointTransformerX (PTX)**：*PointTransformerX: Portable and Efficient 3D Point Cloud Processing without Sparse Algorithms*；Laurenz Reichardt, Nikolas Ebert, Oliver Wasenmüller；Apr 2026；**CVPRW 2026 Accepted** `[Preprint]`。
+   - **`nD-RoPE`**：*nD-RoPE: A Generalized RoPE for n-Dimensional Position Embedding*；Boyang Li, Yulin Wu, Sizhe Xu, Nuoxian Huang, Zhonghang Yuan, Shangyi Guo, Shu Yang, Takahiro Yabe；Jun 2026；**ICML 2026 Accepted** `[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2604.24169](https://arxiv.org/abs/2604.24169) (PTX) | [arXiv:2606.12146](https://arxiv.org/abs/2606.12146) (`nD-RoPE`)。
+3. **核心科学问题**：消除 PTv3 / MinkUNet 对硬件绑定自定义 CUDA 稀疏算子的依赖与体素离散化量化损失，并克服 Axial-RoPE 破坏多维空间各向同性的方向伪影。
+4. **模型架构与训练机制**：**`nD-RoPE`** 在连续 Hilbert 空间内用多尺度正则单纯形波矢 $\mathbf{w}_k \in \mathbb{R}^d$ 构造无分解各向同性旋转位置编码 $\langle \mathbf{R}(\mathbf{x}_i)\mathbf{q}_i,\, \mathbf{R}(\mathbf{x}_j)\mathbf{k}_j \rangle = \mathbf{q}_i^\top \mathbf{R}(\mathbf{x}_j - \mathbf{x}_i)\mathbf{k}_j$，使注意力内积严格依赖连续精确相对位移 $(\mathbf{x}_j - \mathbf{x}_i)$；**PointTransformerX** 移除 PTv3 全部稀疏卷积与自定义 CUDA 算子，提出每头可学习正交旋转的 **3D-GS-RoPE** 与线性 Patch Embedding，并支持**推理期免重训动态缩放注意力窗口**。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` **PointTransformerX** 在 ScanNet 上保留 **98.7%** PTv3 精度，同时**参数量锐减 79.2%**（仅占 PTv3 **20.8%** 参数）、推理提速 **1.6×**、峰值显存仅 **~253 MB**、100% 纯 PyTorch 原生跨平台；**`nD-RoPE`** 在 ImageNet-1k / Kinetics-400 / ModelNet40 / SemanticKITTI 全面超越 Axial-RoPE 与 1D 展平。
+6. **适用条件与局限性**：波矢频率谱 $\|\mathbf{w}_k\|$ 须匹配探测器物理动态范围——Pinpoint 横向跨越 **`5 μm`（亚像素）至 `200 mm`（全平面）**（`4×10^4` 倍跨度！），套用通用视觉均匀频带将致高频混叠或低频失敏。
+7. **开源实现**：纯 PyTorch 原生数学定义（十余行代码即插即用适配 FlashAttention；截至 2026-04 尚无独立稳定官方仓库 URL）。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 彻底废除 `0.25`-pixel 整数网格量化与脆弱 `spconv` CUDA 依赖，在 `PA-FlatFormer` 中注入 **Log-Spaced Multi-Scale Physics `4D-nD-RoPE`**：连续坐标取精确 `20.8000 × 22.8000 μm` + `SmartPixStampNet` 精修亚像素坐标，波矢覆盖微米频段（`20–500 μm` 拆簇/冲击参数）、毫米频段（`0.5–15 mm` 拐折/微喷注）与全平面频段（`15–300 mm`），并在稀有 $\nu_\tau$ 评估期可选启用推理期窗口缩放（$W=64 \to 128$）。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 含 `0.25`-pixel 量化与 `geometry_p0.py:455` `+9.6/+11.2 μm` 边缘漂移；原 Gen6 `PTv3` 依赖离散体素序列化与自定义 CUDA 稀疏算子；PTX + `4D-nD-RoPE` 实现纯 PyTorch 零量化连续微米几何。
+10. **潜在创新空间**：**4D Projective-Spatial Simplex RoPE**——在 $(t_x, t_y, x_{\text{local}}, z)$ 四维物理流形上一步统一跨层角距 $\Delta\theta$ 与同层微米欧氏距 $\Delta r_\perp$。
+
+---
+
+### P0-12. EDmamba (2025) & AEGNN (CVPR 2022)（超稀疏像素流时空解耦 SSM 去噪与异步稀疏图） `[Preprint / Published]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - **EDmamba**：*EDmamba: Rethinking Efficient Event Denoising with Spatiotemporal Decoupled SSMs*；Ciyu Ruan, Zihang Gong, Ruishan Guo, Jingao Xu, Xinlei Chen；May 2025（rev. Sep 2025）；arXiv `[Preprint]`。
+   - **AEGNN**：*AEGNN: Asynchronous Event-based Graph Neural Networks*；Simon Schaefer, Daniel Gehrig, Davide Scaramuzza；2022；CVPR 2022 `[Published]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2505.05391](https://arxiv.org/abs/2505.05391) (EDmamba) | [arXiv:2203.17149](https://arxiv.org/abs/2203.17149) (AEGNN)。
+3. **核心科学问题**：神经形态事件相机与硅像素粒子探测器高度同构——在极高分辨率稀疏画幅中，真实物理轨迹被海量独立单像素热/暗噪声淹没；如何在不光栅化降采样前提下以极小算力完成单像素级去噪。
+4. **模型架构与训练机制**：**EDmamba** 将空间热像素噪声与时间背景噪声解耦，用 **Spatial-SSM** 捕获 2D 局域形态差异、用 **Temporal-SSM** 以线性 Mamba 追踪跨时间连续轨迹，仅用 **88.89K 参数**实现逐像素二分类；**AEGNN** 对稀疏像素图执行严格等价的 $L$-hop 增量异步图卷积更新。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` **EDmamba** 在 DVSCLEAN / DND21 / LED / E-MLB 基准上去噪准确率超越近期 Transformer **+2.08%**（DVSCLEAN ROC-AUC **0.9944 / 0.9693**，准确率 **~0.982**），仅需 **88.89K 参数**、**2.27 GFLOPs**，处理 **100,000 个稀疏像素事件仅需 0.0685 秒（68.5 ms）**，速度较近期 Transformer **快高达 36 倍**；**AEGNN** 削减 **200× FLOPs** 与 **8× 延迟**。
+6. **适用条件与局限性**：Pinpoint 的“准时间轴”是 15 层离散束流深度 $z$（非微秒连续时间），须将单向 Causal Temporal-SSM 改造为沿 $z = 1 \leftrightarrow 15$ 的**双向深度 SSM（Bidirectional Depth-SSM）**。
+7. **开源实现**：[gongzihang/EDmamba](https://github.com/gongzihang/EDmamba) | [uzh-rpg/aegnn](https://github.com/uzh-rpg/aegnn)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 部署为 `48a9e3d` 体制下的 **Stage-0 原生像素去暗噪门控（`Pinpoint-EDmamba`）**：面对 `48a9e3d:PixelSD.cc:191-224` 注入的全部 **`16,489`** 个无噪单像素暗击中（精确 `0.000360 MeV = 0.1169 MIP`；单次 ENC 守卫下未过滤 `R1 = 306.8 GB`，而旧 `fast_rdf_extractor.hpp:1160` 离线 Double-ENC 才砍半为 `~8,245` 个截断半正态 `>=0.117 MIP` / `159.7 GB`），以 Intra-Plane Spatial-SSM 识别单像素无扩散孤立暗点 + Bidirectional Cross-Plane Depth-SSM（在射线锥 $(t_x, t_y)$ 排序后沿 $z$ 双向扫描）保留跨层共线真实径迹（含 `<0.24 MIP` 低 Landau 尾迹），以 `<100K` 参数、`<10 ms/evt` 实现 `>99.5%` $\tau$/charm 像素召回与 `>95%` 暗噪压制。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 无暗噪门控直接爆仓丢弃 `40.3%–76.3%` 真 $\tau$ 簇；原 Gen6 静态规则 `>0.24 MIP || n_pix>=2` 无法利用跨层轨迹共线性；`Pinpoint-EDmamba` 实现接近贝叶斯最优的时空解耦去噪。
+10. **潜在创新空间**：结合 **FPR-Asymmetric Focal Recall Loss**（对真 $\tau$/charm 子径迹漏检施加 $10\times$ 惩罚）与 `DiffSensor` 域随机化，保证任意暗噪率 $r_{\text{dark}} \in [0, 3\times 10^{-5}]$ 下信号像素召回 `>99.5%`。
+
+---
+
+### P0-13. SRDTrans (Nature Comput. Sci. 2023) & DeepCAD-RT (Nature Biotech. 2023)（无标签单像素散粒/暗噪声空间冗余自监督去噪） `[Published]`
+1. **完整标题、作者、年份、会议/期刊**：
+   - **SRDTrans**：*Spatial redundancy transformer for self-supervised fluorescence image denoising*；Xinyang Li, Xiaowan Hu, Xingye Chen, ..., Hui Wang, Jiamin Wu, Qionghai Dai et al.；2023；*Nature Computational Science* 3, 1067–1080 `[Published]`。
+   - **DeepCAD-RT**：*Real-time denoising enables high-sensitivity fluorescence time-lapse imaging beyond the shot-noise limit*；Tsinghua University LImIT Lab；2023；*Nature Biotechnology* 41, 282–292 `[Published]`。
+2. **核验 DOI / arXiv ID / 官方链接**：DOI [10.1038/s43588-023-00568-2](https://doi.org/10.1038/s43588-023-00568-2) (SRDTrans) | DOI [10.1038/s41587-022-01450-8](https://doi.org/10.1038/s41587-022-01450-8) (DeepCAD-RT)。
+3. **核心科学问题**：真实科学传感器运行中无法获得成对“干净真值”，且像素级散粒/暗电流噪声统计独立；如何在无真值标签与低采样冗余下剥离单像素噪声而不像 CNN 那样过度平滑高频点源峰值。
+4. **模型架构与训练机制**：利用“物理信号具空间/演化相关性、像素暗/散粒噪声逐像素独立”的统计原理，**SRDTrans** 通过 **3D 正交空间冗余采样**构造互补输入-目标对，以轻量时空 Transformer 最小化自监督重构误差（全局最优解收敛于无偏干净条件期望 $\mathbb{E}[S_i \mid \mathbf{X}_{\setminus i}]$），克服 3D U-Net 低通频谱偏置以锐利保留高频微弱点源。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` 在时间冗余失效的低帧率（`0.3 Hz`）极低信噪比钙成像与单分子定位显微（SMLM）基准上，SRDTrans 将原始输入（约 **-0.83 dB**）恢复至 **~19.62 dB**，较 DeepCAD（**~13.10 dB**）实现 **+6.5 dB** 保真度跃升，显著保留高频微结构；DeepCAD-RT 验证了 TensorRT 实时采集端部署。
+6. **适用条件与局限性**：纯层内 2D 空间盲点自监督要求信号 PSF 跨越 $\ge 2$ 像素；在 Pinpoint `dbbdb51`（零扩散、`95.6%` 单像素击中）下，纯层内盲点会抹平真实单像素物理击中——**必须沿跨层物理轨迹轴（利用相邻层 $l-1, l+1$ 预测当前层 $l$）实施跨层空间冗余（Cross-Plane SRD）**！
+7. **开源实现**：[cabooster/SRDTrans](https://github.com/cabooster/SRDTrans)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 为 `Pure-SSL (r==14)` 及未来真实束流取数提供零标注在线去噪与热像素屏蔽引擎（**`Cross-Plane SRD`**）：随机掩蔽硅平面 $l$，由其余层 $(1\dots 15 \setminus \{l\})$ 与 `3 μm` 扩散邻域预测层 $l$ 响应；由于电子学暗噪与热像素跨层严格独立，任何单层孤立暗点无法被预测，而真实单像素轨迹必留跨层共线冗余，实现零标注 Sim-to-Real 去噪域自适应。
+9. **与 E5-0B（及 Gen6 质心基线）的精确差异**：E5-0B 与原 Gen6 蓝图均无面向真实束流电子学漂移、热像素突变与未知暗电流分布的自监督像素去噪适配机制。
+10. **潜在创新空间**：**`Cross-Plane SRD-EDmamba`**——在 MC 上有监督训练 `Pinpoint-EDmamba`，在无标注 `Pure-SSL (r==14)` 或真实束流数据上启用跨层盲层 SRD 自监督微调，闭合全像素架构通向 CERN 真实运行的最后一环。
 
 ---
 
@@ -646,7 +888,7 @@ flowchart TD
 | **C4** | **PELICAN** | 2023–24 / JHEP `[Published]` | $S_N$-equivariant + Lorentz-invariant 2-tensor aggregator ($p_i \cdot p_j$ only) | Top accuracy & explainability with minimal parameters | ★★★☆☆ (Orthogonal branch) |
 | **C5** | **ParticleNet / DGCNN** | 2019–20 / TOG, PRD `[Published]` | Dynamic latent $k$-NN EdgeConv; $\mathcal{O}(Nk)$ | Established particle-cloud paradigm | ★★★☆☆ (Superseded by C6/C7) |
 | **C6** | **Point Transformer V3 (PTv3)** | 2024 / CVPR Oral `[Published]` | Space-filling curves (Z-order/Hilbert) + window FlashAttention + xCPE | Receptive field $16 \to 1024$, **~3× speed**, **~10× memory**, 20+ SOTA | ★★★★★ (Primary 3D backbone) |
-| **C7** | **HEPT** | 2024 / ICML Oral `[Published]` | $E^2\text{LSH}$ (OR/AND buckets) hardware-friendly near-linear point attention; $\mathcal{O}(N)$ | SOTA latency-accuracy Pareto frontier on HEP point clouds | ★★★★★ (Dense pixel backbone) |
+| **C7** | **HEPT, HEPT-Tracking & HEPTv2** *(+Dir P0)* | 2024–26 / ICML Oral, ML4PS, arXiv `[Pub/Pre]` | $E^2\text{LSH}$ (OR/AND buckets) + **HEPTv2 sectorized cluster-free track decoder**; $\mathcal{O}(N)$ | **HEPTv2**: TrackML **98.6% DM eff / 0.8% fake** (`+4.5%` vs prior Transf.), **~15 ms / 0.4 GB** A100, linear to `5e5` hits | ★★★★★ (Priority #1 full-pixel backbone) |
 | **C8** | **Object Condensation** | 2020 / EPJC `[Published]` | Grid-free latent attractive/repulsive potential + condensation confidence $\beta$ | End-to-end CMS HGCAL (6M channels) & TrackML reconstruction | ★★★★☆ (Shower splitting) |
 | **C9** | **MLPF & MLPF FM** *(Dir B+C)* | 2024 / Comm. Phys., 2026 / PRX Intell. `[Published]` | Scalable tracker+calorimeter PF reconstruction; frozen PF latents as HEP FM | Linear GPU scaling; linear head beats MET baselines with **~35× fewer params** | ★★★★★ (Phase-0C PF FM) |
 | **C10** | **HGPflow** *(Dir B+C)* | 2023–25 / EPJC `[Published]` | Hypergraph incidence matrix $I_{ve}$ ($\sum_e I_{ve}=1$ energy conservation) + partitioning | Outperforms rule-based PF & ML baselines on full $pp$ & $e^+e^-$ events | ★★★★☆ (Energy-conserving fusion) |
@@ -747,17 +989,20 @@ flowchart TD
 
 ---
 
-### C7. HEPT（Locality-Sensitive Hashing-Based Efficient Point Transformer） `[Published]`
-1. **完整标题、作者、年份、会议/期刊**：*Locality-Sensitive Hashing-Based Efficient Point Transformer with Applications in High-Energy Physics*；Siqi Miao, Zhiyuan Lu, Mia Liu, Javier Duarte, Pan Li；2024；ICML 2024 (Oral) `[Published]`。
-2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2402.12535](https://arxiv.org/abs/2402.12535)。
-3. **核心科学问题**：HEP 探测器产生数千至数万不规则稀疏点云，标准 $\mathcal{O}(N^2)$ Transformer 不可扩展而 GNN/$k$-NN 在 GPU 上严重受限于不规则访存。
-4. **模型架构与训练机制**：基于 **$E^2\text{LSH}$ 的 OR/AND 局部敏感哈希**，将物理/潜空间中相近点云高效哈希至定长规整桶（regular buckets），在桶内执行硬件高度友好的稠密分块矩阵注意力，以**近线性复杂度 $\mathcal{O}(N)$** 近似高斯/径向核注意力，彻底无需稀疏邻接表。
-5. **关键实验结果（核验）**：`[Verified Literature Fact]` ICML 2024 Oral 证实 HEPT 在 HEP 径迹重建与大规模点云物理任务上以极低延迟大幅超越 GNN 与 Performer/Linformer 等线性注意力，处于精度-吞吐双重帕累托前沿。
-6. **适用条件与局限性**：极端高能密集电磁簇射核心可能出现局部桶溢出，需多轮 OR-LSH 保证召回。
-7. **开源实现**：[Graph-COM/HEPT](https://github.com/Graph-COM/HEPT)。
-8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 升级 E5-0B 存在 `4,096` 截断瓶颈的 `RawPixelPETMicroJetStreamB` 与全量能器 3D 编码，在不截断高密度原始像素击中前提下实现近线性全局交互，并与 PTv3 互补（PTv3 静态物理曲线 vs HEPT 可学习潜空间动态 LSH 聚类）。
-9. **与 E5-0B 的精确差异**：E5-0B 对原始像素截断/子采样以控显存，可能丢失次级顶点附近微弱单像素位移线索；HEPT 支持全像素无截断近线性编码。
-10. **潜在创新空间**：令 HEPT 的 LSH 哈希投影由径迹参数监督，实现“哈希即初步径迹聚类”。
+### C7. HEPT、HEPT-Tracking (ML4PS 2025) & HEPTv2 (2026)（局部敏感哈希近线性点云 Transformer 与单阶段无聚类寻迹） `[Published / Preprint]` *(交叉参见 Section 1B `Direction P0`)*
+1. **完整标题、作者、年份、会议/期刊**：
+   - **HEPT**：*Locality-Sensitive Hashing-Based Efficient Point Transformer with Applications in High-Energy Physics*；Siqi Miao, Zhiyuan Lu, Mia Liu, Javier Duarte, Pan Li；2024；ICML 2024 (Oral) `[Published]`。
+   - **HEPT-Tracking**：*Locality-Sensitive Hashing-Based Efficient Point Transformer for Charged Particle Reconstruction*；Shitij Govil, Jack P. Rodgers, Yuan-Tang Chou, Siqi Miao, Amit Saha, Advaith Anand, Kilian Lieret, Gage DeZoort, Mia Liu, Javier M. Duarte, Pan Li, Shih-Chieh Hsu；2025 年 10 月；NeurIPS 2025 Workshop: ML4PS `[Preprint]`。
+   - **HEPTv2**：*HEPTv2: End-to-End Efficient Point Transformer for Charged Particle Reconstruction*；Siqi Miao, Shitij Govil, Jack P. Rodgers, Mia Liu, Javier Duarte, Shih-Chieh Hsu, Yuan-Tang Chou, Pan Li；2026 年 6 月；arXiv `[Preprint]`。
+2. **核验 DOI / arXiv ID / 官方链接**：[arXiv:2402.12535](https://arxiv.org/abs/2402.12535) (HEPT) | [arXiv:2510.07594](https://arxiv.org/abs/2510.07594) (ML4PS 2025) | [arXiv:2606.20437](https://arxiv.org/abs/2606.20437) (HEPTv2)。
+3. **核心科学问题**：HEP 探测器产生数万至数十万不规则稀疏点云，标准 $\mathcal{O}(N^2)$ Transformer 不可扩展，而传统 GNN/$k$-NN + Object Condensation + DBSCAN 聚类在 GPU 上严重受限于不规则访存与后处理瓶颈。
+4. **模型架构与训练机制**：**HEPT** 基于 **$E^2\text{LSH}$ 的 OR/AND 多表局部敏感哈希**将物理/潜空间邻近点映射至定长规整桶内执行硬件友好的稠密分块矩阵注意力（近线性 $\mathcal{O}(N)$）；**HEPTv2 (`arXiv:2606.20437`)** 进一步摒弃 Object Condensation 与慢速 DBSCAN 后处理，将 LSH 局部感知点编码器与轻量级**分区径迹解码器（sectorized track decoder）**直接耦合，实现全链路单阶段无聚类端到端监督寻迹。
+5. **关键实验结果（核验）**：`[Verified Literature Fact]` **HEPT**（ICML 2024 Oral）大幅超越 GNN 与 Performer/Linformer 线性注意力；**HEPTv2**（`arXiv:2606.20437`）在 TrackML 全事例追踪基准达到 **98.6% 双多数寻迹效率（double-majority efficiency）**与 **0.8% 虚假率（fake rate）**（较此前最强 Transformer 提升 **+4.5%**，较高度优化的 GNN 管道提升 **+1.1%–2.2%**），在单张 NVIDIA A100 上单事例推理仅 **~15 ms**、峰值显存仅 **0.4 GB**，且在高达 **$5 \times 10^5$ 击中**时保持近似线性扩展。
+6. **适用条件与局限性**：原始 $E^2\text{LSH}$ 在笛卡尔 $(x,y,z)$ 或 $(\eta,\phi,r)$ 空间分桶；在 Pinpoint 无磁场前向几何中，相邻层 $z$ 跨度 `30–150 mm` 而横向位移仅 `0.02–2 mm`，若直接在实验室 $(x,y,z)$ 分桶会拆分跨层同径迹点——**必须改在投影锥角空间 $(t_x, t_y) = ((x-x_0)/(z-z_0), (y-y_0)/(z-z_0))$ 上执行 LSH**，并配合多轮 OR-LSH 消除单一空间填充曲线的边界切割（boundary-cut）。
+7. **开源实现**：[Graph-COM/HEPT](https://github.com/Graph-COM/HEPT) | [Graph-COM/HEPTv2](https://github.com/Graph-COM/HEPTv2)。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` 彻底废除 `N_MAX_CLUSTERS = 4096` / `max_pix = 2048` 静默截断，将 **Projective-Cone HEPTv2** 部署为 Priority #1 全像素骨干（与 `PA-FlatFormer + 4D-nD-RoPE` (`P0-9/P0-11`) 互补对比）：在 $(t_x, t_y, z_{\text{norm}})$ 空间做 OR/AND $E^2\text{LSH}$ 分桶，使跨 15 层共线径迹自动聚合进同一规整哈希桶，而孤立 `48a9e3d` 暗像素高度分散、无法形成跨层重合，以 `~0.4 GB` 级显存端到端编码 `4,000–20,000` 全像素击中。
+9. **与 E5-0B 的精确差异**：E5-0B 对像素实施 `4096 → 2048 → 384/512` 逐级硬截断与不可逆 1D `4:1` 池化（`9.75 mm` 模糊）；Projective-HEPTv2 实现零截断、无聚类、近线性全 15 层原生像素编码。
+10. **潜在创新空间**：**Multi-Anchor Shifted Projective LSH**——在 OR 哈希表中同时混合以 PV 为原点的射线坐标 $(t_x^{\text{PV}}, t_y^{\text{PV}})$ 与相邻层局部斜率坐标，确保偏移 `0.1–2 mm` 的次级顶点（SV）与 1-prong $\tau$ kink 子径迹同样以近 100% 概率落入共享注意力桶。
 
 ---
 
@@ -823,9 +1068,9 @@ flowchart TD
    - **径迹重建（PRX 2025）**：在 TrackML 基准实现 **97% 径迹重建效率**与 **0.6% 极低假径迹率**（单事例约 **100 ms**），彻底移除启发式聚类后处理。
 6. **适用条件与局限性**：小目标训练早期存在 Hungarian 匹配梯度稀疏问题，需配合 Mask2Former 多层级深监督与 Masked Attention 缓解。
 7. **开源实现**：[umami-hep/salt](https://github.com/umami-hep/salt) | [facebookresearch/Mask2Former](https://github.com/facebookresearch/Mask2Former) | [JonasSchult/Mask3D](https://github.com/JonasSchult/Mask3D)。
-8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` **Pinpoint-Gen6 硅像素与衰变拓扑的核心范式革命**：部署 **Unified Decay-Vertex MaskFormer**，设置 PV 查询 + 多槽 SV/Kink/核交互查询直接作用于硅像素 3D 击中或径迹段，一步输出每个顶点的成员掩码、3D 位置、飞行距离 $L_{xy}/L_z$ 与类型分类（$\tau$ 1-prong kink / $\tau$ 3-prong / charm SV / 核次级顶点 / $\varnothing$）。
-9. **与 E5-0B 的精确差异**：E5-0B 依赖硬阈值 ACORN 边过滤 + 固定规则径迹段 + 独立 Billoir 顶点拟合，信息在“击中 $\to$ 离散径迹段 $\to$ `PHASE3_LCAG_STATS_DIM`”串行漏斗中被不可逆压缩；MaskFormer 打通原始像素到多顶点/1-prong kink 发现的端到端梯度。
-10. **潜在创新空间**：将 MaskFormer 预测的软掩码直接作为权重输入 **NDIVE (`C12`)** 求解精确 3D 顶点与协方差矩阵，兼得神经网络模式发现力与解析几何亚百微米精度。
+8. **向 Pinpoint (FASER Upgrade) 的具体迁移路径**：`[Pinpoint-Gen6 Hypothesis]` **Pinpoint-Gen6 硅像素与衰变拓扑的核心范式革命（交叉参见 Section 1B `Direction P0`）**：部署 **Pixel-Stamp-Fed Dual-Hierarchy MaskFormer**——输入每击中经 `SmartPixStampNet (P0-1/P0-3)` 与 `Pinpoint-DeepCore (P0-2)` 增强的全像素形态嵌入 `[exact_x_um, exact_y_um, z_mm, edep_mip, e_morph]`（前置 `Pinpoint-EDmamba (P0-12)` 去暗噪），设置 **`64` 个 Track Queries**（质心基线回退 `48` 槽）+ `8` 个 Material-Aware PV/SV/Kink Queries 执行双向 Track$\leftrightarrow$Vertex 交叉注意力，并采用**独立 Sigmoid 软重叠掩码（非互斥 Softmax）**，允许紧密 3-prong $\tau$/$e^+e^-$ 共享合并像素团簇，一步输出成员掩码、3D 位置、飞行距离 $L_{xy}/L_z$ 与拓扑类型。
+9. **与 E5-0B 的精确差异**：E5-0B 依赖硬阈值 ACORN 边过滤 + 固定规则径迹段 + 独立 Billoir 顶点拟合，信息在“击中 $\to$ 离散径迹段 $\to$ `PHASE3_LCAG_STATS_DIM`”串行漏斗中被不可逆压缩；Pixel-Stamp-Fed MaskFormer 打通原生 `20.8 μm` 像素到共享击中多顶点/1-prong kink 发现的端到端梯度。
+10. **潜在创新空间**：将 MaskFormer 预测的 Sigmoid 软掩码与 `SmartPixStampNet` MDN 异方差协方差 $\boldsymbol{\Sigma}_i$ 联合作为权重输入无方差地板的 **`IEEE-FP64` NDIVE (`C12`)**，兼得神经网络模式发现力与亚 `10 μm` 解析几何精度。
 
 ---
 
@@ -1303,28 +1548,32 @@ flowchart TD
 
 # Section 7 — Pinpoint-Gen6 Master Transferability, Novelty & Risk Matrix
 
-本节整合全部 6 大研究方向（70 组去重条目 / 95+ 核验文献），严格面向 `E5-0B` 源码实测瓶颈，给出 **8 大跨方向整合支柱** 的迁移可行性、风险等级、盲法/防泄漏前置契约与最小可证伪实验路线。下表所有预期收益均明确标注为 **`[Pinpoint-Gen6 Hypothesis]`**，须在严格盲测（`r <= 11`, `seal_violations = 0`, `Gate-A == 0.0`）下逐项消融验证。
+本节整合 **Priority #1 全像素分辨率专题（Direction P0）** 与全部 6 大研究方向（**83 组去重条目 / 120+ 核验文献**），严格面向 `E5-0B` 源码与 `Pinpoint_G4` 实测瓶颈，给出 **Priority #1 引擎 0（`P0`）+ 8 大跨方向整合支柱（`P1–P8`）** 的迁移可行性、风险等级、盲法/防泄漏前置契约与最小可证伪实验路线。下表所有预期收益均明确标注为 **`[Pinpoint-Gen6 Hypothesis]`**（当前均为 **`未测量`**），须先通过 **强制性独立新子代理训练前逐行代码与物理审计门禁（`G1–G7`）**，并在严格盲测（`r <= 11`, `seal_violations = 0`, `Gate-A == 0.0`）下逐项消融验证。
 
 ## 7.1 Pinpoint-Gen6 Master Transferability & Risk Matrix
 
-| Pillar | Target E5-0B Bottleneck `[Observed Fact]` | Integrated Literature Stack | Expected Physics / Statistical / Compute Gain `[Pinpoint-Gen6 Hypothesis]` | Implementation Risk | Mandatory Anti-Leakage & Stability Preconditions |
+| Pillar | Target E5-0B Bottleneck `[Observed Fact]` | Integrated Literature Stack | Expected Physics / Statistical / Compute Gain `[Pinpoint-Gen6 Hypothesis]` | Implementation Risk | Mandatory Anti-Leakage, Physics Boundary & Audit Preconditions |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| **P1: Hybrid Cross-Modal SuperJEPA + `Pure-SSL`** | Pure-MC 6-ep Phase-0B ignores `Pure-SSL (r==14, 252k)`; `-17.13 pp` drop on uncalibrated `48a9e3d` Birks | **SuperJEPA (`A11`)** + **LeJEPA/SIGReg (`A3`)** + **PoLAr-MAE Tobit Energy Infilling (`A17`)** + **Sonata (`A7`)** + **Point-M2AE Mask (`A10`)** + **SDCLR/RankMe (`A18`)** | Utilizes 252k unlabeled events + full MC; removes EMA overhead; mitigates Birks domain shift; suppresses 3D geometric shortcut & rare-$\nu_\tau$ tail collapse | **Low-Med** | Zero truth cols in `Pure-SSL`; coarse-to-fine mask recomputes `o_route`/`flank` on masked subset only (zero masking leakage); blind per-regime **RankMe** gate |
+| **P0 (PRIORITY #1): Full-Pixel Native `20.8×22.8 μm` Pipeline (`Engine 0`)** | E5-0B degrades native `20.8 μm` resolution by **`16×–470×`** (`+9.6/+11.2 μm` pitch drift, `150 μm` Billoir floor blinding `86.7%` 1-prong $\tau$, `388 μm` `p=8 GeV` window, `2,000 μm` FISTA, `9,748 μm` Stream-B 1D pooling) & truncates **`20.6%–74.7%`** true $\tau$ clusters (`76.3%` under `48a9e3d PixDark=1e-5`); `Front30` `24.4 pp` gap to `E2-I` | **ATLAS NN/MDN (`P0-1`)** + **CMS DeepCore (`P0-2`)** + **Smart Pixels MDN & Co-Design (`P0-3/P0-4`)** + **ETX4VELO Triplet (`P0-5`)** + **Belle II Kink (`P0-6`)** + **SPINE (`P0-7`)** + **OctFormer/FlatFormer (`P0-8/P0-9`)** + **FoveaTer/VoxelNeXt (`P0-10`)** + **PTX `3D-GS-RoPE` / `nD-RoPE` (`P0-11`)** + **EDmamba/SRDTrans (`P0-12/P0-13`)** + **HEPTv2 (`C7`) / MaskFormer (`C11`) / PoLAr-MAE (`A17`)** | Unlocks pixel-pitch-limited `>75%` $\tau$ daughter regime (`8.7/5.8 μm` IP, `54.6 μm` 3-prong merged-cluster splitting, `24.7 μm` 1-prong $d_0$ & `4.9 mrad` kink); `0.00%` cluster truncation (**`R1` raw-pixel `~12.67 GB` obs; `R3` full-morphology `16.41–24.57 GB` obs / `21.96–30.12 GB` w/ truth**); `>99.5%` dark-safe retention under `16,489` raw `48a9e3d` dark pixels; pure PyTorch `O(N)` (`~5.8 GFLOPs`/active evt) | **Low-Med** | **`10 μm` zero-B thin-Si caveat**: NEVER regress single-plane track angle/$p_T$ (`Δx_geom = 0.18 μm` med); target sub-pixel centroid + merged 2/3-track splitting + `2× MIP dE/dx` + dark denoising; **Mandatory fresh-subagent line-by-line `G1–G7` audit** (`exact 20.8000×22.8000 μm`, `0%` truncation, `<12 μm` 100 GeV IP, single-ENC & no-double-diffusion provenance guard) |
+| **P1: Hybrid Cross-Modal SuperJEPA + `Pure-SSL`** | Pure-MC 6-ep Phase-0B ignores `Pure-SSL (r==14, 252k)`; `-17.13 pp` drop on uncalibrated `48a9e3d` Birks | **SuperJEPA (`A11`)** + **LeJEPA/SIGReg (`A3`)** + **PoLAr-MAE Tobit & Cross-Plane Pixel Infilling (`A17`)** + **Sonata (`A7`)** + **Point-M2AE Mask (`A10`)** + **SDCLR/RankMe (`A18`)** | Utilizes 252k unlabeled events + full MC; removes EMA overhead; mitigates Birks & pixel-digitization domain shift; suppresses 3D geometric shortcut & rare-$\nu_\tau$ tail collapse | **Low-Med** | Zero truth cols in `Pure-SSL`; coarse-to-fine mask recomputes `o_route`/`flank` on masked subset only (zero masking leakage); Stage-0 `EDmamba` dark-gating before FPS; blind per-regime **RankMe** gate |
 | **P2: Phase-0C Physics Foundation Pretraining** | Phase-0B only supervises 4 global scalars + coarse relations; wastes Geant4 fine-grained decay & PF truth | **Sophon 30–60-class Neutrino Decay Signatures (`A16`)** + **MLPF Particle-Flow FM (`C9`)** + **OmniLearn(ed) Dual Sup+Gen (`A15`)** + **ATLAS GN3 Origin/Charge Aux (`C14`)** | Amplifies E5-0B's pretraining jump (`+2.42 pp` 4-seed mean vs `18.11%` `800k Unified-SWA`; `+1.57 pp` single-seed `s42` vs `E4-G s42`; note `10×` tighter seed variance is `[Confounded, n=2 indep. pretrains]`); explicitly separates $\tau$ 1p/1p+$\pi^0$/3p/$e$/$\mu$ from $D^0/D^\pm/\Lambda_c$ | **Low** | All signature/PF/origin heads strictly confined to `r in 0..9` pretraining and 100% discarded before inference (`Gate-A == 0.0`); verify against matched-compute scratch control |
 | **P3: PID-Complete Particle-Level Cross-Modal Fusion & Stochasticity** | Global `InfoNCE` kills unique ($U$) & synergy ($S$); pooled `256d` `GatedResidualFusion` destroys track-shower geometry; deterministic point matching | **FactorCL (`B11`)** + **CoMM-JEPA (`B12`)** + **BEVFormer/CMT MCS-Cone Soft Attention (`B7/B8`)** + **Unbalanced OT (`B13`)** + **HGPflow (`C10`)** + **PCME++/Var-JEPA (`B14/B15`)** + **M3-JEPA (`B4`)** | Captures full $R + U + S$; microsecond $32\times 54$ UOT separates charged tracks from neutral $\pi^0$; Var-JEPA NLL "surprise" flags escaping-$\nu$ momentum mismatch | **Medium** | All extrapolation/UOT cost matrices computed strictly from pure observables (zero truth PV/momentum); validate `Modal Dropout` across all 4 regimes |
 | **P4: Near-Linear 3D Point Backbone & High-Throughput Stack** | Truncated `4,096` pixels & local `SpConv`; eager padding overhead (`9.4h` H100/seed); locked at `7.78M` params | **Physics-Curve PTv3 (`C6`)** + **HEPT (`C7`)** + **MIParT (`C2`)** + **FlashAttention-2/3 `varlen` + `FlexAttention` (`E4`)** + **PyTorch 2 `torch.compile` (`E5`)** | Un-truncated 3D hit encoding with 1024-pt receptive field; **2.5–4×** GPU speedup supporting `20M–40M` Gen6 scale | **Low-Med** | Anisotropic $(x/\sigma_x, y/\sigma_y, z/\sigma_z)$ + $(\theta_x, \theta_y, z)$ curves; `dynamic=True` zero graph breaks; `bf16` trunk + strict **IEEE-FP64** geometry (`Billoir/NDIVE/DCA`) + **IEEE-FP32** (no TF32) CARL/eval |
 | **P5: End-to-End Differentiable Decay, Vertex & Filtering Loop** | Hard ACORN edge pruning + non-differentiable Billoir + Gaussian `Highland-MCS` (confusing e-brem with $\tau$ 1-prong kinks) | **Decay-Vertex MaskFormer (`C11`)** + **Forward-Regularized NDIVE (`C12`)** + **Brem-Aware Molière KalmanNet (`F6`)** + **Multi-Hypothesis Topographs/LCAG (`C13`)** | End-to-end gradients through vertexing & non-Gaussian tungsten scattering; direct attack on `F30 PV XY` & `F30 W184 Charm` vs $\tau$ 1-prong/3-prong | **Med-High** | Tikhonov/PV damping + **`IEEE-FP64`** on NDIVE Hessian for forward mrad tracks; Mask2Former deep supervision for small-kink Hungarian matching |
 | **P6: Zero-Drift Tail Unfreezing, MTL Decoupling & Privileged KD** | Stage-2 NP head 100%-frozen (or `E3-E0` collapse); static MTL weights; `ScintOnly_obs` (75.7% events) lags `Front30` by >8 pp | **Lipschitz Tail-HydraLoRA (`D5`)** + **DINOv3 Gram Anchoring (`A8`)** + **HT-Weighted SOPA-pAUC (`D10`)** + **Task-PLE + Regime-FiLM (`D4`)** + **EMA-FAMO / FairGrad (`D2/D3`)** + **UniDistill `F30 -> ScintOnly` (`B9`)** | First safe tail-aware backbone representation adaptation with **zero drift** on `ECE` & `9/9 PV Pulls`; zero-inference-cost `ScintOnly` boost | **Medium** | Spectral-norm bound + KL anchor on Tail-HydraLoRA; must pass full ATLAS `Gate 1/2/3` closure on unified `g_cal_va` |
-| **P7: Modern Optimizers, Scaling Laws & Variance Closure** | Fixed 8-ep cosine blocks scaling; `Gate 4 2t CV = 5.798%`; static single-pass `800k` cache (`-12.1%` in-sample bias) | **Muon / SOAP (`D6/D7`)** + **Physics-Annealed WSD / Schedule-Free (`D8`)** + **LLRD + Greedy Model Soup + late SAM (`D9`)** + **Carpe Datum / Data-Constrained IsoFLOP (`E1/E2`)** + **Full `2.55M` WSD + $K=5$ OOF Mining (`E3`)** | Cuts `Gate 4 2t CV < 3.5%`; 3–5× cheaper domain cooldown (`48a9e3d`); scientifically locks `18.5M–32.0M` Gen6 size via IsoFLOP | **Low** | **Hard Rule (`A Tale of Tails` `E3`)**: zero synthetic/generated events in `0.1% FPR` training or NSBI calibration; strict $K=5$ OOF + HT unbiased weighting |
+| **P7: Modern Optimizers, Scaling Laws & Variance Closure** | Fixed 8-ep cosine blocks scaling; `Gate 4 2t CV = 5.798%`; static single-pass `800k` cache (`-12.1%` in-sample bias) | **Muon / SOAP (`D6/D7`)** + **Physics-Annealed WSD / Schedule-Free (`D8`)** + **LLRD + Greedy Model Soup + late SAM (`D9`)** + **Carpe Datum / Data-Constrained IsoFLOP (`E1/E2`)** + **Full `2.55M` WSD + $K=5$ OOF Mining (`E3`)** | Cuts `Gate 4 2t CV < 3.5%`; 3–5× cheaper domain cooldown (`48a9e3d`); scientifically locks **`11.0M / 21.5M / 35.5M`** Full-Pixel (`Engine 0 + Engines I–III`; Centroid Baseline `8.0M / 18.5M / 32.0M`) Gen6 size via IsoFLOP | **Low** | **Hard Rule (`A Tale of Tails` `E3`)**: zero synthetic/generated events in `0.1% FPR` training or NSBI calibration; strict $K=5$ OOF + HT unbiased weighting |
 | **P8: Modular Physics Operators, Non-Gaussian Posteriors & Diff-Physics** | Single-point `FastMTT`; offline black-box `BirksDR`; `AttnReg/ZeroMHA` got `0.0%` blend weight (low ROI for multi-family blending) | **3D Transport-Hydra / Hybrid HEPT-Hydra (`F1/F2`)** + **Broken-Cl(1,3) L-GATr (`C3`)** + **FMPE Posterior Head (`F3`)** + **OmniFold CR Reweighting (`F4`)** + **Diff-Birks + Unbinned INFERNO (`D11/F7`)** | Modular `Gen6Config` backbone/operator switches & long-term physics extensions inside single strong `PinpointGen6UnifiedNet` ($M \ge 4$ indep. seeds); non-Gaussian invisible-$\nu$ posteriors; analytical $\partial L/\partial \theta_{\text{Birks}}$ robustness | **Med-High** | Verify Hydra ROCm/H100 kernel parity; restrict FMPE ODE inference to offline/preselected candidates; lock exact `Pinpoint_G4` Birks formula |
 
-## 7.2 Phased Falsification Sequence (MVP $\to$ Gen6 Full Closure)
+## 7.2 Phased Falsification Sequence (Priority #1 Full-Pixel Track + MVP $\to$ Gen6 Full Closure)
 
-1. **Phase 1 — High-ROI Low-Risk Upgrades on Existing Trunk (1–2 Weeks Falsifiable)**:
+0. **Phase 0 / Priority #1 Track (`Engine 0` Full-Pixel Unlock + Mandatory Pre-Training Audit Gate `G1–G7`, Running First & In Parallel)**:
+   - **Mandatory Pre-Training Blocker**: Every new/modified C++/Python module MUST pass a **fresh independent subagent line-by-line code & `Pinpoint_G4` physics parity audit (`G1–G7`)** before any HTCondor/Kubeflow run (unit tests alone are never sufficient).
+   - **Lossless Native-Pixel Spine (`P0-1..P0-13` + `C7/C11/A17`)**: Fix `geometry_p0.py:455` exact `20.8000 × 22.8000 μm` pitch, deploy `R3` zero-truncation lossless dual-table CSR + floorless `IEEE-FP64` `NDIVE-Billoir-v2`, then ablate `Pinpoint-EDmamba + Cross-Plane SRD + DiffSensor` (`P0-4/P0-12/P0-13`), `SmartPixStampNet MDN` (`P0-1/P0-3`, respecting the `10 μm` thin-Si no-single-plane-angle caveat), `PA-FlatFormer (4D-nD-RoPE) / Projective-HEPTv2` (`P0-9/P0-11/C7`), `Ray-Sheared Foveal Pinpoint-DeepCore (6×64×64 @ 20.8 μm)` (`P0-2/P0-10`), and `ETX4VELO Triplet-Kink GNN + Belle II Material-Aware Kink Slots` (`P0-5/P0-6/C11`).
+1. **Phase 1 — High-ROI Low-Risk Upgrades on Existing Trunk (Parallel with Phase 0 Pilots)**:
    - Compute & Optimization Spine: **E4/E5** (`bf16` + `torch.compile` + `varlen` + `IEEE-FP64` geometry + `IEEE-FP32` CARL/eval) + **D8** (WSD) + **D6/D7** (Muon vs SOAP vs AdamW) + **D3** (EMA-FAMO) + **D9** (LLRD + Greedy Model Soup).
    - Pretraining & Tail Breakthrough: **P1/P2** (`SuperJEPA + SIGReg + Tobit Energy Infilling + Pure-SSL + Neutrino-Sophon 44-class + CoMM-JEPA` replacing global `InfoNCE`) + **P6** (`Lipschitz Tail-HydraLoRA + DINOv3 Gram Anchoring + Dual-Band SOPA-pAUC + UniDistill F30->ScintOnly`).
 2. **Phase 2 — Architectural Generation Leap (Core Direction B + C)**:
    - Replace truncated encoders & pooled fusion with **Physics-Curve PTv3 / HEPT (`C6/C7`)** + **MCS-Cone CMT / MIParT + Unbalanced OT (`B7/B8/B13/C2`)** + **Decay-Vertex MaskFormer + Forward-NDIVE (`IEEE-FP64`) + Brem-Aware KalmanNet (`C11/C12/F6`)** + **Task-PLE + Regime-FiLM (`D4`)** + **MLPF/HGPflow PF & GN3 Origin/Charge supervision (`C9/C10/C14`)**.
 3. **Phase 3 — Scaling 定型与单一强家族独立多子闭环（`PinpointGen6UnifiedNet`）**:
-   - Run **Carpe Datum / Data-Constrained $3\times 4$ IsoFLOP scaling (`Gen6-S 8.0M / Gen6-M 18.5M / Gen6-L 32.0M`)** with full `2.55M` zero-weight WSD streaming + $K=5$ OOF mining (`E1–E3`) across `r in 0..9` (`2.55M`) + `Pure-SSL` (`252k`).
+   - Run **Carpe Datum / Data-Constrained $3\times 4$ IsoFLOP scaling (`Full-Pixel Engine 0 + Engines I–III: Gen6-S 11.0M / Gen6-M 21.5M / Gen6-L 35.5M`; Centroid Baseline `8.0M / 18.5M / 32.0M`)** with full `2.55M` zero-weight WSD streaming + $K=5$ OOF mining (`E1–E3`) across `r in 0..9` (`2.55M`) + `Pure-SSL` (`252k`).
    - Converge on the **single strong unified family (`PinpointGen6UnifiedNet`) + $M \ge 4$ truly independent end-to-end seeds** (dropping low-ROI heterogeneous 4-family blending), with **Transport-Hydra (`F1/F2`)**, **Broken-Cl(1,3) L-GATr (`C3`)**, **FMPE (`F3`)**, **Differentiable Birks + Unbinned INFERNO-v2 (`D11/F7`)**, and **OmniFold (`F4`)** evaluated as modular `Gen6Config` switches / long-term orthogonal extensions under full **5-Gate ATLAS-NSBI** closure.

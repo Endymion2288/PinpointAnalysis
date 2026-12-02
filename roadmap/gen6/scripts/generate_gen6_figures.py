@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generate 4 publication-grade 300-DPI English scientific figures for Pinpoint-Gen6.
+"""Generate 5 publication-grade 300-DPI English scientific figures for Pinpoint-Gen6.
 
 Outputs written to `roadmap/gen6/figures/`:
   1. fig1_e50b_vs_gen6_architecture.png
   2. fig2_hierarchical_particle_decay_flow.png
   3. fig3_three_phase_training_and_tail_adaptation.png
   4. fig4_controlled_experimental_roadmap_and_scaling.png
+  5. fig5_full_pixel_resolution_pipeline.png
 
 All numerical values for Gen5/E5-0B are strictly code- and log-verified measurements;
 all Gen6 target regimes and estimates are explicitly labeled as Hypotheses / [Est.].
@@ -1813,6 +1814,424 @@ def make_fig4(out_path: Path) -> None:
     plt.close(fig)
 
 
+# ---------------------------------------------------------------------------
+# Figure 5: Priority #1 Full Pixel Resolution Audit & Engine 0 Architecture
+# ---------------------------------------------------------------------------
+def make_fig5(out_path: Path) -> None:
+    fig = plt.figure(figsize=(17.4, 10.8))
+
+    fig.suptitle(
+        "Pinpoint-Gen6 Priority #1 Track (Engine 0): Native 20.8 \u00d7 22.8 \u03bcm Pixel Resolution Audit & Architecture",
+        fontsize=14.2,
+        fontweight="bold",
+        color=PAL["slate"],
+        y=0.978,
+    )
+    fig.text(
+        0.5,
+        0.946,
+        "Measured on Dev-Train (2.55M index + 12,000 r=0..5 raw ROOT Hits/pixelHits, Pinpoint_G4 dbbdb51 & 48a9e3d)   |   "
+        "Front30 \u03bd_\u03c4 charged daughter median E = 61.3 GeV (>75% pixel-pitch limited)",
+        ha="center",
+        fontsize=9.3,
+        color=PAL["muted"],
+    )
+
+    # ---- PANEL A1 (Top-Left): Measured Resolution Scale Ladder (log-um) ----
+    ax1 = fig.add_axes([0.195, 0.562, 0.375, 0.345])
+    ax1.set_xscale("log")
+    ax1.set_xlim(1.8, 120000.0)
+    ax1.set_ylim(-0.7, 9.75)
+
+    # Background physics vs destruction zones
+    ax1.axvspan(1.8, 75.0, color=PAL["green_bg"], alpha=0.55, zorder=0)
+    ax1.axvspan(120.0, 120000.0, color=PAL["crimson_bg"], alpha=0.45, zorder=0)
+    ax1.axvline(20.8, color=PAL["navy"], linestyle="--", linewidth=1.25, alpha=0.85, zorder=2)
+
+    # Zone headers at top of A1
+    ax1.text(
+        11.0,
+        9.45,
+        "Pixel-Pitch-Limited Signal Zone",
+        fontsize=7.1,
+        fontweight="bold",
+        color=PAL["green"],
+        ha="center",
+        va="center",
+        bbox=dict(boxstyle="round,pad=0.18", facecolor=PAL["white"], edgecolor=PAL["green"], lw=0.7, alpha=0.92),
+        zorder=6,
+    )
+    ax1.text(
+        3400.0,
+        9.45,
+        "E5-0B Resolution Destruction Zone (16\u00d7\u2013470\u00d7)",
+        fontsize=7.1,
+        fontweight="bold",
+        color=PAL["crimson"],
+        ha="center",
+        va="center",
+        bbox=dict(boxstyle="round,pad=0.18", facecolor=PAL["white"], edgecolor=PAL["crimson"], lw=0.7, alpha=0.92),
+        zorder=6,
+    )
+
+    labels_a1 = [
+        "48a9e3d Sub-Pixel Centroid\n(3.0 \u03bcm diff., 53.3% n_pix \u2265 2)",
+        "2-Plane IP Error (100 GeV)\n(5.8/8.7 \u03bcm; 6.0/9.1 @ 12.5 mm)",
+        "61.3 GeV 1-Mod Front30 MCS\n(2.97 X_0, 30.01 mm)",
+        "Native CMOS Pixel Pitch\n(20.8 \u00d7 22.8 \u03bcm, 10 \u03bcm Si)",
+        "1-Prong \u03c4 Median d_0\n(86.7% < 150 \u03bcm)",
+        "3-Prong \u03c4 1st-Plane Min Sep.\n(50% < 50 \u03bcm; 54\u201384% merged)",
+        "E5-0B Billoir Hard Floor\n(blinds 86.7% of 1p-\u03c4!)",
+        "E5-0B Tracklet Window\n(hardcoded p = 8 GeV)",
+        "E5-0B FISTA EM Peeling Grid\n(2 mm coarse grid)",
+        "E5-0B Stream-B 1D 4:1 Pool\n(median XY span, 4.48% x-pl)",
+    ]
+    vals_a1 = [3.86, 5.8, 7.3, 20.8, 24.7, 54.6, 150.0, 388.0, 2000.0, 9748.0]
+    colors_a1 = [
+        PAL["green"],
+        PAL["green"],
+        PAL["teal"],
+        PAL["navy"],
+        PAL["teal"],
+        PAL["teal"],
+        PAL["amber"],
+        PAL["amber"],
+        PAL["crimson"],
+        PAL["crimson"],
+    ]
+    annots_a1 = [
+        "3.86 \u03bcm",
+        "5.8 \u03bcm (8.7 dbbdb51)",
+        "7.3 \u03bcm (< 20.8 \u03bcm!)",
+        "20.8 \u03bcm (native pitch)",
+        "24.7 \u03bcm (3\u201310\u03c3)",
+        "54.6 \u03bcm",
+        "150 \u03bcm (17\u201326\u00d7)",
+        "388 \u03bcm (19\u00d7)",
+        "2,000 \u03bcm (96\u00d7)",
+        "9,748 \u03bcm (469\u00d7!)",
+    ]
+    y_pos_a1 = np.arange(len(labels_a1))[::-1]
+    ax1.barh(y_pos_a1, vals_a1, height=0.64, color=colors_a1, edgecolor=PAL["slate"], linewidth=0.7, zorder=3)
+    ax1.set_yticks(y_pos_a1)
+    ax1.set_yticklabels(labels_a1, fontsize=7.5)
+    ax1.set_xlabel("Transverse Spatial Scale [\u03bcm] (Log Scale)", fontsize=8.8, fontweight="bold")
+    ax1.set_title(
+        "A1. Measured Resolution Scale Ladder: True Signal vs. E5-0B Coarsening",
+        fontsize=9.6,
+        fontweight="bold",
+        color=PAL["slate"],
+        pad=8,
+    )
+    ax1.grid(axis="x", which="major", linestyle=":", alpha=0.55, zorder=1)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    for yp, val, txt, col in zip(y_pos_a1, vals_a1, annots_a1, colors_a1):
+        ax1.text(
+            val * 1.18,
+            yp,
+            txt,
+            va="center",
+            ha="left",
+            fontsize=7.3,
+            fontweight="bold",
+            color=col if col != PAL["amber"] else "#8A4F00",
+            bbox=dict(boxstyle="round,pad=0.12", facecolor=PAL["white"], edgecolor="none", alpha=0.96),
+            zorder=6,
+        )
+
+    # ---- PANEL A2 (Top-Right): Measured True-tau Cluster Retention (%) ----
+    ax2 = fig.add_axes([0.695, 0.562, 0.288, 0.345])
+    ax2.set_xlim(0, 134)
+    ax2.set_ylim(-1.40, 5.70)
+
+    labels_a2 = [
+        "Gen6 Lossless R3\n(0% cap, dark-gated)",
+        "E5-0B Loader max_pix=2048\n(clean dbbdb51)",
+        "E5-0B Stream B\n(256+256 ring)",
+        "E5-0B Tracklets\n(64/plane cap)",
+        "E5-0B ACORN\n(max_points=384)",
+        "E5-0B max_pix=2048\n(48a9e3d PixDark=1e-5)",
+    ]
+    vals_a2 = [100.0, 79.43, 32.69, 25.79, 25.30, 23.71]
+    colors_a2 = [
+        PAL["green"],
+        PAL["amber"],
+        PAL["crimson"],
+        PAL["crimson"],
+        PAL["crimson"],
+        "#7F1D1D",
+    ]
+    annots_a2 = [
+        "100.0%",
+        "79.4% (-20.6%)",
+        "32.7% (-67.3%)",
+        "25.8% (-74.2%)",
+        "25.3% (-74.7%)",
+        "23.7% (-76.3% p0..5!)",
+    ]
+    y_pos_a2 = np.arange(len(labels_a2))[::-1]
+    ax2.barh(y_pos_a2, vals_a2, height=0.60, color=colors_a2, edgecolor=PAL["slate"], linewidth=0.7, zorder=3)
+    ax2.set_yticks(y_pos_a2)
+    ax2.set_yticklabels(labels_a2, fontsize=7.5)
+    ax2.set_xticks([0, 20, 40, 60, 80, 100])
+    ax2.set_xlabel("Retained True-\u03c4 Clusters [%]", fontsize=8.8, fontweight="bold")
+    ax2.set_title(
+        "A2. Measured True-\u03c4 Cluster Retention (Front30_true)",
+        fontsize=9.6,
+        fontweight="bold",
+        color=PAL["slate"],
+        pad=8,
+    )
+    ax2.axvline(100.0, color=PAL["green"], linestyle="--", linewidth=1.0, alpha=0.7, zorder=1)
+    ax2.grid(axis="x", linestyle=":", alpha=0.55, zorder=1)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    for yp, val, txt, col in zip(y_pos_a2, vals_a2, annots_a2, colors_a2):
+        ax2.text(
+            val + 2.2,
+            yp,
+            txt,
+            va="center",
+            ha="left",
+            fontsize=7.3,
+            fontweight="bold",
+            color=col if col != PAL["amber"] else "#8A4F00",
+            zorder=4,
+        )
+
+    # Physics honesty callout inside A2 bottom space
+    ax2.text(
+        67.0,
+        -0.95,
+        "10 \u03bcm zero-B Si caveat: 0.18\u20130.74 \u03bcm lateral sweep \u2192 ZERO single-plane angle signal.\n"
+        "2D pixel stamps target sub-px centroid (3.86 \u03bcm), 15\u201355 \u03bcm splitting, 2\u00d7-MIP & PixDark rejection.",
+        ha="center",
+        va="center",
+        fontsize=6.7,
+        color=PAL["navy"],
+        bbox=dict(boxstyle="round,pad=0.34", facecolor=PAL["navy_bg"], edgecolor=PAL["navy"], lw=0.9),
+        zorder=5,
+    )
+
+    # ---- PANEL B (Bottom): Engine 0 Architecture + Mandatory G1-G7 Pre-Training Audit Gate ----
+    axb = fig.add_axes([0.012, 0.016, 0.976, 0.492])
+    axb.set_xlim(0, 1)
+    axb.set_ylim(0, 1)
+    axb.axis("off")
+
+    draw_panel_frame(
+        axb,
+        0.002,
+        0.008,
+        0.996,
+        0.985,
+        "B. Priority #1 Engine 0 Full-Pixel Architecture (P0-PixA/B/C/D) & Mandatory Fresh-Subagent Pre-Training Audit Gate (G1\u2013G7)",
+        PAL["navy"],
+        PAL["navy"],
+        bg="#FAFCFE",
+        header_h=0.068,
+        header_size=9.8,
+    )
+
+    def draw_snug_card(
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        title: str,
+        body: str,
+        fcol: str,
+        ecol: str,
+        badge: tuple[str, str, str],
+        title_size: float = 8.1,
+        body_size: float = 7.35,
+        lw: float = 1.5,
+        title_top_pad: float = 0.056,
+        body_top_pad: float = 0.168,
+    ) -> None:
+        box = FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0.003,rounding_size=0.012",
+            facecolor=fcol,
+            edgecolor=ecol,
+            linewidth=lw,
+            zorder=3,
+        )
+        axb.add_patch(box)
+        btxt, bbg, bfg = badge
+        axb.text(
+            x + w - 0.006,
+            y + h - 0.012,
+            btxt,
+            ha="right",
+            va="top",
+            fontsize=6.5,
+            fontweight="bold",
+            color=bfg,
+            bbox=dict(boxstyle="round,pad=0.20,rounding_size=0.2", facecolor=bbg, edgecolor="none"),
+            zorder=5,
+        )
+        axb.text(
+            x + 0.009,
+            y + h - title_top_pad,
+            title,
+            ha="left",
+            va="top",
+            fontsize=title_size,
+            fontweight="bold",
+            color=ecol,
+            linespacing=1.18,
+            zorder=4,
+        )
+        div_y = y + h - body_top_pad + 0.018
+        axb.plot([x + 0.009, x + w - 0.009], [div_y, div_y], color=ecol, alpha=0.28, lw=0.9, zorder=4)
+        axb.text(
+            x + 0.009,
+            y + h - body_top_pad,
+            body,
+            ha="left",
+            va="top",
+            fontsize=body_size,
+            color=PAL["slate"],
+            linespacing=1.36,
+            zorder=4,
+        )
+
+    n_cards = 6
+    x_start = 0.012
+    x_end = 0.988
+    gap = 0.014
+    cw = (x_end - x_start - (n_cards - 1) * gap) / n_cards
+    cy = 0.352
+    ch = 0.542
+
+    cards = [
+        (
+            "Raw Hits/pixelHits\n& Pitch Lock",
+            "\u2022 12,788 \u00d7 8,596 \u00d7 15\n  (1.649B ITS3 pixels)\n"
+            "\u2022 Exact 20.8000 \u00d7\n  22.8000 \u03bcm pitch\n  (fixes +9.6/11.2 \u03bcm)\n"
+            "\u2022 0.0% truncation\n"
+            "\u2022 2.55M R3 obs-only:\n  16.4\u201324.6 GB EOS\n  (22.0\u201330.1 GB w/ truth)",
+            PAL["green_bg"],
+            PAL["green"],
+            ("LOSSLESS", PAL["green"], PAL["white"]),
+        ),
+        (
+            "Stage 0: EDmamba +\nCross-Plane SRD",
+            "\u2022 Proposal P0-PixC/D\n"
+            "\u2022 86.4K params, O(N)\n"
+            "\u2022 Spatial-SSM + \u0394X_0\n  Bidir Depth-SSM\n"
+            "\u2022 Cuts >99.6% of 16,489\n  raw (~8,245 leg. ENC)\n"
+            "\u2022 >99.7% signal recall\n"
+            "\u2022 Zero-truth SRD calib.\n"
+            "\u2022 DiffSensor erf co-train",
+            PAL["teal_bg"],
+            PAL["teal"],
+            ("P0-PixC/D", PAL["teal"], PAL["white"]),
+        ),
+        (
+            "Stage 1: R3 CSR +\nSmartPixStampNet",
+            "\u2022 Proposal P0-PixA\n"
+            "\u2022 14B morph + ragged\n  n_pix \u2265 2 raw pixels\n"
+            "\u2022 7\u00d77 FiLM(axis) MDN\n  (0 single-plane angle)\n"
+            "\u2022 Splits 15\u201355 \u03bcm 3p\n  merged clusters\n"
+            "\u2022 Sub-px (3.6\u20136.0 \u03bcm)\n  + SPD Cov + 2\u00d7-MIP",
+            PAL["teal_bg"],
+            PAL["teal"],
+            ("P0-PixA", PAL["teal"], PAL["white"]),
+        ),
+        (
+            "Stage 2: PA-FlatFormer\n+ Foveal-DeepCore",
+            "\u2022 Proposal P0-PixA/C\n"
+            "\u2022 Pure PyTorch O(N\u00b7W)\n  (0 custom CUDA ops)\n"
+            "\u2022 Continuous \u03bcm-to-mm\n  4D-nD-RoPE (W=64)\n"
+            "\u2022 Online Ray-Sheared\n  4\u00d76\u00d764\u00d764 @ 20.8 \u03bcm\n"
+            "\u2022 2.5D ConvNeXt retina\n  + 2.0 \u03bcm PixelJEPA",
+            PAL["navy_bg"],
+            PAL["navy"],
+            ("P0-PixA/C", PAL["navy"], PAL["white"]),
+        ),
+        (
+            "Stage 3: Triplet-Kink\n+ Floorless NDIVE-v2",
+            "\u2022 Proposal P0-PixB\n"
+            "\u2022 ETX4VELO 4-state\n  shared-hit triplets\n"
+            "\u2022 Kills 150 \u03bcm floor\n  & p=8 GeV window!\n"
+            "\u2022 Energy-adapt. MCS:\n  5.8\u20138.7 \u03bcm IP limit\n"
+            "\u2022 X_0(z) 1p-Kink LLR\n"
+            "\u2022 0.091\u20130.155 mrad IPT",
+            PAL["purple_bg"],
+            PAL["purple"],
+            ("P0-PixB", PAL["purple"], PAL["white"]),
+        ),
+        (
+            "Engine I Coupling:\nSplit-MCS-HGPF-UOT",
+            "\u2022 P0-PixD + P2 + C2\n"
+            "\u2022 Kills 2,000 \u03bcm FISTA\n  & 9.75 mm Stream B\n"
+            "\u2022 5-step Log-Sinkhorn\n  to 54-st Cal + Spec\n"
+            "\u2022 2\u00d7-MIP \u03c00 conv tag\n"
+            "\u2022 F30 \u2192 Scint LUPI\n"
+            "\u2022 Total Engine 0:\n  ~1.95 GB, ~5.8 GFLOPs",
+            PAL["amber_bg"],
+            PAL["amber"],
+            ("ENGINE 0\u2192I", PAL["amber"], PAL["white"]),
+        ),
+    ]
+
+    for idx, (title, body, fcol, ecol, badge) in enumerate(cards):
+        cx = x_start + idx * (cw + gap)
+        draw_snug_card(cx, cy, cw, ch, title, body, fcol, ecol, badge)
+        if idx < n_cards - 1:
+            draw_arrow(
+                axb,
+                (cx + cw + 0.001, cy + ch * 0.50),
+                (cx + cw + gap - 0.001, cy + ch * 0.50),
+                color=PAL["navy"],
+                lw=1.7,
+                mutation=11.0,
+            )
+
+    draw_snug_card(
+        0.012,
+        0.026,
+        0.976,
+        0.280,
+        title="MANDATORY FRESH-SUBAGENT LINE-BY-LINE CODE & PHYSICS AUDIT (G1\u2013G7) BEFORE ANY TRAINING",
+        body=(
+            "Zero-waiver hard gates signed by an independent fresh audit subagent before ANY HTCondor / Kubeflow Gen6 run:\n"
+            "\u2022 [G1] Exact 0.020800 \u00d7 0.022800 mm pitch (0.00 \u03bcm drift), provenance single-sat/ENC/diffusion guard, 17/580 \u03bcm SCT smear + 3D pmu_xyz\n"
+            "\u2022 [G2] Zero silent truncation (grep 0\u00d7 2048/4096/384/64/256+256/top20); >99.5% true-\u03c4 retention under 16,489 raw (~8,245 leg. ENC) PixDark\n"
+            "\u2022 [G3] Native 20.8 \u03bcm preserved (0\u00d7 >100 \u03bcm Si grid, 0\u00d7 1D pool, 0\u00d7 150 \u03bcm floor / p=8 GeV); synthetic 100 GeV 2-plane IP test < 12.0 \u03bcm\n"
+            "\u2022 [G4] Gate-A == 0.0 (truth invariance); masked SSL & LUPI student pixel-tamper diff == 0.0   |   [G5] Gen6SealAuditGuard (r\u226515/16) & i.i.d. \u2264 1e-5\n"
+            "\u2022 [G6] T4 BF16 guard (including_emulation=False), FP64 geom, 0 host syncs/step, 20-step overfit   |   [G7] FlopCounter, VRAM < 10 GB, \u2265800 evt/s, SHA-256"
+        ),
+        fcol=PAL["crimson_bg"],
+        ecol=PAL["crimson"],
+        badge=("HARD GATE G1\u2013G7", PAL["crimson"], PAL["white"]),
+        title_size=9.1,
+        body_size=7.35,
+        lw=2.2,
+        title_top_pad=0.026,
+        body_top_pad=0.078,
+    )
+
+    draw_arrow(
+        axb,
+        (0.50, 0.352),
+        (0.50, 0.308),
+        color=PAL["crimson"],
+        lw=2.0,
+        ls="--",
+        mutation=12.0,
+    )
+
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
 def main() -> None:
     setup_rcparams()
     repo_root = Path(__file__).resolve().parents[3]
@@ -1824,6 +2243,7 @@ def main() -> None:
         ("fig2_hierarchical_particle_decay_flow.png", make_fig2),
         ("fig3_three_phase_training_and_tail_adaptation.png", make_fig3),
         ("fig4_controlled_experimental_roadmap_and_scaling.png", make_fig4),
+        ("fig5_full_pixel_resolution_pipeline.png", make_fig5),
     ]
     for fname, fn in targets:
         out = fig_dir / fname

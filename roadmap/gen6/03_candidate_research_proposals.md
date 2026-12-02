@@ -1,11 +1,12 @@
 # Pinpoint-Gen6 候选研究提案全景集（Deliverable 3）
 
-- **文档定位**：面向 FASER Upgrade / Pinpoint-Gen6 稀有 $\nu_\tau$ CC 与 $W^{184}$ Charm 鉴别的 **12 项原创性、可证伪、高发表价值候选研究提案**（覆盖 Direction A、Direction B、Direction C、Direction D、Direction E 及 Beyond-5-Directions 全部六大研究维度，每项均完整包含 15 项标准化研究规格）。
-- **前置事实与文献基准**：全部探测器参数、源码行号、张量维度、历史实验指标与文献引用均严格核验自 [01_current_architecture_and_bottleneck_audit.md](./01_current_architecture_and_bottleneck_audit.md) 与 [02_comprehensive_literature_review.md](./02_comprehensive_literature_review.md)；架构收敛规格与代码接口详见 [04_proposed_gen6_architecture.md](./04_proposed_gen6_architecture.md) 与 [07_implementation_ready_technical_design.md](./07_implementation_ready_technical_design.md)。
-- **认识论与盲态合规契约**：
+- **文档定位**：面向 FASER Upgrade / Pinpoint-Gen6 稀有 $\nu_\tau$ CC 与 $W^{184}$ Charm 鉴别的 **16 项原创性、可证伪、高发表价值候选研究提案**——涵盖 **Priority #1 专项主线（Part 0：原生 `20.8 × 22.8 μm` 全像素分辨率利用 `P0-PixA/B/C/D`）** 以及 Direction A、Direction B、Direction C、Direction D、Direction E 与 Beyond-5-Directions 全部研究维度，每项均完整包含 15 项标准化研究规格。
+- **前置事实与文献基准**：全部探测器参数、源码行号、张量维度、历史实验指标与文献引用均严格核验自 [01_current_architecture_and_bottleneck_audit.md](./01_current_architecture_and_bottleneck_audit.md)、[02_comprehensive_literature_review.md](./02_comprehensive_literature_review.md) 与全像素专项物理审计 [08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md)；架构收敛规格与代码接口详见 [04_proposed_gen6_architecture.md](./04_proposed_gen6_architecture.md) 与 [07_implementation_ready_technical_design.md](./07_implementation_ready_technical_design.md)。
+- **认识论、物理诚实与盲态合规契约**：
   1. 全文严格区分 **`[Fact]` / `[Verified Fact]`**（实测源码/日志/基准数据）、**`[Verified Lit]`**（核验文献结果）与 **`[Hypothesis]`**（面向 Gen6 的理论预期与假设；**绝不将未执行实验的预期增益宣称为已达成结果**）。
-  2. 严格遵守数据治理红线：研发期仅允许使用 `Gen6-Train (r in 0..9, 2,547,939 非空事例)`、`Gen6-Pure-SSL (r == 14, 251,978 零真值事例)`、`Gen6-Screen (r == 10, 252,980)` 与 `Gen6-Val-Dev (r == 11, 252,653)`；`Gen6-Holdout-Int (r == 12 \setminus \text{Tune2k}, 250,000 洁净事例)` 保持 `0o444` 封存直至 Gen6 全流程冻结后单次盲测；`r == 15` 永久退役归档；`Cal-A (r=16..17)` 与 `Cut-B (r=18..19)` 永久零接触。
-  3. **单一强模型家族战略裁决**：Stage 337 `r == 15` 盲测实证（`[Fact]`）表明，“13 模型 4 家族集成”中 `AttnReg` 与 `ZeroMHA` 在全部 4 观测域被赋权 **`0.0%`**（白耗 `~76.5 GPU-h`），且单独 4 种子 `E5-0B` 在 6/8 项核心指标上反超 13 模型集成（`Full T@0.1%: 9.35% vs 9.05%`、`F30 T@0.1%: 16.09% vs 15.59%`、`2t Z0_sys: 1.1019σ vs 1.0986σ`）。因此，全部 **12 项提案** 均作为**单一强模型家族 `PinpointGen6UnifiedNet` 的正交可组合模块**设计，并由 $M \ge 4$ 颗**完全独立端到端（含独立预训练）种子**构建无偏 `Gate 4` 认识论协方差。
+  2. **物理诚实红线（`10 μm` 薄硅零单平面测角）**：在 `10.0 μm` 厚无磁场（`B = 0.0 T`）ITS3 CMOS 硅层中，前向 $\tau$ 子体（中位 $\theta = 18.1\text{ mrad}$，P90 `73.5 mrad`）几何横向扫掠仅 `0.18–0.74 μm`（`< 0.035 px`），**严禁虚构单层簇长宽比入射角回归**；所有全像素形态模块严格锁定亚像素质心（`3.60–3.86 μm`）、近距 `15–55 μm` 合并簇拆解、`<20 μm` 同像素 `2× MIP` 重叠识别、多层微顶点/1-prong Kink 重建与 `PixDark` 暗噪剥离。
+  3. 严格遵守数据治理红线：研发期仅允许使用 `Gen6-Train (r in 0..9, 2,547,939 非空事例)`、`Gen6-Pure-SSL (r == 14, 251,978 零真值事例)`、`Gen6-Screen (r == 10, 252,980)` 与 `Gen6-Val-Dev (r == 11, 252,653)`；`Gen6-Holdout-Int (r == 12 \setminus \text{Tune2k}, 250,000 洁净事例)` 保持 `0o444` 封存直至 Gen6 全流程冻结后单次盲测；`r == 15` 永久退役归档；`Cal-A (r=16..17)` 与 `Cut-B (r=18..19)` 永久零接触；且任何正式训练提交前均须通过 **7 项强制性独立子代理逐行代码审计门禁（`G1–G7`）**。
+  4. **单一强模型家族战略裁决**：Stage 337 `r == 15` 盲测实证（`[Fact]`）表明，“13 模型 4 家族集成”中 `AttnReg` 与 `ZeroMHA` 在全部 4 观测域被赋权 **`0.0%`**（白耗 `~76.5 GPU-h`），且单独 4 种子 `E5-0B` 在 6/8 项核心指标上反超 13 模型集成（`Full T@0.1%: 9.35% vs 9.05%`、`F30 T@0.1%: 16.09% vs 15.59%`、`2t Z0_sys: 1.1019σ vs 1.0986σ`）。因此，全部 **16 项提案** 均作为**单一强模型家族 `PinpointGen6UnifiedNet`（`Engine 0 + Engines I–III`）的正交可组合模块**设计，并由 $M \ge 4$ 颗**完全独立端到端（含独立预训练）种子**构建无偏 `Gate 4` 认识论协方差。
 
 ---
 
@@ -13,38 +14,337 @@
 
 ### 0.1 强制前置清洁基线（`Gen6-P0 Clean Baseline`）
 
-为保证全部 12 项提案的因果归因绝对纯净（杜绝把修 Bug 误算作新算法增益），所有实验统一以修复了以下 6 项审计实锤缺陷的 **`Gen6-P0`** 为起跑线（`enable_p0_clean_fixes=True`）：
-1. 修复 `expert_e2_interm` 切片：`st_h[:, :18, :]` 扩展至全 `54` 站，恢复对 5/6 中间 `PinpointBlock`（站 `19, 26, 33, 40, 47`）的视野（`unified_spconv_moe_pvsi.py:2234`）。
-2. 修复磁谱仪 3D 动量与真实分辨率：修正 `calorimeter_desat.py:1293` 读取真实 `"spec_feat"` 恢复非零 $(p_{\mu,x}, p_{\mu,y})$；前端强制施加真实 FASER SCT 各向异性涂抹（$\sigma_x=0.58\,\text{mm}, \sigma_y=0.017\,\text{mm}$）与 `0.1 mm` 去重（`geometry_p0.py:99-100`）。
-3. 修复 SiPM 双重饱和开关与时间伪影：`fast_rdf_extractor.hpp:1027` / `observables_frontend.py:332` 增加 MC Provenance 开关禁止二次压缩 `48a9e3d`；剥离 `dbbdb51` `f_late > 2.5 ns` 径迹多重性伪影。
-4. 补齐 `pix_parent_tid` CSR 导出（`build_csr_cache_rdf.py:445`），恢复 `LCAG` 真实母子与同弱衰变母粒子监督。
-5. 修复 `PreLNResGate2D` 掩码顺序为 Masked `RMSNorm`（消除空体素常数渗漏），裁剪死头 `sally_head`（`68,115` 参数）与 `spec_feat[10:24]` / `global_feat[23:32]` 永久零列。
-6. 消除 `PerBranchEMAGradCapper` 10-pass / 7/8 步双次 backward、清理高频 `.item()`/`.any()` 同步、修复 T4 `including_emulation=False` 模拟 `bf16` Bug 并接入 GPU CSR 散射与 `torch.compile`。
+为保证全部 16 项提案的因果归因绝对纯净（杜绝把修 Bug 误算作新算法增益），所有实验统一以修复了以下 7 项审计实锤缺陷的 **`Gen6-P0`** 为起跑线（`enable_p0_clean_fixes=True`）：
+1. **修复原生像素节距漂移与静默截断**：锁定精确硬件节距 `0.020800 × 0.022800 mm`（修复 `geometry_p0.py:455-456` `det_w/nx` 边缘 `+9.60/+11.20 μm` 漂移），彻底废除 `N_MAX_CLUSTERS = 4096` 与 `max_pix = 2048` 静默腰斩（消除 `20.57%` 清洁 / `76.29%` 暗噪真 $\tau$ 簇损失）。
+2. 修复 `expert_e2_interm` 切片：`st_h[:, :18, :]` 扩展至全 `54` 站，恢复对 5/6 中间 `PinpointBlock`（站 `19, 26, 33, 40, 47`）的视野（`unified_spconv_moe_pvsi.py:2234`）。
+3. 修复磁谱仪 3D 动量与真实分辨率：修正 `calorimeter_desat.py:1293` 读取真实 `"spec_feat"` 恢复非零 $(p_{\mu,x}, p_{\mu,y})$；前端强制施加真实 FASER SCT 各向异性涂抹（$\sigma_x=0.58\,\text{mm}, \sigma_y=0.017\,\text{mm}$）与 `0.1 mm` 去重（`geometry_p0.py:99-100`）。
+4. 修复 SiPM 双重饱和开关与时间伪影：`fast_rdf_extractor.hpp:1027` / `observables_frontend.py:332` 增加 MC Provenance 开关禁止二次压缩 `48a9e3d`；剥离 `dbbdb51` `f_late > 2.5 ns` 径迹多重性伪影。
+5. 补齐 `pix_parent_tid` CSR 导出（`build_csr_cache_rdf.py:445`），恢复 `LCAG` 真实母子与同弱衰变母粒子监督。
+6. 修复 `PreLNResGate2D` 掩码顺序为 Masked `RMSNorm`（消除空体素常数渗漏），裁剪死头 `sally_head`（`68,115` 参数）与 `spec_feat[10:24]` / `global_feat[23:32]` 永久零列。
+7. 消除 `PerBranchEMAGradCapper` 10-pass / 7/8 步双次 backward、清理高频 `.item()`/`.any()` 同步、修复 T4 `including_emulation=False` 模拟 `bf16` Bug 并接入 GPU CSR 散射与 `torch.compile`。
 
-### 0.2 十二项候选研究提案全景与 `PinpointGen6UnifiedNet` 收敛矩阵
+### 0.2 十六项候选研究提案全景与 `PinpointGen6UnifiedNet` 收敛矩阵（`Engine 0` + `Engines I–III`）
 
-全部 12 项提案经严格去重收敛为 **`PinpointGen6UnifiedNet`** 的 **3 大核心引擎 + 10 项正交因果开关分支**（详见 [04_proposed_gen6_architecture.md](./04_proposed_gen6_architecture.md) §1 & §5）：
+全部 16 项提案经严格去重收敛为 **`PinpointGen6UnifiedNet`** 的 **Priority-#1 全像素引擎（`Engine 0`）+ 3 大核心引擎（`Engines I–III`）+ 正交因果开关分支**（详见 [04_proposed_gen6_architecture.md](./04_proposed_gen6_architecture.md) 与 [08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md)）：
 
-| 提案 ID 与简称 | 方向 | 直击的 E5-0B 源码实证瓶颈 | 在 `04` 中的统一收敛归属 | `Gen6Config` 因果分支 ID | 预期增益 `[Hypothesis]` | 优先级 |
+| 提案 ID 与简称 | 方向 | 直击的 E5-0B 源码实证瓶颈 | 在 `04 / 08` 中的统一收敛归属 | `Gen6Config` 因果分支 ID | 预期增益 `[Hypothesis]` | 优先级 |
 | :--- | :---: | :--- | :--- | :---: | :--- | :---: |
-| **P1: `Pinpoint-SuperJEPA`** | **Dir A** | `Pure-SSL (252k)` 闲置；S328 微顶点 0% 预训练与 `675 μm` 下限；`48a9e3d` 域偏移 `-17.13 pp` | **Phase-0C 混合预训练引擎**（`SuperJEPA + Sophon-44 + SIGReg + Tobit + DINOv3 Gram`） | `Branch A` | `Full T@1% +1.5~2.5 pp`，`48a9e3d` 衰减收窄 `>40%` | **P0** |
-| **P2: `MCS-UOT & PID-CoMM`** ★ | **Dir B** | `3×256d` 全局融合丢失径迹-簇射/缪子对齐；全局 `InfoNCE` 抹杀 Unique/Synergy | **核心引擎 1（关联与层级）**：与 `C-1` 收敛为 **`Stage III: MCS-HGPF-UOT`**；`PID-CoMM` 作为正交目标 | `Branch B1` | `F30 T@1% +4.0~7.5 pp`，`F30 W184 +0.020~0.035` | **P0** |
-| **P3: `VarSurprise-Distill`** | **Dir B** | 强子簇射不可约随机涨落；占 `75.7%` 事例的 `ScintOnly` 无法共享硅像素拓扑监督 | **核心引擎 1 扩展**：3-模式 `M3-VarJEPA` 8D 物理意外度 + `Si+Cal → Cal-Only` 特权蒸馏 | `Branch B2` | `ScintOnly T@1% +2.0~3.5 pp`，`Scint PV XY` 改善 `15~25%` | **P1** |
-| **C-1: `Pinpoint-HGPF-MaskNDIVE`** ★ | **Dir C** | 固定 `8 GeV` 锥截断、ACORN 非构图、`PixDark=1e-5` `~8,200` 暗点淹没 `4096`、`F30` `24.4 pp` 鸿沟 | **核心引擎 1（前端与顶点）**：暗噪符合门控投影 `PTv3` + `MaskFormer` 48 径迹/8 顶点槽 + `FP64 NDIVE` + 与 `P2` 统一 `MCS-HGPF-UOT` | `Branch C1` | 填平 `Front30` `24.4 pp` 鸿沟主引擎；免疫 `16,489` 暗像素溢流 | **P0** |
-| **C-2: `TopoDecay-MIParT`** | **Dir C** | `pix_parent_tid` 缺失错标 `LCAG`、`FastMTT_4d` 单迹/双计 $p_T$/高斯惩罚、DIS 簇射淹没 | **核心引擎 1（高层推理）**：**`Stage IV: TopoDecayReasoner`**（单次 FP64 `64×64` `MIParT` + 超度量 `True-LCAG` + 7 节点 `Topographs` + `CleanFastMTT-v2` + 抗淹没读出） | `Branch C2` | 专克最大本底 $W^{184}$ Charm 与高 $y$ 强子簇射淹没 | **P0** |
-| **D-1: `OrthoPLE-FAMO-WSD`** ★ | **Dir D** | 10-pass/双反传 `GradCapper`、死头 `sally`、`lcag` 梯度被砍 58%、`Gate 4 CV=5.80%` | **核心引擎 2（优化与缩放）**：与 `P4` 收敛为 **`Gen6TrainEngine` + `ObservableFiLM-TaskPLE`**（单反传 `EMA-FAMO` + `Muon/LLRD` + `WSD` + 末期 `SAM` + 独立 `Greedy Soup`） | `Branch D1` | 提速 **`3.5×–6.0×`**；独立 `Gate 4 2t CV < 3.5%` | **P0** |
-| **D-2: `Spectral-Tail-HydraLoRA & Unbinned-Profile-NP`** ★ | **Dir D** | Stage-2 冻结 `+0.00 pp` 饱和、半失效 `INFERNO`、`r==15` `Gate 1/2` 极尾点爆 | **核心引擎 3（零漂移尾适应）**：与 `P6` 收敛为 **`Gen6TailProfileStage2`**（`0.0000` 主任务漂移 `Tail-HydraLoRA` + HT `SOPA-pAUC` + 鞅尾护栏 + 无分箱 `INFERNO-v2`） | `Branch D2` | 最高单点杠杆（`<1 GPU-h`/seed），直击 `0.1% FPR`、`raw Gate 1/2` 与 $Z_{0,\text{sys}}^{2\text{t}}$ | **P0** |
-| **P4: `Carpe-RN-Scale`** ★ | **Dir E** | `1.75M` 非硅 bulk 闲置；Pass-1 `-12.1%` 样本内偏置；H100 仅 `245 evt/s`；`7.78M` 欠参数化 | **核心引擎 2（数据与缩放底座）**：与 `D-1` 收敛为全量 `2.55M` 零权重 WSD 流式 + $K=5$ OOF 动态 `RN-LA` 退火 + `8M/18.5M/32M` 三档 IsoFLOP 缩放 + GPU CSR / `compile` | `Branch D1` / Scaling Tiers | `Kish N_eff` **`9.5×`**；吞吐 **`3.5×–6.0×`**；`Full T@1%` 推至 `24.5–27.0%` | **P0** |
+| **`P0-PixA`: `FoveaPix-SplitNet`** ★ | **Dir P0 (Full-Pix)** | `20.6%–74.7%` $\tau$ 簇截断、`+9.6 μm` 漂移、`54–84%` 3p 合并、`2 mm` FISTA 与 `9.75 mm` Stream-B 混池 | **Engine 0（前端无损编码）**：无损 `R3` + `7×7 SmartPixStampNet` MDN 拆簇 + 纯 PyTorch `4D-nD-RoPE` `PA-FlatFormer` + 射线剪切 `6×64×64` `Foveal-DeepCore` | `Branch P0-A` | 召回率恢复 **`>99.5%`**；`F30 T@1% +5.5~9.5 pp`；`W184 +0.020~0.035` | **Priority #1** |
+| **`P0-PixB`: `SubPixel-MicroVertex-KinkGraph`** ★ | **Dir P0 (Full-Pix)** | `150 μm` Billoir 地板致盲 `86.7%` 1p-$\tau$、`p=8 GeV` (`388 μm`) 窗、无 Kink、`max_pix=2048` 砍断 `Interm/IPT` | **Engine 0（微顶点与折角）**：无地板能量自适应分段 MCS（`5.8–8.7 μm`）+ `ETX4VELO` 四态共享击中三元组图 + 材料 $X_0(z)$ 感知 Kink + `IPT-Spec` 缝合 | `Branch P0-B` | `F30 PV XY` 压至 `35–65 μm`；与 `PixA` 合力推 `F30 T@1%` 至 **`42–48%`**；`InBore +2.5~4.5 pp` | **Priority #1** |
+| **`P0-PixC`: `PixMorph-EDmamba & Cross-Plane SRD-PixelJEPA`** ★ | **Dir P0 (Full-Pix)** | `48a9e3d` `16,489` 原始暗像素（旧版 Double-ENC 后 `~8,245`）挤爆 `4096`（丢 `76.3%` 前段 $\tau$ 簇）；S328 微顶点 `0%` 预训练与 `675 μm` 模糊下限 | **Engine 0（Stage-0 去噪与预训练）**：`86.4K` `Pinpoint-EDmamba` + 零真值跨平面 `SRD` 自标定 + `2.0 μm` 原生微米 `SRD-PixelJEPA/MAE`（含 `r==14`） | `Branch P0-C` | 暗噪压制 **`>99.6%`** / 信号留存 **`>99.7%`**；`F30 T@1% +3.0~5.5 pp` | **Priority #1** |
+| **`P0-PixD`: `DiffSensor-FullPix & Micro-to-Macro UOT-LUPI`** ★ | **Dir P0 (Full-Pix)** | `dbbdb51`（`95.6%` 1-px）$\to$ `48a9e3d`（`53.3%` 多像素）域移塌缩；硅微米分辨与量能器/谱仪/`ScintOnly` 脱节 | **Engine 0 ↔ Engine I 桥接**：精确 `PixelSD.cc` `erf` 可微 CMOS 数字化共训 + 拆簇/`2× MIP` `Split-MCS-UOT` + `IPT-Spec` 准直 + 全像素 `LUPI` 蒸馏 | `Branch P0-D` | `dbbdb51 ↔ 48a9e3d` 零崩塌；`ScintOnly T@1% +1.5~3.0 pp` | **Priority #1** |
+| **P1: `Pinpoint-SuperJEPA`** | **Dir A** | `Pure-SSL (252k)` 闲置；S328 微顶点 0% 预训练与 `675 μm` 下限；`48a9e3d` 域偏移 `-17.13 pp` | **Phase-0C 全探测器混合预训练**（与 `P0-PixC` 合并：`SuperJEPA + Sophon-44 + SIGReg + Tobit + DINOv3 Gram`） | `Branch A` | `Full T@1% +1.5~2.5 pp`，`48a9e3d` 衰减收窄 `>40%` | **P0** |
+| **P2: `MCS-UOT & PID-CoMM`** ★ | **Dir B** | `3×256d` 全局融合丢失径迹-簇射/缪子对齐；全局 `InfoNCE` 抹杀 Unique/Synergy | **核心引擎 I（关联与层级）**：由 `P0-PixD` 升级为 **`Split-MCS-HGPF-UOT`**；`PID-CoMM` 作为正交目标 | `Branch B1` | `F30 T@1% +4.0~7.5 pp`，`F30 W184 +0.020~0.035` | **P0** |
+| **P3: `VarSurprise-Distill`** | **Dir B** | 强子簇射不可约随机涨落；占 `75.7%` 事例的 `ScintOnly` 无法共享硅像素拓扑监督 | **核心引擎 I 扩展**：3-模式 `M3-VarJEPA` 8D 物理意外度 + 接入 `P0-PixD` 全像素教师的 `Si+Cal → Cal-Only` 特权蒸馏 | `Branch B2` | `ScintOnly T@1% +2.0~3.5 pp`，`Scint PV XY` 改善 `15~25%` | **P1** |
+| **C-1: `Pinpoint-HGPF-MaskNDIVE`** ★ | **Dir C** | 固定 `8 GeV` 锥截断、ACORN 非构图、`PixDark=1e-5` `~8,200` 暗点淹没 `4096`、`F30` `24.4 pp` 鸿沟 | **核心引擎 I（底座，硅前端升级为 `Engine 0`）**：`P0-PixA/B` 升级原 `PTv3` 质心前端，统一输出至 `MaskFormer + FP64 NDIVE-Billoir-v2 + Split-MCS-HGPF-UOT` | `Branch C1` | 与 `Engine 0` 融合填平 `Front30` `24.4 pp` 鸿沟主引擎 | **P0** |
+| **C-2: `TopoDecay-MIParT`** | **Dir C** | `pix_parent_tid` 缺失错标 `LCAG`、`FastMTT_4d` 单迹/双计 $p_T$/高斯惩罚、DIS 簇射淹没 | **核心引擎 I（高层推理）**：**`Stage IV: TopoDecayReasoner`**（单次 FP64 `64×64` `MIParT` + 超度量 `True-LCAG` + 7 节点 `Topographs` + `CleanFastMTT-v2` + 抗淹没读出） | `Branch C2` | 专克最大本底 $W^{184}$ Charm 与高 $y$ 强子簇射淹没 | **P0** |
+| **D-1: `OrthoPLE-FAMO-WSD`** ★ | **Dir D** | 10-pass/双反传 `GradCapper`、死头 `sally`、`lcag` 梯度被砍 58%、`Gate 4 CV=5.80%` | **核心引擎 II（优化与缩放）**：与 `P4` 收敛为 **`Gen6TrainEngine` + `ObservableFiLM-TaskPLE`**（单反传 `EMA-FAMO` + `Muon/LLRD` + `WSD` + 末期 `SAM` + 独立 `Greedy Soup`） | `Branch D1` | 提速 **`3.5×–6.0×`**；独立 `Gate 4 2t CV < 3.5%` | **P0** |
+| **D-2: `Spectral-Tail-HydraLoRA & Unbinned-Profile-NP`** ★ | **Dir D** | Stage-2 冻结 `+0.00 pp` 饱和、半失效 `INFERNO`、`r==15` `Gate 1/2` 极尾点爆 | **核心引擎 III（零漂移尾适应）**：与 `P6` 收敛为 **`Gen6TailProfileStage2`**（`0.0000` 主任务漂移 `Tail-HydraLoRA` + HT `SOPA-pAUC` + 鞅尾护栏 + 无分箱 `INFERNO-v2`） | `Branch D2` | 最高单点杠杆（`<1 GPU-h`/seed），直击 `0.1% FPR`、`raw Gate 1/2` 与 $Z_{0,\text{sys}}^{2\text{t}}$ | **P0** |
+| **P4: `Carpe-RN-Scale`** ★ | **Dir E** | `1.75M` 非硅 bulk 闲置；Pass-1 `-12.1%` 样本内偏置；H100 仅 `245 evt/s`；`7.78M` 欠参数化 | **核心引擎 II（数据与缩放底座）**：与 `D-1` 收敛为全量 `2.55M` 零权重 WSD 流式 + $K=5$ OOF 动态 `RN-LA` 退火 + **`11.0M/21.5M/35.5M`（全像素 `Engine 0+I–III`）vs `8.0M/18.5M/32.0M`（质心基线）**三档 IsoFLOP 缩放 + GPU CSR / `compile` | `Branch D1` / Scaling Tiers | `Kish N_eff` **`9.5×`**；吞吐 **`3.5×–6.0×`**；`Full T@1%` 推至 `24.5–27.0%` | **P0** |
 | **B5-1: `Brem-Molière-KalmanNet`** | **Beyond-5** | `2.85 X_0`/步厚钨板内电子 Bethe-Heitler 韧致辐射拐折伪装 1-prong $\tau$ Kink | **Stage II 可选滤波替换**：4 模态跳跃-扩散 + 切向辐射锥感知神经卡尔曼增益 + 逐层 $\ln\mathrm{BF}_{\text{kink/brem}}$ | `Beyond-1` | 精准压制占 85% 分支比的 1-prong $\tau$ 电子散射本底 | **P1** |
 | **B5-2: `Transport-Hydra & Broken-Cl(1,3)-GATr`** | **Beyond-5** | `dbbdb51` `f_late` 伪影依赖、`Interm150` 非均匀间距、6.3k 稀有 $\tau$ 缺对称归纳偏置 | **Stage I / IV 可选物理等变替换**：$X_0/\lambda_I$ 调制双向 `Transport-Hydra` + 光锥 `FP32` `Broken-Cl(1,3)-Plücker-GATr` | `Beyond-3` | 抗时间伪影迁移 + 极少样本 $\tau_\mu$/极化道数据效率跃升 | **P1** |
 | **P5: `TauShell-FMPE`** | **Beyond-5** | `FastMTT_4d` 错配、`EC-4` IWAE 坍缩、`r==15` 14 例极值背景点爆 `Gate 2` | **Stage IV 可选逆运动学头**：5D 相对论质量壳流形 `OT-CFM` 后验推断 + 6 步中点/1 步蒸馏 + 生成支撑度阻尼 CARL | `Beyond-2` | `F30/Full T@0.1% +1.5~2.8 pp`；助力 `raw Gate 2 < 1.30` | **P1** |
-| **P6: `DiffDigit-INFERNO`** | **Beyond-5** | `48a9e3d` Birks `-17.13 pp` 崩塌、`Stress400` 失真、`INFERNO` 零形状系统误差 | **核心引擎 3（可微物理前端）**：**`DifferentiablePinpointDigitizer`**（非对称 $e/h$ Birks、Rényi 时间、全量暗噪、SCT 涂抹），以 `JVP`/配对切向直接喂入 `D-2` `INFERNO-v2` | `Branch D2` (Layer 0 + Stage 2) | 系统误差下 $2\text{t } Z_{0,\text{sys}}^{2\text{t}}$ 净增 `+18%~+30%`；消除伪影依赖 | **P0/P1** |
+| **P6: `DiffDigit-INFERNO`** | **Beyond-5** | `48a9e3d` Birks `-17.13 pp` 崩塌、`Stress400` 失真、`INFERNO` 零形状系统误差 | **核心引擎 III（全探测器可微物理前端）**：整合 `P0-PixD` 可微 CMOS 扩散/暗噪 + 非对称 $e/h$ Birks + Rényi 时间 + SCT 涂抹，以 `JVP` 直接喂入 `D-2` `INFERNO-v2` | `Branch D2` (Layer 0 + Stage 2) | 系统误差下 $2\text{t } Z_{0,\text{sys}}^{2\text{t}}$ 净增 `+18%~+30%`；消除伪影依赖 | **P0/P1** |
 
-### 0.3 三大功能重叠的显式消解原则（与 `04_proposed_gen6_architecture.md` 严丝合缝）
+### 0.3 四大功能重叠的显式消解原则（与 `04_proposed_gen6_architecture.md` & `08_full_pixel_resolution_study.md` 严丝合缝）
 
-1. **粒子级关联重叠（`P2` + `C-1` + `C-2`）**：拒绝同时维护两套跨模态融合器。统一采用 **`MCS-HGPF-UOT`**（Highland-MCS 散射锥偏置 + 5 步对数域 FP32 非平衡 Sinkhorn / 含噪声汇点行随机超图粒子流，输出严格能量守恒的 `<=64` 粒子槽与显式中性 $\pi^0/\gamma$ 份额），无缝衔接单次 FP64 异面线 DCA 的 **`TopoDecayReasoner`**（`C-2`）；`PID-CoMM` 作为预训练/正交表征正则而非重复融合层。
-2. **高吞吐、多任务与缩放重叠（`P4` + `D-1`）**：合并为单一 **`Gen6TrainEngine` + `ObservableFiLM-TaskPLE`**——统一以 `Observable-FiLM × 3-簇 Task-PLE` 取代稠密 4-Expert MoE，以单反传 $\mathcal{O}(1)$ `PrimaryFlooredEMAFAMO` 取代 10-pass/双反传 `GradCapper`，以 `Muon(2D) + AdamW(1D/LLRD)` + `WSD`（`2.55M` 零权重流式稳态 $\to$ $K=5$ OOF 动态 `RN-LA` 冷却）承载三档规模（`8.0M / 18.5M / 32.0M`）。
-3. **尾部微调与可微系统误差重叠（`P6` + `D-2`）**：天然前后衔接为 **`DifferentiablePinpointDigitizer` + `Gen6TailProfileStage2`**——`P6` 的可微物理前端经前向 `JVP` 或配对 $\pm 1\sigma$ 差商输出真实形状切向量，直接驱动 `D-2` 的 `0.0000` 主任务漂移 `Spectral-Tail-HydraLoRA` 与连续无分箱 `INFERNO-v2`。
+1. **全像素引擎向既有硅前端的升级收敛（`Engine 0: P0-PixA/B/C/D` → `C-1` / `P1` / `P2` / `P6`）**：绝不同时维护“质心版硅主干”与“全像素版硅主干”两套冗余代码！统一以 **`Engine 0`（无损 `R3` 数据底座 + `Pinpoint-EDmamba` + `SmartPixStampNet` + `PA-FlatFormer (4D-nD-RoPE)` + `Foveal-DeepCore (6×64×64)` + 无地板 `ETX4VELO Triplet-Kink` & `NDIVE-Billoir-v2`）** 原位升级 `C-1` 硅前端，其中 `P0-PixC` 的 `SRD-PixelJEPA` 作为 `P1 SuperJEPA` 的硅端原生微米预训练模块，`P0-PixD` 的可微 CMOS 扩散算子并入 `P6 DiffDigit` 的硅物理分支。
+2. **粒子级关联重叠（`P0-PixD` + `P2` + `C-1` + `C-2`）**：拒绝同时维护两套跨模态融合器。统一采用 **`Split-MCS-HGPF-UOT`**（消费拆簇多假说子径迹与 `2× MIP` 转换对标记 + Highland-MCS 散射锥偏置 + 5 步对数域 FP32 非平衡 Sinkhorn + `IPT-Spec` 准直桥，输出严格能量守恒的 `<=64` 粒子槽与显式中性 $\pi^0/\gamma$ 份额），无缝衔接单次 FP64 异面线 DCA 的 **`TopoDecayReasoner`**（`C-2`）；`PID-CoMM` 作为预训练/正交表征正则而非重复融合层。
+3. **高吞吐、多任务与缩放重叠（`P4` + `D-1`）**：合并为单一 **`Gen6TrainEngine` + `ObservableFiLM-TaskPLE`**——统一以 `Observable-FiLM × 3-簇 Task-PLE` 取代稠密 4-Expert MoE，以单反传 $\mathcal{O}(1)$ `PrimaryFlooredEMAFAMO` 取代 10-pass/双反传 `GradCapper`，以 `Muon(2D) + AdamW(1D/LLRD)` + `WSD`（`2.55M` 零权重流式稳态 $\to$ $K=5$ OOF 动态 `RN-LA` 冷却）承载三档规模（全像素 `Engine 0 + I–III`：**`11.0M / 21.5M / 35.5M`**；质心基线：**`8.0M / 18.5M / 32.0M`**）。
+4. **尾部微调与可微系统误差重叠（`P0-PixD` + `P6` + `D-2`）**：天然前后衔接为 **`DifferentiablePinpointDigitizer`（含 CMOS `erf` 扩散/暗噪 + 非对称 Birks + SCT 涂抹） + `Gen6TailProfileStage2`**——可微物理前端经前向 `JVP` 或配对 $\pm 1\sigma$ 差商输出真实形状切向量，直接驱动 `D-2` 的 `0.0000` 主任务漂移 `Spectral-Tail-HydraLoRA` 与连续无分箱 `INFERNO-v2`。
+
+---
+
+# Part 0 — Priority #1 Track：全像素分辨率利用（Full Pixel Resolution Exploitation：`P0-PixA`、`P0-PixB`、`P0-PixC`、`P0-PixD`）
+
+> **为什么设为全路线图第一优先级（`Engine 0`）？** [08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md) 实测证实：在 `Front30_true` $\nu_\tau$ 能谱下（带电子体中位 `61.3 GeV`），1 层 `Front30` 模组（`2.967 X_0`）Highland MCS 位移仅 **`7.3 μm`**（$E > 21.5\text{ GeV}$ 即小于 `20.8 μm` 节距），超过 **`75%`** 的 $\tau$ 子体处于**像素节距主导区**（理论 2 平面 IP 精度 **`5.8–8.7 μm`**），令中位 $d_0 = 24.7\,\mu\text{m}$ 的 1-prong $\tau$ 成为 `3–10σ` 强信号、中位 `4.9 mrad` Kink 成为 `8.6σ` 信号、首层中位间距 `54.6 μm` 的 3-prong $\tau$ 高度依赖 2D 拆簇。而 E5-0B 将该原生分辨率摧毁了 `16×–470×` 并丢弃 `20.6%–74.7%` 真 $\tau$ 簇；且无截断全像素 `R3` 仅需 **`16.41–24.57 GB`（obs-only；含真值 `21.96–30.12 GB`）** EOS 空间与 `< 2.0 GB` 硅显存。以下四项正交提案（均完整遵循 15 项研究规格与强制 `G1–G7` 训练前代码审计门禁）系统解锁这一核心红利。
+
+## 提案 `P0-PixA` [Direction P0 — Priority #1]：`Pinpoint-FoveaPix-SplitNet` —— 原生 `20.8 × 22.8 μm` 无损 `R3` 多尺度像素-粒子编码器、2D 电荷形态 MDN 拆簇器与中央凹 `6×64×64` 局部原生像素变焦架构
+
+### (1) Research Question（核心研究问题）
+在不引入任何 $\mathcal{O}(N^2)$ 显存爆炸、不依赖脆弱第三方稀疏卷积 C++/CUDA 扩展（`spconv`/`MinkowskiEngine`）、且严格遵守 `10 μm` 薄硅零单平面入射角物理边界的前提下，能否通过**数学 100% 无损的 `R3` 双粒度像素表示 + 簇射轴条件化 2D 像素戳混合密度拆簇网络（`SmartPixStampNet`）+ 纯 PyTorch 连续微米坐标 `4D-nD-RoPE` 展平窗口骨干（`PA-FlatFormer`）+ 围绕候选微顶点的在线 `6 × 64 × 64` 原生 `20.8 μm` 中央凹像素变焦网络（`Foveal-DeepCore`）**，一次性根除 E5-0B 全部五级像素截断与空间池化模糊，在密集前向簇射核心内恢复亚像素位置精度（`3.6–3.86 μm`）并拆解 `15–55 μm` 准直合并多叉径迹簇？
+
+### (2) Physical Motivation（物理动机与探测器根源）
+1. **五重截断与 `9.75 mm` 混池对 $\nu_\tau$ 信号的系统性毁灭 `[Fact]`**：[08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md) 实测证实，官方 `Pinpoint_G4` ROOT 分支 `Hits/pixelHits` 原本 100% 无损保存全部过阈像素，但下游链路层层自毁：`Phase2/3CSRLoader`（`rn_la_and_stage2.py:1144`）静默切片 `[:2048]` 丢弃 **`20.57%`** 真 $\tau$ 簇（`48a9e3d PixDark=1e-5` 下前 6 层丢 **`76.29%`**）并砍掉下游 `Plane 4..14`；`ACORN (384)` 丢 **`74.70%`**、`extract_tracklets_gpu (64/平面)` 丢 **`74.21%`**；`FISTA` 将硅簇栅格化到 **`2,000 μm`（`96 × 88` 像素）粗网格**压制紧致 3-prong $\tau$；`Stream B` 丢 `67.31%` 并将中位横跨 **`9,748 μm`（`469` 像素，`4.48%` 跨层）** 的 4 个簇 1D 混池！
+2. **准直 3-Prong $\tau$ / Charm / $\gamma \to e^+e^-$ 合并簇与同像素 `2× MIP` 物理 `[Fact]`**：衰变后首层硅面 3-prong $\tau$ 最近邻子体中位间距仅 **`54.6 μm`**（`33.3% < 25 μm`，`50.0% < 50 μm`）。相距 `25 / 35 μm` 时 8-连通合并率在 `dbbdb51` 达 **`92.8% / 54.1%`**、在 `48a9e3d` 达 **`100.0% / 84.4%`**；合并簇均值 `n_pix = 2.57–2.86`（单迹 `1.04`）、中位 `edep = 1.98–2.05 MIP`、`e_max/e_sum = 0.596–0.615`（单迹 `0.992`）、双峰率高出 **`48×`**（`8.73%–10.68%` vs `0.18%`）；间距 `<20 μm` 同像素叠加则通过 `~2.0 MIP` 电离暴露双粒子存在性。
+3. **`10 μm` 薄硅物理诚实边界 `[Fact]`**：前向轨迹在 `10 μm` 无磁场硅内横向投影仅 `0.18–0.74 μm`，单平面电荷形状不含入射角信息；2D 像素矩阵的唯一正确物理使命是**单层拆簇/亚像素质心精修 + 跨 6 平面射线对齐立体像素卷积**。
+
+### (3) Core Innovation（核心方法论创新）
+1. **数学无损 `R3` 双表 CSR 表示与精确硬件节距锁死**：修复 `geometry_p0.py:455` 边缘 `+9.60/+11.20 μm` 漂移，严格锁死 `20.8000 × 22.8000 μm` 节距；经 Stage-0 去暗噪后，**零截断**保存全部连通簇 `14 B` 完整形态主表，并仅对 `n_pix >= 2` 簇外挂变长原始像素 `(Δcol, Δrow, q_mip)` 副表（100% 数学无损且在 `48a9e3d` 扩散体制下将全局点云序列长度天然压缩 `1.63×`）。
+2. **零角度幻觉的簇射轴条件化 2D 像素戳 MDN 拆簇器（`SmartPixStampNet`）**：对 `n_pix >= 2 || edep >= 1.5 MIP` 簇重构 `7 × 7` 原生像素邮票（`145.6 × 159.6 μm`），通过 FiLM 注入宏观簇射轴斜率 $(\hat{t}_x, \hat{t}_y)$，单遍输出粒子多重数 $P(K \in \{0_{\text{dark}}, 1, 2, \ge 3\})$（含 `<20 μm` `2× MIP` 识别）与最多 $M_s = 3$ 个亚像素高斯混合子假说 $\big\{(\alpha_{i,m}, \Delta\hat{\mathbf{r}}_{i,m}, \hat{\boldsymbol{\Sigma}}_{i,m})\big\}_{m=1}^3$（`3.60–3.86 μm` 精度 + 标定 $2\times 2$ 异方差协方差）。
+3. **纯 PyTorch 连续微米对数单纯形 `4D-nD-RoPE` 四轴交替展平骨干（`PA-FlatFormer`）**：融合 `FlatFormer (CVPR 2023)`、`OctFormer (SIGGRAPH 2023)` 与 `PointTransformerX / nD-RoPE (CVPRW / ICML 2026)`，对全 15 层全体拆分节点按等长无填充组（$W=64$）在四套物理坐标系（$t_x$-射线、$t_y$-射线移位、同平面 2D Morton 微邻域、极坐标膨胀）间交替重排，并在 FlashAttention 内积中直接注入覆盖 `10 μm–250 mm` 的各向同性连续旋转编码 `4D-nD-RoPE`。
+4. **不确定度引导的多注视点中央凹 `6 × 64 × 64` 原生像素视网膜（`Foveal-DeepCore`）**：围绕全局骨干提议的 **Top-$K_f = 4$** 候选核心（PV + 高熵 SV/Kink），在 GPU 上直接从 `R3` 原始像素表实时执行**射线剪切对齐（Ray-Sheared）**无损散射光栅化，生成 4 个 `6 层 × 2 通道 × 64 × 64` 原生 `20.8 × 22.8 μm` 立体视窗（`1.331 × 1.459 mm`），由深度扩张 `dilation=(1,1,2,2,3)` 2.5D ConvNeXt（启发自 `CMS DeepCore`）提取分叉脊线并双线性反采样回全局亚像素节点。
+
+### (4) Mathematical Formulation（严格数学形式化）
+- **精确硬件坐标还原与 `SmartPixStampNet` MDN**：锁定 $p_x = 0.020800\,\text{mm}, p_y = 0.022800\,\text{mm}$，峰值中心 $x_i^0 = x_{\min} + (c_i^0 + \frac{1}{2})p_x, y_i^0 = y_{\min} + (r_i^0 + \frac{1}{2})p_y$。以 `7×7` 邮票 $\mathbf{S}_i \in \mathbb{R}^{3\times 7\times 7}$ 与 `14 B` 形态标量 $\mathbf{m}_i$ 经 FiLM($\hat{\mathbf{t}}_{\text{axis}}$) 预测 $\mathbf{p}_i^{\text{mult}} \in \Delta^3$ 及 SPD 协方差（物理底噪 $\sigma_{\min,x} = 2.8\,\mu\text{m}, \sigma_{\min,y} = 3.0\,\mu\text{m}$）：
+  $$\hat{\boldsymbol{\Sigma}}_{i,m} = R(\hat{\varphi}_{i,m}) \operatorname{diag}\!\Big(\sigma_{\min,x}^2 + \operatorname{softplus}(s_{x,i,m})^2,\; \sigma_{\min,y}^2 + \operatorname{softplus}(s_{y,i,m})^2\Big) R(\hat{\varphi}_{i,m})^\top$$
+  当 $P(K_i \ge 2) > 0.25$ 时展开 $\alpha_{i,m} > 0.15$ 的多个亚像素候选节点 $\tilde{\mathbf{x}}_{i,m} = (x_i^0 + \delta\hat{x}_{i,m}, y_i^0 + \delta\hat{y}_{i,m}, z_{l_i})$（全事件节点膨胀仅 `+2%–5%`）。
+- **多尺度物理对数波矢 `4D-nD-RoPE`**：定义 $\boldsymbol{\xi}_u = (\tilde{x}_u, \tilde{y}_u, t_{x,u}, t_{y,u})^\top \in \mathbb{R}^4$，用覆盖空间波长 $[10\,\mu\text{m}, 250\,\text{mm}]$ 与角波长 $[0.2\,\text{mrad}, 0.3\,\text{rad}]$ 的可学习正交波矢库 $\{\mathbf{k}_b\}$ 构造块对角旋转算子 $\mathcal{R}(\boldsymbol{\xi}_u)$，满足严格连续相对位移不变性 $\langle \mathcal{R}(\boldsymbol{\xi}_u)\mathbf{q}_u, \mathcal{R}(\boldsymbol{\xi}_v)\mathbf{k}_v \rangle = \mathbf{q}_u^\top \mathcal{R}(\boldsymbol{\xi}_v - \boldsymbol{\xi}_u)\mathbf{k}_v$。
+- **射线剪切 `6×64×64` 中央凹光栅化与双线性回注**：沿中心 $(\bar{c}_{f,l}, \bar{r}_{f,l})$ 散射原始像素构成 $\mathbf{V}_f \in \mathbb{R}^{12\times 64\times 64}$：
+  $$\mathbf{V}_{f}[l, 0, u+32, v+32] = \sum_{p \in \Omega_{\text{raw}}(l)} q_p^{\text{MIP}} \, \mathbb{I}\big(c_p - \lfloor \bar{c}_{f,l} \rceil = u,\; r_p - \lfloor \bar{r}_{f,l} \rceil = v\big)$$
+  经 2.5D ConvNeXt 得 $\mathbf{G}_f \in \mathbb{R}^{6\times 64\times 64\times 64}$，双线性回注 $\mathbf{h}_u^{\text{final}} = \operatorname{LN}(\mathbf{h}_u^{\text{global}} + \sum_{f=1}^4 \mathbb{I}(\tilde{\mathbf{x}}_u \in \mathcal{W}_f) W_{\text{fovea}} \operatorname{GridSample}(\mathbf{G}_f[l_u], \Delta\tilde{c}, \Delta\tilde{r}))$。
+
+### (5) Model Architecture（模型架构与模块拆解）
+
+```mermaid
+flowchart TD
+    R3["Lossless R3 Full-Pixel Input (0.0% Truncation, Exact 20.8000x22.8000 um Pitch)\nMaster Clusters (N_cl, 14B) + Ragged Raw-Pixel Sidecar (n_pix>=2) + Coarse Shower Axis"]
+
+    subgraph S1["Stage 1: Physics-Honest 2D Stamp Splitter — SmartPixStampNet (~0.32M)"]
+        STAMP["7x7 Raw Pixel Stamp Reconstruction + FiLM(t_hat_x, t_hat_y)\nZero Single-Plane Angle Hallucination"]
+        MDN["3-Component Permutation-Invariant MDN + 2x-MIP Overlap Classifier\nSplits Merged 15-55 um Prongs -> Sub-Pixel (x_hat, y_hat), SPD Cov (3.6-6.0 um), 32d Morph"]
+        STAMP --> MDN
+    end
+
+    subgraph S2["Stage 2: Uncapped O(N*W) Global Sparse Backbone — PA-FlatFormer (~2.85M)"]
+        ROPE["Continuous um-to-mm Log-Simplex 4D-nD-RoPE (Pure PyTorch, Zero Voxel Quantization)"]
+        FWA["4-Block Alternating Equal-Group (W=64) Shifted FlashAttention\nB1: tx-Ray | B2: ty-Ray Shifted | B3: Intra-Plane 2D Morton | B4: Polar Dilated"]
+        PPN["Lightweight Fixation Proposal Head (Top-4 PV / High-Entropy SV-Kink Cones)"]
+        ROPE --> FWA --> PPN
+    end
+
+    subgraph S3["Stage 3: Ray-Sheared Native 20.8 um Retina — Foveal-DeepCore (~1.15M)"]
+        RAST["Online GPU Scatter Rasterizer (Zero Extra Disk)\n4 Fixations x 6 Planes x 2 Ch x 64 x 64 Pixels (1.331 x 1.459 mm @ 20.8x22.8 um)"]
+        DCNN["Depth-Dilated (1,1,2,2,3) 2.5D ConvNeXt Retina\nDirect Multi-Plane Pixel Ridge, Merged Prong Opening & Sub-100 um Kink Sensing"]
+        SAMP["Sub-Pixel Bilinear GridSample Back-Injection into Global Split-Hit Tokens"]
+        RAST --> DCNN --> SAMP
+    end
+
+    R3 --> STAMP
+    R3 -->|"Raw Pixels in Top-4 Cones"| RAST
+    MDN -->|"N_sub Uncapped Split-Hit Tokens"| ROPE
+    PPN -->|"4 Ray-Sheared Centers"| RAST
+    FWA --> SAMP
+    SAMP --> OUT["Enriched Sub-Pixel Hit Cloud H_pix (N_sub, 192) + Cov Sigma_hat (N_sub, 2, 2)\n--> Feeds P0-PixB (SubPixel-MicroVertex-KinkGraph) & Engine I"]
+```
+
+总计仅 **`4.32M` 参数**（`0.32M + 2.85M + 1.15M`），100% 纯 PyTorch + `FlashAttention`，零 `spconv`/`MinkowskiEngine`、零 `BatchNorm`。
+
+### (6) Input/Output Specification（输入/输出张量契约与物理单位）
+- **输入（`R3` 纯观测变长打包，`Gate-A == 0.0`）**：`cl_plane (N_tot_cl,) u8`、`cl_peak_col/row (N_tot_cl,) u16`、`cl_morph_feat (N_tot_cl, 8) fp16/fp32`、`raw_subpix_rcq (N_multipix, 3)` + `cl_raw_ptr`、`batch_cl_ptr (B_act+1,) int64`（零截断，支持 `35,000+` 簇）。
+- **输出**：`subhit_xyz_mm (N_sub, 3) fp64/fp32 [mm]`、`subhit_cov_xy_mm2 (N_sub, 2, 2) fp64 [mm^2]`、`subhit_exist_prob / subhit_is_2xmip_prob (N_sub,)`、`subhit_emb (N_sub, 192)`、`foveal_tokens (B_act, 4, 192)`。
+
+### (7) Training Objectives（训练目标与损失函数设计）
+$$\mathcal{L}_{\text{PixA}} = \mathcal{L}_{\text{downstream}} + \lambda_{\text{mult}} \mathcal{L}_{\text{FocalCE}}(\mathbf{p}^{\text{mult}}, y^{\text{true-mult}}) + \lambda_{\text{mdn}} \mathcal{L}_{\text{Perm-MDN}} + \lambda_{\text{fov}} \mathcal{L}_{\text{Foveal-Seg}}$$
+利用簇内独立 `trackID` 与邻层真值外推破解 `PixelSD.cc:130` 同像素覆盖以构造真实多重数；置换不变混合高斯 NLL $\mathcal{L}_{\text{Perm-MDN}}^{(i)} = -\frac{1}{K_i}\sum_{a=1}^{K_i} \log(\sum_{m=1}^3 \alpha_{i,m}\mathcal{N}(\mathbf{r}_{i,a}^{\text{true}} \mid \mathbf{r}_i^0+\Delta\hat{\mathbf{r}}_{i,m}, \hat{\boldsymbol{\Sigma}}_{i,m}) + \epsilon)$ 同时产出无偏亚像素质心与自校准异方差；`Foveal-Seg` 在 `6×64×64` 活跃像素上监督 `[PV_had, tau_charm, EM_conv, dark]` 四类语义。
+
+### (8) Data Requirements（数据需求与盲态分区契约）
+扩展 `fast_rdf_extractor.hpp`（~90 行 C++）移除 `N_MAX_CLUSTERS = 4096`，写出 `14 B/cl` 主表 + `n_pix >= 2` 原像素副表 + `pix_parent_tid`（仅限开放集 `r <= 14`）。全量 `2.55M` `Gen6-Train` `R3` 仅 **`16.41–24.57 GB`（obs-only；含真值 `21.96–30.12 GB`）**，活性 `Front30+Interm150` 仅 **`2.30–3.44 GB`（obs-only；含真值 `3.07–4.22 GB`）**；中央凹视窗 GPU 在线生成，额外磁盘 `0.00 GB`。
+
+### (9) Computational Requirements（算力、显存与吞吐需求预算）
+`B=128` 活性压缩下：`SmartPixStampNet ~0.06 GFLOPs` / `0.05 GB`、`PA-FlatFormer ~4.65 GFLOPs` / `1.15 GB`、`Foveal-DeepCore ~0.38 GFLOPs` / `0.35 GB`；合计硅前端峰值显存仅 **`~1.55 GB`**（适配 `MIG 1g.12gb` 与 `T4 16GB`），单活性事例 **`~5.1 GFLOPs`**（全批均摊 `0.6–1.1 GFLOPs/事例`，预计 H100 `> 900 evt/s`）。
+
+### (10) Exact Difference vs E5-0B（与 E5-0B 的逐项精确对比）
+废除 `4096→2048→384/512` 五重截断（`0.00%` 丢簇）；锁定 `20.8000×22.8000 μm` 根除 `+9.6/+11.2 μm` 边缘漂移；以 `7×7` 2D 邮票 MDN 拆分 `54.1%–84.4%` 合并多叉簇；以连续微米 `4D-nD-RoPE` + 射线剪切 `6×64×64` `Foveal-DeepCore` 取代 `2,000 μm` FISTA 与 `9,748 μm` Stream-B 混池。
+
+### (11) Potential Gains & Theoretical Justification（预期收益与理论支撑）
+MDN 渐近达到 `3 μm` 扩散离散阵列的亚像素 Cramér-Rao 定位下界（`3.60 μm`），射线剪切消除跨 `30 mm`（`1,442` 像素）层隙平移失配。预期 `[Hypothesis]`：真 $\tau$ 簇召回从 `25.3%–79.4%` 恢复至 **`>99.5%`**；`25–50 μm` 合并双迹识别率达 `>75%`（`dbbdb51`）/`>88%`（`48a9e3d`）；单独替换前端推动 `Front30 T@1%` **`+5.5~9.5 pp`**、`W184 AUROC +0.020~0.035`。
+
+### (12) Potential Failure Modes（潜在失效模式与防御机制）
+1. **高能 $\delta$-电子非对称长尾伪装双迹**：以低荷拖尾不对称性 + 软存在权重交由下游跨层三元组图过滤（孤立单层 $\delta$ 无跨层延续）；
+2. **`dbbdb51` vs `48a9e3d` 扩散域差**：对接 `P0-PixD` 可微 `erf` 域随机化与 `sim_diffusion_um` Provenance 条件嵌入；
+3. **远距次级顶点超出 `1.33 mm` 中央凹窗**：全局无截断 `PA-FlatFormer` 已具连续微米 `4D-nD-RoPE` 全靶视野，远距干净衰变零损失捕获。
+
+### (13) Necessary Controls & Ablations（严格对照与消融实验）
+6 阶等算力剥离消融（4 种子）：`C0`（E5-0B 原状）→ `C1`（仅修节距+去 `2048/384/64` 截断+关 FISTA/Stream-B，纯标量质心进 `PA-FlatFormer`）→ `C2`（`+14B` 形态标量但不拆簇）→ `C3`（`+SmartPixStampNet` MDN 拆簇，按首层真值间距 `<50 μm` vs `>50 μm` 分箱检验！）→ `C4`（`4D-nD-RoPE` vs `0.25`-px 离散编码）→ `C5`（完整 `P0-PixA`: `+Foveal-DeepCore 6×64×64`）。
+
+### (14) Feasibility Analysis（工程可行性与落地路径）
+100% 纯 PyTorch + C++ RDataFrame，零 `spconv`/`MinkowskiEngine` 编译脆弱性；光栅化仅单次 `index_put_(accumulate=True)`（`<0.3 ms/batch`）；强制通过 `G1–G7` 逐行代码门禁后 6–8 天内闭环。
+
+### (15) Publication Value & Distinction from Prior Art（发表价值与先驱区分）
+突破 `ATLAS MDN` / `CMS Smart Pixels` 单层孤立与厚硅测角假设，突破 `CMS DeepCore` 局部窗口视野局限，首创**“全域无损 $\mathcal{O}(N)$ 连续微米点云 + 物理诚实 2D 邮票 MDN 拆簇 + 射线剪切中央凹立体像素卷积”**，兼具 **PRX / JINST / MLST** 与 **CVPR / NeurIPS** 旗舰发表价值。
+
+---
+
+## 提案 `P0-PixB` [Direction P0 — Priority #1]：`SubPixel-MicroVertex-KinkGraph` —— 消除 `150 μm` 方差地板的能量自适应 Highland 协方差、无场共享击中像素三元组图与跨 15 平面材料感知微顶点/折角推理架构
+
+### (1) Research Question（核心研究问题）
+在获得 `P0-PixA` 无截断亚像素拆分击中云（`3.60–6.00 μm`）之后，如何彻底废除 E5-0B 的 **`150 μm` Billoir 硬方差地板**与**硬编码 `p = 8 GeV`（`388 μm` 窗）**，通过**能量不确定度边际化的精确分段材料 Highland 协方差（收敛至 `5.5–8.7 μm` 极限）**、**多假说共享击中四态三元组线图（`ETX4VELO` 范式）** 及**跨全 15 层（`6 Front30 + 6 Interm150 + 3 IPT`）的 `IEEE-FP64` 隐式微分微顶点与材料密度 $X_0(z)$ 感知 1-Prong Kink 拟合器**，将原本被活埋的 **`86.7%` 亚 `150 μm` 1-prong $\tau$ 撞击参数（中位 `24.7 μm`, `3–10σ`）** 与 **中位 `4.9 mrad` 折角（`8.6σ`）** 转化为极端低 FPR 物理鉴别力？
+
+### (2) Physical Motivation（物理动机与探测器根源）
+1. **被 `150 μm` 地板活埋的 `3–10σ` 黄金信号 `[Fact]`**：`Front30_true` 1-prong $\tau$（占分支比 `~85%`）真 $d_0$ 中位 **`24.7 μm`**（**`86.7% < 150 μm`**），真 Kink 角中位 **`4.9 mrad`**；在 $\tau$ 子体中位 `61.3 GeV` 下，理论 2 平面 $\sigma_{d_0}$ 在 `50/100/250 GeV` 仅 **`9.2 / 8.7 / 8.6 μm`（`dbbdb51`）** 与 **`6.5 / 5.8 / 5.5 μm`（`48a9e3d`）**，$\sigma_{\theta,\text{kink}}$ 仅 **`0.47 mrad`**。E5-0B 硬加 `+0.0225 mm²`（`150 μm` 地板，`silicon_tracker.py:1265`）把 `100 GeV` $d_0=45\,\mu\text{m}$ 的 `7.8σ` 信号压成 `0.30σ` 白噪声！
+2. **无场共享首层击中粘连 `[Fact + Verified Lit]`**：3-prong $\tau$/Charm 与 $\gamma \to e^+e^-$ 在无磁场首层常共享合并簇或 `<20 μm` `2× MIP` 像素，经典排他分配或 WCC 必致粘连或丢锚点（参照 LHCb `ETX4VELO`）。
+3. **三大硅子系统协同 `[Fact]`**：`Front30 (0..5)`（`30.01 mm`, `2.967 X_0`）主司亚 `10 μm` PV/SV 与毫弧度 Kink；`Interm150 (6..11)`（`150.01 mm`, `20.23 X_0`）捕获超高能长飞行 $\tau/D$ 与中段顶点；`IPT (12..14)`（`30.01 mm` 纯空气，仅 `0.000206 X_0`）提供零散射 **`0.091–0.155 mrad`** 3 平面 OLS 绝对出射角（Y 偏转面 `0.100 / 0.155 mrad`），精准锚定涂抹后 `0.57 T` 磁谱仪！
+
+### (3) Core Innovation（核心方法论创新）
+1. **彻底废除 `150 μm` 地板与 `120 GeV` 封顶的能量自适应精确层叠 Highland 协方差**：融合散射新息与量能/谱仪能量估计宽域对数能量后验 $\ln E_m \sim \mathcal{N}(\hat{\mu}_{E,m}, \hat{s}_{E,m}^2)$（覆盖 `[0.5, 2500] GeV`），经逆二阶矩 $\mathbb{E}[E_m^{-2}] = \exp(-2\hat{\mu}_{E,m} + 2\hat{s}_{E,m}^2)$ 边际化动量误差并代入精确分段材料积分 $J_{\text{stack}}$，高能端释放 `5.5–8.7 μm` 硬件极限、低能端自校准保 `9/9 Pulls`。
+2. **多假说共享击中四态物理三元组线图（`Triplet-Kink GNN`）**：允许连续边对 $(e_{uv}, e_{vw})$ 共享同一合并母簇的不同 MDN 子假说，3 层三元组消息传递直接分类 `[straight, weak_kink, brem_W_scatter, fake]`，配 `Sigmoid` 非互斥 `MaskFormer` 径迹槽，天然支持共根分叉。
+3. **两步能量重标定 `IEEE-FP64` `NDIVE-Billoir-v2` + 材料密度 $X_0(z)/\lambda_I(z)$ 感知 1-Prong Kink 似然**：仅保留 `3.2 μm` 传感器物理底噪地板（较 `150 μm` 降 `47×`）；解析求解母-子分段异面线三维交点（$\theta_{\text{kink}}=10\text{ mrad}$ 时 $\hat{\sigma}_{z,\text{kink}} \approx 0.71\text{ mm} \ll 5\text{ mm}$ 钨板厚！），利用已知周期钨板 vs 空气/闪烁体核密度比计算材料感知弱衰变对数似然比 $\Lambda_{\text{mat}}^{\text{kink}}$；并显式缝合无散射 `IPT (12..14)` 与 `0.57 T` 磁谱仪。
+
+### (4) Mathematical Formulation（严格数学形式化）
+- **精确分段层叠 Highland 积分与自校准无地板协方差（`IEEE-FP64`）**：
+  $$J_{\text{stack}}(z_0, z_p) = \sum_{\ell} \frac{\tilde{t}_\ell}{X_{0,\ell}}\left[(z_p - \tilde{z}_\ell)^2 + \frac{\tilde{t}_\ell^2}{12}\right](1 + 0.038 \ln \Delta\tau_{\text{tot}})^2$$
+  $$\boldsymbol{\Sigma}_{\text{eff}, m}(z_0, z_p) = (1 + a)^2 \hat{\boldsymbol{\Sigma}}_{\text{pix}, u_1} + a^2 \hat{\boldsymbol{\Sigma}}_{\text{pix}, u_2} + (0.0136\,\text{GeV})^2 e^{-2\hat{\mu}_{E,m} + 2\hat{s}_{E,m}^2} J_{\text{stack}}^{\text{2-plane}} I_2, \qquad a = \frac{z_1 - z_0}{z_2 - z_1}$$
+  （其中 $\hat{\mu}_{E,m} = \ln(E_m / \text{GeV})$，与 $(0.0136\,\text{GeV})^2$ 单位严格一致；$(1+a)^2 = 1 + 2a + a^2$ 显式包含线性外推交叉项 $+2a\hat{\boldsymbol{\Sigma}}_{\text{pix},u_1}$）。
+- **四态三元组几何不变量**：$\mathbf{f}_\tau^{\text{geom}} = [\Delta\mathbf{t}_\tau, \|\Delta\mathbf{t}_\tau\|_2, \|\Delta\mathbf{t}_\tau\|_2/\sigma_{\theta,\text{MCS}}(\hat{E}), d_{\text{kink-miss}}, \alpha_{v_1}\alpha_{v_2}, p_v^{\text{2xMIP}}]$，输出 $\mathbf{q}_\tau \in \Delta^3$。
+- **周期材料密度感知 1-Prong Kink 对数似然比**：已知钨板内 $\lambda_I^{-1} = 10.05\,\text{m}^{-1}$ 而 `6 mm Air` / `5 mm Scint` 骤降 `12×–8000×`，高斯卷积平滑处理防小角发散：
+  $$\Lambda_{\text{mat}}^{\text{kink}}(\hat{z}_{\text{kink}}, \hat{\sigma}_{z,\text{kink}}) = -\log\!\left(\int_{z_k}^{z_{k+1}} \frac{\rho_{\text{nuc}}(z)}{\bar{\rho}_{\text{nuc}}}\,\mathcal{N}(z \mid \hat{z}_{\text{kink}}, \hat{\sigma}_{z,\text{kink}}^2)\,\mathrm{d}z + \epsilon_0\right)$$
+  同时以 `IPT` `0.091–0.155 mrad`（Y 偏转面 `0.100 / 0.155 mrad`）零散射 3 平面 OLS 斜率构造长基线偏转角 $\Delta\theta_{y,\text{bend}} = \hat{t}_{y,\text{Spec-out}} - \hat{t}_{y,\text{IPT}}$。
+
+### (5) Model Architecture（模型架构与模块拆解）
+1. **Energy-Adaptive Stack-MCS Covariance Module**（`0.15M` + `15×7` 精确几何常量表）；
+2. **3-Layer `Triplet-Kink` Line-Graph GNN + Shared-Hit Sigmoid `MaskFormer`**（`1.95M`，64 条非互斥全 15 层径迹槽 + 折角槽）；
+3. **2-Step Iterative `IEEE-FP64` `NDIVE-Billoir-v2` + Material-Aware Kink Solver**（`0.35M`，规范 **`n_vtx_slots = 9`** = `1 PV + 5 多叉 SV + 3 1-Prong Kink`，与 `04 / 07` 严格对齐，Student-$t$ `df=3` 鲁棒权重 + 隐式微分）；
+4. **`IPT-to-Spectrometer` Precision Stitcher**（`0.20M`）。合计 **`2.65M` 参数**（与 `P0-PixA` 合计硅总系统仅 **`6.97M`**）。
+
+### (6) Input/Output Specification（输入/输出张量契约与物理单位）
+- **输入**：`P0-PixA` 输出的 `subhit_xyz_mm`、`subhit_cov_xy_mm2`、`subhit_emb (N_sub, 192)` 及纯观测量能/涂抹谱仪粗约束（`Gate-A == 0.0`）。
+- **输出**：64 条全 15 层径迹状态（含无地板 $d_{0,m}$ [μm]、$S_{\text{IP},m}$、$\hat{E}_m \in [0.5, 2500]\text{ GeV}$）；`v_pv_mm (B, 3)`、`sv_slots_mm (B, 5, 3)`、`sv_sig_3d (B, 5)`、`kink_slots_feat (B, 3, 10)`（含 $\hat{\mathbf{v}}_{\text{kink}}$, $d_{\text{DCA}}^{\text{kink}}$, $\theta_{\text{kink}}$, $\Lambda_{\text{mat}}^{\text{kink}}$）、`ipt_spec_stitched_feat (B, 4, 8)`。
+
+### (7) Training Objectives（训练目标与损失函数设计）
+$$\mathcal{L}_{\text{PixB}} = \mathcal{L}_{\text{RN-LA}}^{\text{primary}} + \lambda_{\text{tri}}\mathcal{L}_{\text{FocalCE}}^{\text{4-state}} + \lambda_E \mathcal{L}_{\text{GaussianNLL}}(\ln E^{\text{true}}) + \lambda_{\text{ndive}}\mathcal{L}_{\text{Student-}t}^{\text{PV/SV/Kink}} + \lambda_{\text{ip-cal}}\mathcal{L}_{\text{Pull-Cal}}$$
+其中 $\mathcal{L}_{\text{Pull-Cal}} = (\bar{u} - 2)^2$ 对主顶点真初级径迹的归一化残差 $u_m = \mathbf{d}_m^\top \boldsymbol{\Sigma}_{\text{eff},m}^{-1} \mathbf{d}_m$ 施加 $\chi^2(2)$ 矩匹配，确保撤除 `150 μm` 地板后微米级 Pulls 零膨胀、零过自信。
+
+### (8) Data Requirements（数据需求与盲态分区契约）
+100% 复用 `P0-PixA` 无损 `R3` 缓存（**`0.00 GB` 额外存储**），保留全部 `0..14` 硅层（复活 `Interm150` 与 `IPT`）及训练期 `pix_parent_tid` / `true_decay_xyz`（推理期 `Gate-A == 0.0` 零读取）。
+
+### (9) Computational Requirements（算力、显存与吞吐需求预算）
+能量自适应稀疏边 $E_1 \approx 3,500$、三元组 $|\mathcal{V}_{\text{tri}}| \approx 4,800$，仅需 **`~0.62 GFLOPs/活性事例`** 与 **`~0.38 GB` 显存**；两步 `FP64` $3\times 3$ Cholesky 与 Kink 求解 `<0.2 ms/batch`。与 `P0-PixA` 合体合计 **`~1.95 GB` 显存**、**`~5.8 GFLOPs/活性事例`**。
+
+### (10) Exact Difference vs E5-0B（与 E5-0B 的逐项精确对比）
+废除 `150 μm` 硬地板（降 `47×` 至 `3.2 μm` 传感器物理底噪）；废除 `p=8 GeV` (`388 μm`) 窗与 `120 GeV` 封顶；以四态共享击中三元组线图取代单选 `min` 截断；新增亚毫米 $\hat{z}_{\text{kink}}$ 材料密度先验 $\Lambda_{\text{mat}}^{\text{kink}}$ 与全 15 层 `IPT-Spec` 缝合。
+
+### (11) Potential Gains & Theoretical Justification —— 分子系统定量拆解 `[Hypothesis]`
+- **`Front30 (Planes 0..5)`**：中位 `24.7 μm` 1p-$\tau$ $d_0$ 信噪比由 `0.16σ` 跃升至 **`2.8–4.3σ`**（P75 `61 μm` 达 **`7–10.5σ`**），`4.9 mrad` Kink 释放 `~10σ` 信号；预期 `Front30 PV XY` 从 `157 μm` 压至 **`35–65 μm`**，与 `P0-PixA` 合力推 `Front30 T@1%` 从 `30.35%` 跃升至 **`42%–48%`**（`T@0.1%` 至 **`23%–28%`**），正面逼近 `E2-I` `54.77%` 天花板；
+- **`Interm150 (Planes 6..11)`**：复活 `Plane 6..11` 与 `e2_interm` 全 54 站，预期 `Interm150_obs PV` 改善 `35%–50%`、`T@1% +6.0~10.0 pp`，高能长飞行 $\tau$ 召回 `+8%–14%`；
+- **`IPT (Planes 12..14) + InBore`（占全样本 `20.8%`！）**：零散射 **`0.091–0.155 mrad`**（Y 偏转面 `0.100 / 0.155 mrad`）3 平面 OLS 锚定涂抹后磁谱仪，预期 `>1 TeV` $\mu$ 动量分辨率改善 `35%–42%`、高能 OS dimuon 电荷错判降 `>50%`、`InBore T@1% +2.5~4.5 pp`。
+
+### (12) Potential Failure Modes（潜在失效模式与防御机制）
+1. **撤除 `150 μm` 地板后异常散射拉爆 Pulls**：三重数学保障——$e^{2\hat{s}_E^2}$ 动量误差边际化 + MDN 异方差 $\hat{\boldsymbol{\Sigma}}_{\text{pix}}$ + Student-$t$（`df=3`）鲁棒 IRLS 权重 + 下游校准集 `EB Pull Calibrator` 保底；
+2. **极小折角（`<1.5 mrad`）致 $\hat{z}_{\text{kink}}$ 方差发散**：高斯卷积核在 $\hat{\sigma}_{z,\text{kink}} \gg 10\,\text{mm}$ 时平滑退化至 $\Lambda_{\text{mat}}^{\text{kink}} \to 0$，零伪信号注入。
+
+### (13) Necessary Controls & Ablations（严格对照与消融实验）
+固定 `P0-PixA` 与 4 种子执行 5 阶单变量检验：`B0`（保留 `150 μm` 地板对照）→ `B1`（移除地板：固定 MCS vs 能量自适应边际化，校验合成 `100 GeV` 单迹 $\sigma_{d_0} < 12\,\mu\text{m}$ 与 `9/9 Pulls`）→ `B2`（边图 WCC vs 共享击中四态三元组图）→ `B3`（无材料先验 vs $\Lambda_{\text{mat}}^{\text{kink}}$）→ `B4`（子系统掩码消融：仅 `Front30` vs `+Interm150` vs `+IPT-Spec`）。
+
+### (14) Feasibility Analysis（工程可行性与落地路径）
+`J_stack` 仅 `15×7 = 105` 行 `Pinpoint_G4` 精确常数表；三元组线图仅用原生 PyTorch `scatter_add`；`FP64` 隐式微分复用闭式 $3\times 3$ 伴随公式，5–7 天完成联调与 `G1–G7` 门禁验收。
+
+### (15) Publication Value & Distinction from Prior Art（发表价值与先驱区分）
+相对 `LHCb ETX4VELO (2024–2025)` 仅输出二值触发径迹，首创**消费 MDN 多假说拆分的四态物理三元组线图**；相对 `Belle II Kink Finder (NIM-A 2026)` 的非可微漂移室螺旋拼接，首次将**亚毫米纵向交点与微结构周期靶材密度先验 $X_0(z)/\lambda_I(z)$ 结合为端到端可微贝叶斯 Kink 判别器**，直指 **PRX / PRL / JHEP / NIM-A**。
+
+---
+
+## 提案 `P0-PixC` [Direction P0 — Priority #1]：`PixMorph-EDmamba & Cross-Plane SRD-PixelJEPA` —— 原生 `20.8 × 22.8 μm` 解耦状态空间去暗噪、跨平面空间冗余自监督与零泄漏全像素预训练
+
+### (1) Research Question（核心研究问题）
+在 15 层共 `16.49` 亿像素的超薄 `10 μm` CMOS 硅追踪器中，如何在每事例混入 `16,489` 个原始暗击中（`48a9e3d:PixelSD.cc:191-224` 无噪精确 `0.000360 MeV` 落盘；旧版 `fast_rdf_extractor.hpp:1160` Double-ENC 后剩 `~8,245` 个，及真实束流漂移 ENC 与固定热像素）条件下，以 **`<100K` 参数、`<3 ms` 延迟且不依赖真值标签**实现 `>99.7%` 真信号像素（含 `3.0 μm` 扩散分裂边缘 `0.12–0.22 MIP` 像素与低 Landau 尾）保留率与 `>99.6%` 暗噪抑制率？进而如何联合标注 MC 与无真值 `Pure-SSL (r == 14)` 构建**严格零掩码泄漏、原生 `2.0 μm` 亚像素精度的跨层轨迹与二维电荷形态自监督预训练**，使 **100%** 全像素微顶点前端获得预训练覆盖（彻底根治 Stage 328 `0%` 微顶点预训练与 `675 μm` 下限缺陷）？
+
+### (2) Physical Motivation（物理动机与探测器根源）
+1. **静态硬阈值（`edep > 0.24 MIP || n_pix >= 2`）的物理局限 `[Fact + Verified Lit]`**：在 `48a9e3d` `3.0 μm` 扩散下，粒子击中距像素边界 `2–4 μm` 时次像素电荷恰落于 `0.12–0.22 MIP`——若在原始像素级硬切 `>0.24 MIP`，多像素簇退化回单像素直接毁掉 `3.86 μm` 亚像素质心；且面对真实束流辐照热像素（`>0.3–1.0 MIP`，参见 CMS Smart Pixels `arXiv:2510.06588`），静态电荷门控 `0%` 免疫。
+2. **为何 `SRDTrans` 在 PINPOINT 必须升级为“跨平面盲层（Cross-Plane Blind-Layer）”`[Fact]`**：`dbbdb51` 中 `95.56%` 真实物理击中为 `1×1` 单像素，层内 2D 盲点预测会把真物理信号当噪声抹平；而沿 $z$ 轴跨越 15 层，电子学暗噪与热像素严格层间统计独立（$\text{Cov}(\eta_l, \eta_{l'}) = 0$），真实高能粒子却呈 `~7.3 μm` 共线冗余——**跨平面盲层是数学上唯一同时兼容 `dbbdb51`、`48a9e3d` 与真实束流的零真值去噪公理**！
+3. **根治 Stage 328 预训练死角 `[Fact]`**：Stage 328 `PinpointSSL-JEPA` 失败于微顶点 `0%` 预训练与 `675 μm` GMM 下限；原生微米预训练直接把全部 `~600k+` 含硅多味事例与 `Pure-SSL` 转化为稀疏 $\nu_\tau$（`6,312` 正例）的几何先验。
+
+### (3) Core Innovation（核心方法论创新）
+1. **Stage-0 物理机制解耦 `Pinpoint-EDmamba`（`86.4K` 参数，$\mathcal{O}(N)$）**：改造 `EDmamba (arXiv:2505.05391)` 与 `AEGNN (CVPR 2022)`，解耦为**层内 2D Morton `Spatial-SSM`**（保护 `0.12–0.24 MIP` 扩散边缘像素）与**辐射长度 $\Delta X_0(l, l+1)$ 调制双向跨层 `Depth-SSM`**（救回低 Landau 共线真 MIP、压制 `>99.6%` 暗噪与高荷热像素）。
+2. **零真值跨平面空间冗余自监督去噪标定（`Cross-Plane SRD`）**：随机遮蔽整层 $l$ 仅由其余 14 层预测命中概率，无需 Geant4 真值即可在 `r == 14` 与未来真实束流上自动检测并屏蔽辐照热像素列。
+3. **零泄漏原生微米 `SRD-PixelJEPA/MAE` + 6D 无监督跨层拐折惊喜度**：在标注池 + `Pure-SSL (r == 14)` 上 100% 端到端预训练全像素微顶点前端，以 **$\sigma_{\min} = 2.0\,\mu\text{m}$ 异方差 Laplace 插值**（较 Stage 328 `675 μm` 精细 `337×`！）+ **`7×7` 簇形态/`2× MIP` 填补** + `Pixel-LeJEPA/SIGReg` 对齐，并在推理期实时输出 6D 零真值跨层亚像素拐折惊喜度特征。
+
+### (4) Mathematical Formulation（严格数学形式化）
+- **`Pinpoint-EDmamba` 辐射长度调制状态空间方程**：以精确硬件节距还原坐标，先沿 $(l_i, \text{Morton2D}(r_i, c_i))$ 执行层内 `S-SSM`（间距 `>68 μm` 重置隐状态），再以纯量能器粗轴投射至射线锥沿交替 Hilbert 序 + 层号执行双向 `BD-SSM`：
+  $$\Delta_m = \operatorname{Softplus}\!\big(\mathbf{w}_\Delta^\top \mathbf{h}_m^{\text{sp}} + \alpha_X \ln(1 + \Delta X_m) + \alpha_\theta(\Delta\theta_m/\theta_{\text{ref}})\big), \quad \mathbf{u}_m = \bar{\mathbf{A}}(\Delta_m)\mathbf{u}_{m-1} + \bar{\mathbf{B}}(\Delta_m)\mathbf{h}_m^{\text{sp}}$$
+  输出逐像素物理存活概率 $w_{\text{phys}, i} = \sigma(\ell_{\text{phys}, i})$。
+- **跨平面空间冗余去噪一致性引理**：当暗噪满足 $D_l \perp (\mathcal{P}_{\setminus l}, S_l)$ 时，最小化跨层 BCE 的全局最优预测器满足 $g_{\vartheta^*}(\mathcal{P}_{\setminus l}, u) = \mathbb{P}(S_{l,u}=1\mid \mathcal{P}_{\setminus l}) + (1-\mathbb{P}(S_{l,u}=1\mid \mathcal{P}_{\setminus l}))p_{\text{dark}}(u)$，扣除像素级经验暗占空率 $\hat{p}_{\text{dark}}(u)$ 即无真值收敛至干净轨迹后验。
+- **零掩码泄漏原生微米 `SRD-PixelJEPA` 损失**（物理剔除被遮蔽层并重算锚点与路由，门禁 `G4` 差 `== 0.0`）：
+  $$\mathcal{L}_{\text{subpix}} = \frac{1}{|\mathcal{C}_{\mathcal{M}}|}\sum_{c,\alpha \in \{x,y\}} \left(\frac{|\alpha_c^{\text{obs}} - \hat{\alpha}_c|}{\hat{b}_{c,\alpha} + 2.0\,\mu\text{m}} + \ln(\hat{b}_{c,\alpha} + 2.0\,\mu\text{m})\right)$$
+  叠加形态填补 $\mathcal{L}_{\text{morph}}(\ln q_c, e_{\max}/e_{\text{sum}}, m_{\text{multi}})$ 与 `Pixel-LeJEPA + SIGReg`。
+
+### (5) Model Architecture（模型架构与模块拆解）
+- **`PinpointEDmambaGate`（`86,432` 参数）**：输入投影 `5→32d` + 1 层双向 `S-SSM (d=32)` + 2 层 $\Delta X_0$ 调制双向 `BD-SSM (d=48)` + 门控/`SRD` 读出头；保留 $w_{\text{phys},i} > 0.02$ 像素并向后传递簇置信度 $\bar{w}_{\text{phys},c}$（SPINE 链式不确定度传播）。
+- **全前端 `100%` 预训练覆盖**：将 `PinpointEDmambaGate` + `P0-PixA/B` 全硅主干整体接入预训练（外挂 3 层 `280K` 跨层解码器，微调丢弃），推理期保留 6D 零真值跨层微米外推马氏残差与 `2× MIP` 阶跃算子。
+
+### (6) Input/Output Specification（输入/输出张量契约与物理单位）
+- **输入（变长打包，零上限截断）**：`raw_pix_plane (N_raw,) u8`、`raw_pix_row/col (N_raw,) u16`、`raw_pix_edep_mip (N_raw,) fp16/fp32 [MIP]`、`cu_seqlens_pix`、`cal_coarse_axis (B_si, 5) [mm, rad]`。
+- **输出（无缝喂入 `P0-PixA/B`）**：`clean_cl_xyz_mm (N_cl, 3) [mm]`、`clean_cl_stamp_7x7 (N_cl, 7, 7) [MIP]`、`clean_cl_morph_vec (N_cl, 8)`（含 `w_phys_prob`）、`cl_kink_surprise_feat (N_cl, 6)`。
+
+### (7) Training Objectives（训练目标与阶段调度）
+- **非对称高召回去暗噪 Focal 损失**：对真物理像素施 $\alpha_{\text{pos}} = 10.0, \gamma = 2.0$ 重罚漏检，确保稀有 $\tau$/charm 子迹与分裂边缘像素召回 `>99.7%`；
+- **Phase-0（`8 ep`）**：在 `Gen6-Train` 含硅池（`F30+Interm` `4×` 过采样）+ `Gen6-Pure-SSL (r == 14)` 上联合优化 $\mathcal{L}_{\text{PixC}}$（对接 `P0-PixD` 在线扩散/暗噪随机化）；**Stage-1（`8 ep`）**：`0.05 * L_Focal-Dark` + DINOv3 Physics-Gram 锚定精调。
+
+### (8) Data Requirements（数据需求与盲态分区契约）
+从官方 ROOT `Hits/pixelHits` 一次性提取无截断 `R2/R3` 全像素副表（`Gen6-Train`: **`16.41–24.57 GB` obs-only / `21.96–30.12 GB` 含真值**；`Screen/Val/Pure-SSL`: 各 `~1.64 GB` obs-only，`r==14` 物理 `0` 真值列）；通过门禁 `G4` 单元测试断言篡改被遮蔽层坐标 `±50 mm` 上下文输出差严格 `== 0.0`。
+
+### (9) Computational Requirements（算力、显存与吞吐需求预算）
+`PinpointEDmambaGate` 仅 `86.4K` 参数、`~0.24 GFLOPs/活性事例`、峰值显存 `<320 MB`，在 H100/A100 上 `32` 活性硅事例（`3.6×10^5` 含暗噪像素）前向+反向仅 **`~4.2 ms`**；全套 `8 ep` `SRD-PixelJEPA` 预训练单卡 H100 仅需 **`~55 分钟/种子`**。
+
+### (10) Exact Difference vs E5-0B（与 E5-0B 及质心基线的精确对比）
+彻底取代 E5-0B 导致 `76.3%` 前段 $\tau$ 簇损失的 `4096→2048` 截断与静态 `>0.24 MIP` 硬规则（后者误杀扩散边缘像素且不防热像素）；以 `2.0 μm` Laplace 预训练覆盖 `100%` 微顶点前端（彻底根治 Stage 328 `0%` 微顶点预训练与 `675 μm` 模糊墙），首次激活 `r == 14` 全像素表征与无监督跨层拐折惊喜度。
+
+### (11) Potential Gains & Theoretical Justification（预期收益与理论依据 `[Hypothesis]`）
+`S-SSM × BD-SSM` 联合似然比在 Neyman-Pearson 意义下严格占优于单像素标量电荷阈值；`PoLAr-MAE (MLST 2025)` 实证稀疏轨迹+能量填补带来数量级数据效率跃升。预期 `[Hypothesis]`：在 `48a9e3d PixDark = 1e-5 / 3e-5 + 10` 热像素列下真 $\tau$ 像素留存 **`>99.7%`** 并保住 **`3.60 μm`** 亚像素精度；叠加 `SRD-PixelJEPA` 预训练预计推动 `Front30 T@1% +3.0~5.5 pp`、`T@0.1% +2.5~4.5 pp`。
+
+### (12) Potential Failure Modes（潜在失效模式与防御机制）
+1. **大倾角低动量核反冲强子（$\theta > 0.3\text{ rad}$）偏离量能器轴**：`BD-SSM` 第 2 层切为局部相邻层极角哈希，且 `S-SSM` 对 `edep > 0.30 MIP || n_pix >= 2` 赋予强残差保底（绝不误删单层短程核反冲）；
+2. **`nue_CC` 极端稠密簇射核心匹配歧义**：在局域簇密度 `> 5 clusters/mm²` 处自动将个体 Laplace 匹配平滑切为局部 `64×64` 像素网格密度 KL/Chamfer 损失。
+
+### (13) Necessary Controls & Ablations（严格对照与消融实验）
+1. **去噪基准（`12,000` ROOT 注入真实 `48a9e3d` 扩散 + `PixDark ∈ {1e-5, 3e-5}` + 热像素）**：对比 E5-0B、静态规则 `>0.24 MIP || n_pix>=2`、有监督 `EDmamba` 与**零真值 `Cross-Plane SRD` 标定 `EDmamba`** 的真簇召回、亚像素质心 RMS 与 `F30 T@1%`；
+2. **预训练解耦消融（等 GPU-h）**：`C0`（从头训练）vs `C1`（`675 μm` vs **`2.0 μm`** 下限单因子证伪！）vs `C2`（`+7×7` 形态与 `2× MIP` 填补）vs `C3`（`+r==14 Pure-SSL` + 6D 拐折惊喜度）。
+
+### (14) Feasibility Analysis（工程可行性与落地路径）
+风险等级低：`R2` 提取仅改 `fast_rdf_extractor.hpp` ~80 行 C++，HTCondor `<40 min` 完成全量提取（`<22 GB`）；`Pinpoint-EDmamba` 为纯 PyTorch/Triton 算子，零外部编译风险。
+
+### (15) Publication Value & Distinction from Prior Art（发表价值与先驱区分）
+相对 `EDmamba (2025)` 首创离散层状探测器**辐射长度调制双向深度 SSM**；相对 `SRDTrans (Nat. Comput. Sci. 2023)` 从物理第一性原理指出超薄无扩散硅的层内盲点失效并建立**跨平面共线盲层去噪定理**；相对 `PoLAr-MAE (MLST 2025)` 首次实现 `20.8 μm` 亚像素异方差 Laplace + CMOS 电荷共享预训练，具备 **Nature Comput. Sci. / PRX / NIM-A / IEEE TPAMI** 冲击力。
+
+---
+
+## 提案 `P0-PixD` [Direction P0 — Priority #1]：`DiffSensor-FullPix & Micro-to-Macro UOT-LUPI` —— 可微 `10 μm` CMOS 传感器物理共训、亚 `10 μm` 拆簇锚定跨探测器最优传输与全像素特权蒸馏
+
+### (1) Research Question（核心研究问题）
+官方百万级训练集 `MC 10085–10088 (dbbdb51)` 处于零扩散（`95.56%` 单像素）、零 ENC、零暗噪理想态，而真实物理现实（`48a9e3d` / ITS3 CMOS）具有 `3.0 μm` 扩散（`53.33%` 多像素、`35 μm` 合并率 `84.4%`）、`10–55 e-` ENC 与 `16,489` 暗击中。如何在**不重产 500 万 Geant4 事例**前提下，通过精确可微 CMOS 传感器共训根除“凡 `n_pix >= 2` 即合并多迹”的致命域偏移捷径（规避 CMS Smart Pixels 揭示的 `30%–60%` 崩塌）？同时如何将全像素解锁的亚 `10 μm` 拆簇子体、`2× MIP` 转换对与无散射 `IPT (0.091–0.155 mrad)` 准直向量无缝传导至 `54` 站量能器、`0.57 T` 磁谱仪及占 `75.7%` 事例的 `ScintOnly_obs`？
+
+### (2) Physical Motivation（物理动机与探测器根源）
+1. **传感器数字化域偏移陷阱 `[Fact + Verified Lit]`**：CMS Smart Pixels 2025（`arXiv:2510.06588`）证实未重训练的像素形态网络在扩散/辐照/噪声偏移下效率骤降 `30%–60%`，而噪声共训可保持在 `6%` 以内；在 Pinpoint 中，纯 `dbbdb51` 训练会误把 `n_pix >= 2` 当作合并多迹捷径，迁移至 `48a9e3d` 将把过半普通单 MIP 误拆！
+2. **微-宏断连会腰斩全像素杠杆 `[Fact]`**：`2,000 μm` FISTA 把 `<250 μm` 3-prong $\tau$ 误作 EM 核心剥离，唯独将拆簇后的 3 条带电子体与 `<20 μm` `2× MIP + gap` 光子转换标记按粒子级接入 54 站量能器最优传输，才能准确区分 `3-prong τ`（深入 `>25 X_0` 强子区）与浅层 EM 簇射，并确证 `τ → ρ(ππ⁰)ν`；同时复活被 `max_pix=2048` 切掉的无散射 `IPT (12..14)` 为涂抹后 SCT 磁谱仪提供第 4 个 **`0.091–0.155 mrad`**（Y 偏转面 `0.100 / 0.155 mrad`）高精度锚点！
+
+### (3) Core Innovation（核心方法论创新）
+1. **逐行对齐 `48a9e3d:PixelSD.cc` 的可微 `10 μm` CMOS 重数字化共训（`DiffSensor-FullPix`）**：零可学习参数 GPU 前端算子，精确复现亚像素均匀采样 $\to$ `3×3` 二维高斯 `erf` 电荷积分扩散 $\to$ **同 `PixelUID` 线性叠加** $\to$ ENC/泊松暗噪 $\to$ 直通可微阈值；配同源双数字化视图不变性正则 $\mathcal{L}_{\text{CMOS-inv}}$ 彻底封堵 `n_pix >= 2` 伪捷径。
+2. **拆簇多叉与 `2× MIP` 转换对驱动的 `Split-MCS-UOT` + `IPT-Spec` 光学准直桥**：以能量自适应无地板协方差（地板 `2.5 μm`，降 `60×`！）与拆簇多重数权重驱动 5 步非平衡 Sinkhorn OT，产出早期 $\pi^0$ 转换确证分数 $S_{\text{conv}}$、3-prong 强子穿透深度 $\bar{X}_{\text{assoc}}$ 与 `IPT ↔ SCT` 磁场刚度匹配 $\chi^2_{\text{IPT-Spec}}$。
+3. **全像素 `Front30/Interm150 → ScintOnly` 特权蒸馏（`Full-Pixel LUPI`）**：在标注 + `r == 14` 含硅事例上，将全像素教师解析出的拆簇叉数、早期 $\pi^0$ 转换指示与微顶点偏心矩蒸馏至纯量能器学生流（剥离全部 `pix_*`，推理零额外开销）。
+
+### (4) Mathematical Formulation（严格数学形式化）
+- **精确 `3×3` `erf` 电荷扩散与同像素线性叠加（Provenance 自洽 $\Delta\sigma = \sqrt{\max(0, \sigma_{\text{tgt}}^2 - \sigma_{\text{sim}}^2)}$，严格对齐 `48a9e3d:PixelSD.cc:157-161` 归一化 `/ norm`）**：
+  $$\tilde{\omega}_{\delta_r,\delta_c} = \frac{1}{4}\!\left[\operatorname{erf}\!\left(\frac{(\delta_c+\frac{1}{2})p_x - u_a}{\sqrt{2}\sigma_{\text{diff}}}\right) - \operatorname{erf}\!\left(\frac{(\delta_c-\frac{1}{2})p_x - u_a}{\sqrt{2}\sigma_{\text{diff}}}\right)\right]\!\left[\operatorname{erf}\!\left(\frac{(\delta_r+\frac{1}{2})p_y - v_a}{\sqrt{2}\sigma_{\text{diff}}}\right) - \operatorname{erf}\!\left(\frac{(\delta_r-\frac{1}{2})p_y - v_a}{\sqrt{2}\sigma_{\text{diff}}}\right)\right], \quad \omega_{\delta_r,\delta_c} = \frac{\tilde{\omega}_{\delta_r,\delta_c}}{\sum_{d_r,d_c \in \{-1,0,1\}} \tilde{\omega}_{d_r,d_c}}$$
+  经稀疏 `scatter_add` 叠加同像素电荷 + $\sigma_{\text{ENC}}\epsilon + E_{\text{thr},0}\mathbb{I}_{\text{dark}}$ 及直通 Sigmoid 阈值，并施加双视图表征与 PV 一致性损失 $\mathcal{L}_{\text{CMOS-inv}}$。
+- **`Split-MCS-UOT` 与 `IPT-Spec` 准直刚度匹配**：源质量 $\mathbf{a}_i = \hat{\nu}_{\text{mult},i}\operatorname{Softplus}(w_a^\top \mathbf{h}_i^{\text{si}})$ 经 5 步对数域非平衡 Sinkhorn 得 $\mathbf{T}^*$，导出 $S_{\text{conv}, i} = \hat{p}_{\text{conv},i}\mathbb{I}(\text{gap\_up}_i=1)\frac{\sum_{\Delta X < 18} T^*_{ij}}{\sum_j T^*_{ij}+\epsilon}$ 与 `IPT-Spec` 偏转卡方：
+  $$\chi^2_{\text{IPT-Spec}}(i_{\text{IPT}}, k) = \frac{(x_k(z_{\text{IPT}}) - x_{i,\text{IPT}})^2}{\sigma_{x,\text{SCT}}^2 + \sigma_{\text{IPT}}^2} + \frac{\big(\Delta t_y(i_{\text{IPT}}, k) - \frac{0.3 B_x L_{\text{mag}}}{p_{k,\text{SCT}}/q_k}\big)^2}{\sigma_{t_y,\text{IPT}}^2 + \sigma_{t_y,\text{SCT}}^2 + \theta_{0,\text{mag}}^2(p_k)}$$
+- **全像素微拓扑 `LUPI` 蒸馏**：$\mathcal{L}_{\text{Pix-LUPI}} = \sum_{s=0}^{53} w_s^{\text{fg}}\|\psi(\mathbf{h}_{\text{st},s}^S) - \text{sg}[\mathbf{h}_{\text{st},s}^T]\|_2^2 + \lambda_{\text{micro}}\operatorname{SmoothL1}(\hat{\mathbf{m}}_{\text{micro}}^S, \text{sg}[\mathbf{m}_{\text{micro}}^T])$。
+
+### (5) Model Architecture（模型架构与模块拆解）
+嵌入统一 `PinpointGen6UnifiedNet`，部署仅增 **`~192K` 参数**：① `DiffCMOSSensorAugmentor`（`0` 部署参数，在线 GPU `torch.special.erf` + `scatter_add_`）；② `SplitProngMCSUOTBridge` + `IPTSpecCollimator`（`~168K`，彻底替代旧 `2 mm` FISTA 与全局 `3×256d` 盲融合）；③ `CalMicroTopologyPredictor`（`~24K`，为 `ScintOnly_obs` 输出 5D 蒸馏微拓扑提示）。
+
+### (6) Input/Output Specification（输入/输出张量契约与物理单位）
+- **输入**：`P0-PixC` 清洗后的无截断 `R2/R3` 全像素、`P0-PixA/B` 拆分径迹表 `split_trk_state (B_si, <=64, 12)`、全 54 站量能器与 `17/580 μm` 涂抹谱仪。
+- **输出**：内部物理诊断 `conv_pi0_score`、`ipt_spec_chi2`、`cal_distilled_micro_feat (B, 5)` 及标准部署 `i.i.d.` 契约（`Gate-A == 0.0`）。
+
+### (7) Training Objectives（训练目标与阶段调度）
+Stage-0 与 Stage-1 全程激活 `DiffCMOSSensorAugmentor`（`50%` 采样 `48a9e3d` 邻域 $\sigma_{\text{diff}} \in [2.5, 3.5]\,\mu\text{m}, r_{\text{dark}} \in [0.5, 1.5]\times 10^{-5}$，`25%` 保持 `dbbdb51`，`25%` 采样宽泛极端域 $\sigma_{\text{diff}} \le 5\,\mu\text{m}, \sigma_{\text{ENC}} \le 55\,e^-, r_{\text{dark}} \le 3\times 10^{-5}$），最小化 $\mathcal{L}_{\text{PixD}} = \mathcal{L}_{\text{RN-LA}} + \lambda_{\text{inv}}\mathcal{L}_{\text{CMOS-inv}} + \lambda_{\text{uot}}\mathcal{L}_{\text{Split-UOT-PF}} + \lambda_{\text{lupi}}\mathbb{I}_{\text{has\_si}}\mathcal{L}_{\text{Pix-LUPI}}$。
+
+### (8) Data Requirements（数据需求与盲态分区契约）
+**零新百万级 Geant4 重产依赖**：直接复用 `MC 10085–10088` 的 `R2/R3` 缓存，仅用 `~5,000` 例纯验证诊断 `Pinpoint_G4@48a9e3d` 样本核验 `DiffSensor` 簇尺寸分布 `(46.7%/46.2%/7.1%)` 与 `35 μm` 合并率（`84.4%`）吻合度（KS `< 0.02`）；门禁 `G4` 校验 `Pix-LUPI` 学生通路篡改 `pix_*` 输出差 `== 0.0`。
+
+### (9) Computational Requirements（算力、显存与吞吐需求预算）
+`DiffCMOSSensorAugmentor` 每批 `32` 活性硅事例仅耗 **`~1.1 ms/step`**、显存 `<180 MB`；完整全像素+跨模态管线摊至 `B=256` 仅 `~0.9–1.5 GFLOPs/事例`，峰值总显存 **`<8.5 GB`**（全面适配 `MIG 1g.12gb` 与 `T4 16GB`）。
+
+### (10) Exact Difference vs E5-0B（与 E5-0B 的逐项精确对比）
+从死绑 `dbbdb51` 单像素升级为可微 `PixelSD.cc` `erf` 域不变共训；以拆簇+`2× MIP` `Split-MCS-UOT` 取代 `2 mm` FISTA 与全局 `3×256d` 盲融合；复活 `IPT (12..14)` 为涂抹谱仪提供 **`0.091–0.155 mrad`**（Y 偏转面 `0.100 / 0.155 mrad`）光学准直，并把全像素微拓扑蒸馏惠及占 `75.7%` 事例的 `ScintOnly_obs`。
+
+### (11) Potential Gains & Theoretical Justification（预期收益与理论依据 `[Hypothesis]`）
+源域通过精确物理正向算子覆盖目标 PSF 与噪声支撑集并施 $\mathcal{L}_{\text{CMOS-inv}}$ 使跨域 $\mathcal{H}\Delta\mathcal{H}$ 散度趋零；`IPT` 外部零散射切向将 `1 TeV` $\mu$ 动量倒数误差收窄 `25%–35%`。预期 `[Hypothesis]`：在 `48a9e3d` 下不仅零退化，更借 `3.86 μm` 扩散亚像素质心令 `Front30 PV XY` 超越 `dbbdb51`（推向 `0.09–0.12 mm` 以下）；联合 `P0-PixA/B/C` 推 `Front30 T@1%` 向 `42%–48%` 迈进、`W184 AUROC > 0.89`，且全像素 `LUPI` 为 `ScintOnly_obs` 净增 **`+1.5~3.0 pp` `T@1%`**。
+
+### (12) Potential Failure Modes（潜在失效模式与防御机制）
+1. **对 `48a9e3d` 数据二次施加 `3.0 μm` 扩散（类比双重饱和 Bug）**：在 `R2/R3` manifest 硬写入只读 `sim_diffusion_um`（`dbbdb51=0.0`, `48a9e3d=3.0`），按正交方差差 $\Delta\sigma^2 = \max(0, \sigma_{\text{tgt}}^2 - \sigma_{\text{sim}}^2)$ 注入并通过门禁 `G1` 单测；
+2. **高能径迹低估 Molière $\theta^{-4}$ 单次散射尾**：在 `Split-MCS-UOT` 与顶点似然统一采用自由度 $\nu=3$ Student-$t$ 重尾核 $\ln(1 + d^2/(3\sigma_{d_0}^2))$，吸收单次散射尾而不牺牲核心 `5.8 μm` 锐度。
+
+### (13) Necessary Controls & Ablations（严格对照与消融实验）
+1. **`dbbdb51 ↔ 48a9e3d` 跨域矩阵**：对比 `Model-CleanOnly` vs `Model-DiffSensor` 在清洁 `dbbdb51`、合成 `48a9e3d` 与真实 Geant4 `48a9e3d` 上的单迹假分裂率、`PV XY`、`F30 T@1%/0.1%` 与 `9/9 Pulls`；
+2. **微-宏桥接 4 阶消融（4 种子）**：`D0`（仅全局池化 `z_si 256d`）→ `D1`（`-FISTA -150 μm 地板`）→ `D2`（`+Split-MCS-UOT & 2×-MIP Conv Tag`，单列 3-prong 与 $\tau\to\rho\nu$ 增益）→ `D3`（`+IPT-Spec Bridge + Full-Pixel LUPI`）。
+
+### (14) Feasibility Analysis（工程可行性与落地路径）
+`48a9e3d:PixelSD.cc` 仅百余行 C++，PyTorch 60 行张量代码即可逐位复刻并求导；`IPT (12..14)` 原已存于官方 ROOT `Hits/pixelHits`，切至 `R2/R3` 即零成本复活；强制通过 `G1–G7` 门禁验收。
+
+### (15) Publication Value & Distinction from Prior Art（发表价值与先驱区分）
+将 CMS Smart Pixels（`arXiv:2510.06588`）的离线重训练升华为**在线解析可微 CMOS 电荷共享与同像素叠加域不变共训**，首次在粒子物理中打通从 **`5 μm` CMOS 像素拆簇到 `2.4 m` 量能器/谱仪** 跨五个数量级的端到端可微粒子流，具备 **PRX / Nature Communications / JHEP / ICLR / NeurIPS** 发表高度。
 
 ---
 
@@ -393,7 +693,7 @@ $$\mathcal{L}_{\text{LUPI}} = \sum_{s=0}^{53} w_s^{\text{fg}} \left\| \psi_{\tex
 
 ### (2) Physical Motivation（物理动机与探测器根源）
 1. **离散硬剪枝扼杀稀有 $\tau$/Charm 拓扑 [Fact]**：在 `E5-0B` 中，`extract_tracklets_gpu`（`silicon_tracker.py:541-960`）每硅层硬截断 `max_per_plane = 64` 簇、固定假设 `p = 8 GeV` Highland 散射窗与 `max_slope = 0.26 rad`，最多保留 `96` 条 2/3-hit 段，且与无消息传递的逐点 MLP `ACORN` 完全断链；同时 `Stream B`（`unified_spconv_moe_pvsi.py:1148-1308`）围绕粗锚点 `v_anchor_mm` 截断 $r > 45\,\text{mm}$ 大角次级径迹，并按 1D 标量键 `pl*4.0 + tx + 0.5*ty` 强行混池相邻层点云。在 $\nu_\tau \to \tau^- + X$ 中，低动量大张角 1-prong 衰变子体或密集强子喷注核心内的 3-prong $\tau \to 3\pi\nu$ 径迹一旦在首步硬规则中漏选，下游任何网络都无法挽回——这正是 `E5-0B` 在 `Front30`（`30.35%`）远低于硅真值起源上界 `E2-I`（`54.77%`）的首要物理原因。
-2. **`PixDark = 1e-5` 真实暗计数溢流危机 [Fact]**：`Pinpoint_G4@48a9e3d:PixelSD.cc:186-225` 在 15 层 $12,788 \times 8,596$ 像素上产生 **`16,489` 暗像素/事例**（电荷 $\mathcal{N}(100\,e^-, 10\,e^-) \approx 0.125\,\text{MIP}$），其中约 **`8,200` 个**通过 `0.00036 MeV` 阈值（前 6 层即达 `~3,300` 个并享有 `-300 mm` 排序优先权），直接淹没 `N_MAX_CLUSTERS = 4096` 与 `max_pix = 2048` 预算，而旧 `Stress400` 仅注入 `18` 个点（低估 `~900×`）。真实粒子簇与暗噪声存在本质物理判据：暗像素恒为孤立 `1-pixel`、低电离（`~0.125 MIP` vs 真实 MIP 均值 `~1.0 MIP` 及 `3 um` 扩散多像素簇）且在相邻硅层/闪烁体投影射线锥上无纵向符合（coincidence）。
+2. **`PixDark = 1e-5` 真实暗计数溢流危机 [Fact]**：`Pinpoint_G4@48a9e3d:PixelSD.cc:191-224` 在 15 层 $12,788 \times 8,596$ 像素上无噪落盘全部 **`16,489` 个精确等于 `0.000360 MeV`（`0.117 MIP`）的暗像素/事例**（仅在旧版 `fast_rdf_extractor.hpp:1160` 离线二次施加 `10 e-` Double-ENC 后才截半剩 `~8,245` 个 / 前 6 层 `~3,300` 个并享有 `-300 mm` 排序优先权），直接淹没 `N_MAX_CLUSTERS = 4096` 与 `max_pix = 2048` 预算，而旧 `Stress400` 仅注入 `18` 个点（低估 `~900×`）。真实粒子簇与暗噪声存在本质物理判据：暗像素恒为孤立 `1-pixel`、低电离（`0.117 MIP` vs 真实 MIP 均值 `~1.0 MIP` 及 `3 um` 扩散多像素簇）且在相邻硅层/闪烁体投影射线锥上无纵向符合（coincidence）。
 3. **跨子探测器带电/中性簇射混叠与全局池化失明 [Fact]**：区分 $\tau^- \to \pi^- \nu_\tau$、$\tau^- \to \rho^-(\pi^-\pi^0)\nu_\tau$ 与 $\nu_e$ CC / NC $\pi^0$ 本底的核心在于精确剥离“与硅带电径迹几何对齐的沉积能量”和“无硅径迹对应的中性 $\pi^0 \to \gamma\gamma$ 电磁簇射核心”。`E5-0B` 先把量能器池化为单个 `z_cal (256d)`、硅池化为 `z_si (256d)`，彻底销毁了单条径迹与下游闪烁体条的空间配准与能量减法关系。
 
 ### (3) Core Innovation（核心方法论创新）
@@ -1019,7 +1319,7 @@ $$\mathcal{L}_{\text{B5-1}} = \underbrace{\sum_{k=1}^{L} m_k^{\text{obs}} \Big[\
 - **跨模拟版本测试优势**：在自产 `v6_clean_v3`（非封存 `train/val`）与 `48a9e3d`（含 `3 um` 电荷扩散）测试样本上零重训检验 `NAR` 泛化能力。
 
 ### (9) Computational Requirements（算力、显存与吞吐需求预算）
-- 仅在 `active_si` 事例（`~11%` 批次）上执行 $L = 14$ 步循环（固定长度 14 步循环经 `torch.compile` 展开后单批仅耗时 **`~1.8 ms`**，显存 `< 0.4 GB`），是全部 12 项提案中**算力开销最小、物理靶向最锋利**的模块。
+- 仅在 `active_si` 事例（`~11%` 批次）上执行 $L = 14$ 步循环（固定长度 14 步循环经 `torch.compile` 展开后单批仅耗时 **`~1.8 ms`**，显存 `< 0.4 GB`），是全部 16 项提案中**算力开销极小、物理靶向极锋利**的模块。
 
 ### (10) Exact Difference vs E5-0B（与 E5-0B 的逐模块精确对比）
 | 维度 | `E5-0B` (`HighlandKalmanFactorGraph`) | `Proposal B5-1` (`Brem-Molière-KalmanNet`) |
@@ -1255,7 +1555,7 @@ $$\frac{d\mathbf{u}_t}{dt} = v_\psi(t, \mathbf{u}_t \mid \mathbf{c}, h), \qquad 
 ### (2) Physical Motivation（物理动机与探测器第一性原理依据）
 1. **现役压力测试与域随机化的三大物理失真（`01` 审计 §1.4 & §4.2 源码实证 `[Fact]`）**：
    - **`BirksDR` 标量压缩失真**：现役 `perturb_batch_escale_birks` 对已饱和 PE 乘统一单调函数，**完全不改变电磁/强子响应比 $e/h$**！而真实步长级 Birks 定律 $dL/dx \propto \frac{dE/dx}{1 + k_B dE/dx}$ 强烈抑制强子簇射中低 $\beta$ 反冲质子/核碎片（高 $dE/dx$），却几乎不抑制相对论电子/正电子（MIP $dE/dx$），导致强子与电磁表观能标发生**非对称相对漂移**——这正是 `E5AttnRegTwinNet` 开了 `BirksDR` 仍在标称与迁移上表现不佳的原因！
-   - **`PixDark = 1e-5` 截断驱逐盲区**：真实 `48a9e3d` 每事例产生 `16,489` 个暗像素（$Q \sim \mathcal{N}(100\,e^-, 10\,e^-) \approx 0.125\,\text{MIP}$），其中 **`~8,200` 个越过 `0.00036 MeV` 阈值并在前 6 层获 `-300 mm` 优先权直接挤爆 `N_MAX_CLUSTERS = 4096`（及 loader `max_pix = 2048`）**，将真实 $\tau$/charm 顶点簇驱逐出缓存！而现役 `Stress400` 仅向空槽塞入 `18 / 60` 个暗点，完全掩盖了这一灾难。
+   - **`PixDark = 1e-5` 截断驱逐盲区**：真实 `48a9e3d:PixelSD.cc:191-224` 每事例无噪落盘全部 `16,489` 个精确 `0.000360 MeV`（`0.117 MIP`）暗像素（旧版 `fast_rdf_extractor.hpp:1160` Double-ENC 后剩 **`~8,245` 个**并在前 6 层获 `-300 mm` 优先权直接挤爆 `N_MAX_CLUSTERS = 4096` 与 loader `max_pix = 2048`），将真实 $\tau$/charm 顶点簇驱逐出缓存！而现役 `Stress400` 仅向空槽塞入 `18 / 60` 个暗点，完全掩盖了这一灾难。
    - **`dbbdb51` 时间伪影依赖**：`calorimeter_desat.py:691` 硬编码 `dt_rel > 2.5 ns` 为 `f_late`，学到了 `dbbdb51` 单迹 MIP `30.4%` 延迟伪信号，迁移到 `48a9e3d` 第 3 光电子 Rényi 时间后该特征彻底归零。
 2. **现役 `INFERNO` 与 `sally_head` 的全面失效（`01` 审计 §1.3 第 12–13 项 & §4.1 `[Fact]`）**：
    - 骨干 `sally_head` 回归的是凑数启发式标量（第 3 维直接等于 `n_kept_clusters` 函数），Phase-5 NSBI 完全丢弃不用；
@@ -1282,7 +1582,7 @@ $$\tilde{N}_{\text{PE}}^{\text{sat}}(\boldsymbol{\nu}_{\text{det}}) = N_{\text{p
 $$\tilde{t}_{\text{bar}}(\boldsymbol{\nu}_{\text{det}}) = \frac{z_s - z_0}{c} + \sum_{j=1}^3 \frac{\tau_{\text{scint}}}{\max(\tilde{N}_{\text{PE}}^{\text{sat}}, 3.5) - j + 1}\,(-\ln U_j) + \sigma_{\text{TTS}} e^{\nu_{\text{TTS}}} \varepsilon_t, \quad U_j \sim \text{Unif}(0,1),\; \varepsilon_t \sim \mathcal{N}(0,1)$$
 
 #### 4.2 全量暗像素截断保护与精确前向 JVP 轮廓 Fisher 目标（`Exact-Profile INFERNO`）
-在硅像素端，按真实 `15 × 109,925,648` 像素面积注入 $N_{\text{dark}} \sim \text{Poisson}(16489 \cdot \eta_{\text{dark}})$ 个暗像素（$E_{\text{dark}} \sim \mathcal{N}(0.125, 0.0125^2)\,\text{MIP}$，过 `0.117 MIP` 门后约 `8,200` 个），在 `N_MAX = 2048` 截断前引入纯观测无偏优先级键：
+在硅像素端，按真实 `15 × 109,925,648` 像素面积注入 $N_{\text{dark}} \sim \text{Poisson}(16489 \cdot \eta_{\text{dark}})$ 个暗像素（`48a9e3d:PixelSD.cc:191-224` 原始精确 `0.117 MIP` 无噪落盘；仅在旧版 `fast_rdf_extractor.hpp:1160` 离线叠加 `10 e-` Double-ENC 后约 `~8,245` 个存活，分布于 `0.117 ± 0.012 MIP`），在无截断 `R3`（及旧版 `2048` 对照）前端引入纯观测无偏优先级键：
 $$\pi_{\text{keep}}(c) = \mathbb{I}\big(\text{edep}_c > 0.24\,\text{MIP} \;\lor\; n_{\text{pix}, c} \ge 2\big) \cdot 1000.0 - z_{\text{plane}, c} + 0.1\,\text{edep}_c$$
 由于真实 MIP 电离簇峰值在 `~1.0 MIP`（Landau 最概然值 $> 0.7\,\text{MIP}$）而暗像素严格集中在 `0.125 ± 0.013 MIP`（$> 0.24\,\text{MIP}$ 概率 $< 10^{-18}$！），该零真值物理排序键在数学上将 **`~8,200` 个暗像素 100% 降级至真实 MIP 簇之后**，在零损失真信号效率的前提下彻底化解 `4096/2048` 截断驱逐灾难！
 
@@ -1352,53 +1652,59 @@ $$\mathcal{L}_{\text{Diff-INFERNO}}(\phi) = - \sqrt{I_{\text{prof}}(\mu_\tau; \p
 - **目标发表场所**：顶级跨学科方法论与实验物理双栖成果，可直投 **Nature Communications / PRX / MLST / CPC** 或 **ICML / NeurIPS（Differentiable Physics & Robust ML）**。
 ---
 
-# Part V：十二项提案统一收敛路线、分波次证伪阶梯与跨文档索引
+# Part V：十六项提案统一收敛路线、分波次证伪阶梯与跨文档索引
 
-## 统一收敛架构流（全部 12 项提案融入单一强家族 `PinpointGen6UnifiedNet`）
+## 统一收敛架构流（全部 16 项提案融入单一强家族 `PinpointGen6UnifiedNet`：`Engine 0 + Engines I–III`）
 
 ```mermaid
 flowchart LR
-    subgraph W0["Wave 0 (Mandatory Clean Baseline)"]
-        P0["Gen6-P0 Clean Physics & Code Fixes\nFix e2[:18], pmu_xy, double-sat, pix_parent_tid\n17/580um SCT smear, Dark-Safe >0.24MIP, kill f_late/sally"]
+    subgraph W0["Wave 0 (Mandatory Clean Baseline + G1-G7 Pre-Training Audit Gate)"]
+        P0["Gen6-P0 Clean Physics & R3 Data Contract\nLock 20.8000x22.8000um pitch, zero 4096/2048 truncation\nFix e2[:18], pmu_xy, double-sat, pix_parent_tid, 17/580um SCT"]
+        AUD["MANDATORY Fresh-Subagent Line-by-Line Audit (G1-G7)\nBefore ANY HTCondor / Kubeflow Training Run"]
+        P0 --> AUD
     end
 
-    subgraph W1["Wave 1 (Fastest Leverage: Engine 2 + Engine 3 + Pretrain)"]
+    subgraph W1["Wave 1 (Priority #1 Engine 0 + Fast Engine 2/3 Leverage)"]
+        E0["Engine 0 (Priority #1: P0-PixA/B/C/D)\nPinpoint-EDmamba + Cross-Plane SRD + DiffSensor CMOS\nR3 + 7x7 SmartPixStampNet MDN + PA-FlatFormer (4D-nD-RoPE)\nRay-Sheared Foveal-DeepCore (6x64x64 @ 20.8um)\nETX4VELO Triplet-Kink + Floorless FP64 NDIVE-Billoir-v2"]
         E2["Engine 2 (P4 + D-1): Gen6TrainEngine\nO(1) EMA-FAMO + Muon/LLRD + WSD 2.55M/K=5 OOF\nObservable-FiLM x 3-Cluster Task-PLE (3.5x-6.0x speed)"]
         E3["Engine 3 (D-2 + P6): Gen6TailProfileStage2 + DiffDigit\nZero-Drift Spectral-Tail-HydraLoRA + HT SOPA-pAUC\nJVP Shape Tangents + Unbinned Profile INFERNO-v2"]
-        PA["Branch A (P1): Pinpoint-SuperJEPA\nTeacher-Free Mixed MC + Pure-SSL r==14 + Sophon-44 + Gram"]
     end
 
-    subgraph W2["Wave 2 (Core Architectural Leap: Engine 1)"]
-        C1["Branch C1 + B1 (C-1 + P2): MaskNDIVE + MCS-HGPF-UOT\nDark-Immune PTv3 + MaskFormer 48-trk/8-vtx + FP64 NDIVE\n5-Step Log-Sinkhorn Energy-Conserving Hypergraph PF"]
-        C2["Branch C2 + B2 (C-2 + P3): TopoDecay + VarSurprise\nSingle-Pass FP64 MIParT + Ultrametric True-LCAG + Topographs\nCleanFastMTT-v2 + 8D Surprise + Si+Cal -> Cal-Only LUPI"]
+    subgraph W2["Wave 2 (Engine I Full-Detector Coupling & Pretraining)"]
+        PA["Branch A + P0-PixC: SuperJEPA + 2.0um SRD-PixelJEPA\nTeacher-Free Mixed MC + Pure-SSL r==14 + Sophon-44 + Gram"]
+        C1["Engine I (C-1 + P2 + P0-PixD): Split-MCS-HGPF-UOT + IPT-Spec\n5-Step Log-Sinkhorn Energy-Conserving Hypergraph PF\n2x-MIP pi0 Conv Tag + Full-Pixel Front30 -> ScintOnly LUPI"]
+        C2["Engine I (C-2 + P3): TopoDecayReasoner + VarSurprise\nSingle-Pass FP64 MIParT + Ultrametric True-LCAG + Topographs\nCleanFastMTT-v2 + 8D Surprise"]
     end
 
     subgraph W3["Wave 3 (Cross-Disciplinary Frontier & Scaling Closure)"]
         BEY["Beyond-1/2/3 (B5-1 + P5 + B5-2)\nBrem-Moliere-KalmanNet | 5D TauShell-FMPE\nTransport-Hydra + FP32 Broken-Cl(1,3)-GATr"]
-        SCALE["IsoFLOP Scaling (8M -> 18.5M -> 32M) + M>=4 Independent Seeds\nStrict Gate-A=0, raw Gate 1/2/4 PASS -> Single Blind Gen6-Holdout-Int (r==12)"]
+        SCALE["IsoFLOP Scaling (Full-Pix 11M->21.5M->35.5M | Centroid 8M->18.5M->32M) + M>=4 Indep Seeds\nStrict Gate-A=0, raw Gate 1/2/4 PASS -> Single Blind Gen6-Holdout-Int (r==12)"]
     end
 
-    P0 --> E2 --> E3
-    E2 --> PA --> C1 --> C2 --> BEY --> SCALE
+    AUD --> E2 --> E0
+    E2 --> E3
+    E0 --> PA --> C1 --> C2 --> BEY --> SCALE
     E3 --> SCALE
 ```
 
-## 推荐分波次证伪实施优先级（MVP → 终极盲测）
+## 推荐分波次证伪实施优先级（Priority #1 Full-Pixel MVP → 终极盲测）
 
-1. **Wave 0（前置零争议物理清洁底座 `Gen6-P0`）**：先修复 `01_current_architecture_and_bottleneck_audit.md` 全部 6 项硬缺陷并启用真实 `StressGen6-Realistic`（`16,489` 暗像素截断、`17/580 μm` SCT 涂抹、非对称 $e/h$ Birks），确立诚实可比的新基准线；同时由 `Gen6SealAuditGuard` 锁死 `Gen6-Holdout-Int`（$r = 12 \setminus \text{Tune2k},\ 250\,\text{k}$）。
-2. **Wave 1（最高性价比先导波次：`P4 + D-1` 高吞吐引擎 + `D-2 + P6` 零漂移尾部破冰 + `P1` 混合预训练）**：
+1. **Wave 0（前置零争议物理清洁底座 `Gen6-P0` + 强制 `G1–G7` 逐行代码审计门禁）**：先修复 [01_current_architecture_and_bottleneck_audit.md](./01_current_architecture_and_bottleneck_audit.md) 全部 7 项硬缺陷（含 `20.8000×22.8000 μm` 精确节距与无截断 `R3` 提取），启用真实 `StressGen6-Realistic`（`16,489` 暗像素、`17/580 μm` SCT 涂抹、非对称 $e/h$ Birks），并由**独立全新子代理逐行签署 `G1–G7` 门禁**后方准提交任何正式训练；由 `Gen6SealAuditGuard` 锁死 `Gen6-Holdout-Int`（$r = 12 \setminus \text{Tune2k},\ 250\,\text{k}$）。
+2. **Wave 1（Priority #1 全像素引擎 `Engine 0` + 高性价比 `Engine 2 / Engine 3`）**：
    - 立即上线单反传 `EMA-FAMO` + `Muon/WSD` + `GPU CSR scatter` + `torch.compile`，释放 **3.5×–6.0×** 训练吞吐；
-   - 在 `< 1 GPU-h`/种子代价下迅速验证 `Spectral-Tail-HydraLoRA + HT SOPA-pAUC + Unbinned INFERNO-v2`，直接打破 Stage-2 `+0.00 pp` 冻结饱和并攻克 `r == 15` 未过的 `raw Gate 1/2`；
-   - 接入闲置的 `Pure-SSL (r == 14, 252k)` 跑通无教师 `Pinpoint-SuperJEPA + Gram` 锚定并与等算力从头训练严格配对验证。
-3. **Wave 2（核心架构代际跃迁：`C-1 + P2` 粒子流微顶点 + `C-2 + P3` 衰变图与特权蒸馏）**：
-   - 全面替换 `3×256d` 全局盲池化、离散固定锥与退化 `LCAG/FastMTT`，落地 `MCS-HGPF-UOT`、`MaskFormer + FP64 NDIVE`、`TopoDecay-MIParT` 及 `Front30 → ScintOnly` 特权蒸馏，正面攻坚 `Front30` `24.4 pp` 剩余空间与 `ScintOnly` `93.7%` 靶质量主力区。
+   - **优先攻坚 `Engine 0`（`P0-PixA/B/C/D`）**：验证 `Pinpoint-EDmamba` + `DiffSensor` 在 `16,489` 暗像素与 `3 μm` 扩散下达成 `>99.7%` 真簇留存与 `<12 μm` `100 GeV` 合成 IP，上线无损 `R3 + 7×7 SmartPixStampNet MDN + PA-FlatFormer (4D-nD-RoPE) + Ray-Sheared Foveal-DeepCore (6×64×64) + Floorless FP64 NDIVE-Billoir-v2 & ETX4VELO Triplet-Kink`，正面收割 `Front30` `24.4 pp` 剩余空间；
+   - 在 `< 1 GPU-h`/种子代价下验证 `Spectral-Tail-HydraLoRA + HT SOPA-pAUC + Unbinned INFERNO-v2`，攻克 `r == 15` 未过的 `raw Gate 1/2`。
+3. **Wave 2（混合原生微米预训练 + `Engine I` 跨探测器合龙）**：
+   - 接入闲置 `Pure-SSL (r == 14, 252k)` 跑通 `Pinpoint-SuperJEPA + 2.0 μm SRD-PixelJEPA` 与等算力从头训练严格配对验证；
+   - 落地 `Split-MCS-HGPF-UOT`、`IPT-Spec` 光学准直桥、`TopoDecay-MIParT` 与全像素 `Front30 → ScintOnly` 特权蒸馏。
 4. **Wave 3（跨学科前沿分支筛选与 `2.55M` 全量缩放闭合）**：
-   - 在等算力下逐项打开并独立证伪 `B5-1`（`Brem-Molière-KalmanNet`）、`P5`（`TauShell-FMPE`）与 `B5-2`（`Transport-Hydra` / `Broken-Cl(1,3)-GATr`），**任一未过配对 McNemar / DeLong 门禁的分支即刻关闭回退**；
-   - 基于保留组件在全量 `2.55M` `Gen6-Train` 上执行 `8M → 18.5M → 32M` IsoFLOP 缩放与 $M \ge 4$ 全链路独立预训练种子训练，经 `Gen6-Val-Dev (r == 11)` 冻结 SHA-256 清单后，对洁净 `Gen6-Holdout-Int (r == 12)` 执行唯一一次内部盲测。
+   - 在等算力下逐项打开并独立证伪 `B5-1`、`P5` 与 `B5-2`，**任一未过配对 McNemar / DeLong 门禁的分支即刻关闭回退**；
+   - 基于保留组件在全量 `2.55M` `Gen6-Train` 上执行全像素 **`11.0M → 21.5M → 35.5M`**（对照质心基线 **`8.0M → 18.5M → 32.0M`**）IsoFLOP 缩放与 $M \ge 4$ 全链路独立预训练种子训练，经 `Gen6-Val-Dev (r == 11)` 冻结 SHA-256 清单后，对洁净 `Gen6-Holdout-Int (r == 12)` 执行唯一一次内部盲测。
 
 ## 跨文档导航索引
 
 - 现状架构、源码缺陷、历史归因与数据治理审计：[01_current_architecture_and_bottleneck_audit.md](./01_current_architecture_and_bottleneck_audit.md)
-- 全部方向（A–E & Beyond-5）系统文献综述：[02_comprehensive_literature_review.md](./02_comprehensive_literature_review.md)
+- 全部方向（P0 Full-Pixel, A–E & Beyond-5）系统文献综述：[02_comprehensive_literature_review.md](./02_comprehensive_literature_review.md)
 - 收敛后的 Pinpoint-Gen6 统一架构规格：[04_proposed_gen6_architecture.md](./04_proposed_gen6_architecture.md)
 - 面向编码代理的工程接口与自动化测试设计：[07_implementation_ready_technical_design.md](./07_implementation_ready_technical_design.md)
+- **Priority #1 全像素分辨率专项物理审计与训练前 `G1–G7` 治理规范**：[08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md)
