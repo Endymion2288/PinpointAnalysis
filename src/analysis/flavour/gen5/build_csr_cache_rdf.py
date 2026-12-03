@@ -330,6 +330,59 @@ class Gen5EventRowC(ctypes.Structure):
 
 EVENT_ROW_DTYPE = np.dtype(Gen5EventRowC)
 
+# Exact 14 B/cl R3 master cluster record & 4 B/subpix sidecar record (Gen6 07 §1.1 & 08 §5)
+R3_CLUSTER_DTYPE = np.dtype(
+    [
+        ("plane", "<u1"),
+        ("peak_col", "<u2"),
+        ("peak_row", "<u2"),
+        ("dc_box", "<u1"),
+        ("dr_box", "<u1"),
+        ("emax_q", "<u1"),
+        ("sig_c_q", "<u1"),
+        ("sig_r_q", "<u1"),
+        ("sig_cr_q", "<u1"),
+        ("n_pix_peaks", "<u1"),
+        ("edep_mip", "<f2"),
+    ],
+    align=False,
+)
+R3_SUBPIX_DTYPE = np.dtype(
+    [
+        ("dcol", "<i1"),
+        ("drow", "<i1"),
+        ("q_mip", "<f2"),
+    ],
+    align=False,
+)
+assert R3_CLUSTER_DTYPE.itemsize == 14, f"R3_CLUSTER_DTYPE must be 14 B, got {R3_CLUSTER_DTYPE.itemsize}"
+assert R3_SUBPIX_DTYPE.itemsize == 4, f"R3_SUBPIX_DTYPE must be 4 B, got {R3_SUBPIX_DTYPE.itemsize}"
+
+# Keys strictly forbidden on disk in R3 mmap_dir caches (derived per-batch via cumsum)
+FORBIDDEN_ON_DISK_R3_KEYS: frozenset[str] = frozenset({"cl_raw_ptr"})
+
+# Truth keys that must NEVER exist on disk for Pure-SSL (r_mod20 == 14)
+R3_TRUTH_KEYS: frozenset[str] = frozenset(TRUTH_INDEX_COLS) | frozenset({
+    "run_id",
+    "chunk_id",
+    "evt_id",
+    "vertex_xyz_mm",
+    "true_pv_xyz_mm",
+    "true_sv_xyz_mm",
+    "true_sv_valid",
+    "true_p_vis_gev",
+    "pix_origin",
+    "pix_dom_tid",
+    "pix_parent_tid",
+    "pix_dom_pdg",
+    "pix_parent_pdg",
+    "bar_true_edep_mev",
+    "sig44_label",
+    "ht_weight",
+    "rn_log_u7",
+    "pos_idx",
+})
+
 
 def build_geom_c(geom: Gen5GeometryP0) -> Gen5GeomC:
     gc = Gen5GeomC()
@@ -470,6 +523,48 @@ def compile_or_load_rdf_lib(
     if c_sz != py_sz:
         raise RuntimeError(f"ABI struct size mismatch: C++ Gen5EventRow={c_sz} vs ctypes={py_sz}")
 
+    # Optional Gen6 R3 & provenance-guarded C ABI bindings (backward-compatible with older .so)
+    if hasattr(lib, "gen6_extract_chunk"):
+        lib.gen6_extract_chunk.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(Gen5GeomC),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        lib.gen6_extract_chunk.restype = ctypes.c_void_p
+        lib.gen6_r3_cluster_size.argtypes = []
+        lib.gen6_r3_cluster_size.restype = ctypes.c_int64
+        lib.gen6_r3_subpix_size.argtypes = []
+        lib.gen6_r3_subpix_size.restype = ctypes.c_int64
+        for fn_name, rtype in (
+            ("gen6_n_r3_clusters", ctypes.c_int64),
+            ("gen6_r3_clusters_ptr", ctypes.c_void_p),
+            ("gen6_r3_ev_cl_ptr", ctypes.POINTER(ctypes.c_int64)),
+            ("gen6_n_r3_subpix", ctypes.c_int64),
+            ("gen6_r3_subpix_ptr", ctypes.c_void_p),
+            ("gen6_r3_ev_raw_ptr", ctypes.POINTER(ctypes.c_int64)),
+            ("gen6_pix_parent_tid", ctypes.POINTER(ctypes.c_int32)),
+            ("gen6_pix_dom_pdg", ctypes.POINTER(ctypes.c_int32)),
+            ("gen6_sig44_label", ctypes.POINTER(ctypes.c_uint8)),
+            ("gen6_ev_sim_diffusion_um", ctypes.POINTER(ctypes.c_float)),
+            ("gen6_ev_mc_provenance_id", ctypes.POINTER(ctypes.c_uint8)),
+        ):
+            fn = getattr(lib, fn_name)
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = rtype
+        assert int(lib.gen6_r3_cluster_size()) == R3_CLUSTER_DTYPE.itemsize == 14
+        assert int(lib.gen6_r3_subpix_size()) == R3_SUBPIX_DTYPE.itemsize == 4
+
     lib.gen5_init_mt(int(n_threads))
     return lib
 
@@ -491,8 +586,21 @@ def extract_chunk_via_rdf(
     store_csr_truth: bool = False,
     allow_holdout: bool = False,
     selected_evt_ids: np.ndarray | list[int] | None = None,
+    export_r3: bool = False,
+    input_already_saturated: bool = False,
+    input_already_has_enc: bool = False,
+    sim_diffusion_um: float = 0.0,
+    apply_spec_dedup_0p1mm: bool = False,
+    r3_dark_safe_filter: bool = False,
 ) -> dict[str, Any]:
-    """Extract one unsealed MC 10085-10088 ROOT chunk through C++ RDataFrame."""
+    """Extract one unsealed MC 10085-10088 ROOT chunk through C++ RDataFrame.
+
+    Defaults keep 100% Gen5 backward compatibility. Passing `export_r3=True` (or any Gen6
+    provenance flag) invokes `gen6_extract_chunk` to export lossless uncapped 14 B/cl R3
+    dual-table clusters, `n_pix >= 2` raw subpixel sidecar, event-level `ev_raw_ptr` ONLY
+    (zero `cl_raw_ptr` on disk), `pix_parent_tid`, `pix_parent_pdg`, `sig44_label`,
+    `sim_diffusion_um`, `mc_provenance_id`, and 0.1 mm spectrometer deduplication.
+    """
     p = assert_unsealed_mc8588_path(root_path, allow_untouched_holdout=allow_holdout)
     parsed = parse_mc8588_chunk_id(p)
     if parsed is None:
@@ -511,16 +619,46 @@ def extract_chunk_via_rdf(
         sel_ptr = ctypes.POINTER(ctypes.c_int32)()
         n_sel = 0
 
-    handle = lib.gen5_extract_chunk(
-        str(p).encode("utf-8"),
-        ctypes.byref(geom_c),
-        int(bool(extract_truth)),
-        int(bool(store_csr)),
-        int(bool(store_csr_truth)),
-        int(bool(allow_holdout)),
-        sel_ptr,
-        n_sel,
+    use_gen6 = bool(
+        export_r3
+        or input_already_saturated
+        or input_already_has_enc
+        or (float(sim_diffusion_um) > 0.0)
+        or apply_spec_dedup_0p1mm
+        or r3_dark_safe_filter
     )
+    if use_gen6:
+        if not hasattr(lib, "gen6_extract_chunk"):
+            raise RuntimeError(
+                "Loaded libfast_rdf_extractor.so lacks gen6_extract_chunk; rebuild with force_rebuild=True."
+            )
+        handle = lib.gen6_extract_chunk(
+            str(p).encode("utf-8"),
+            ctypes.byref(geom_c),
+            int(bool(extract_truth)),
+            int(bool(store_csr)),
+            int(bool(store_csr_truth)),
+            int(bool(allow_holdout)),
+            sel_ptr,
+            n_sel,
+            int(bool(input_already_saturated)),
+            int(bool(input_already_has_enc)),
+            ctypes.c_float(float(sim_diffusion_um)),
+            int(bool(export_r3)),
+            int(bool(apply_spec_dedup_0p1mm)),
+            int(bool(r3_dark_safe_filter)),
+        )
+    else:
+        handle = lib.gen5_extract_chunk(
+            str(p).encode("utf-8"),
+            ctypes.byref(geom_c),
+            int(bool(extract_truth)),
+            int(bool(store_csr)),
+            int(bool(store_csr_truth)),
+            int(bool(allow_holdout)),
+            sel_ptr,
+            n_sel,
+        )
     try:
         status = int(lib.gen5_result_status(handle))
         if status == -999:
@@ -540,10 +678,14 @@ def extract_chunk_via_rdf(
             events_arr = np.empty(0, dtype=EVENT_ROW_DTYPE)
 
         out: dict[str, Any] = {"events": events_arr}
+        if hasattr(lib, "gen6_ev_sim_diffusion_um"):
+            out["sim_diffusion_um"] = _copy_c_array(lib.gen6_ev_sim_diffusion_um(handle), n_ev, np.float32)
+            out["mc_provenance_id"] = _copy_c_array(lib.gen6_ev_mc_provenance_id(handle), n_ev, np.uint8)
+            if extract_truth:
+                out["sig44_label"] = _copy_c_array(lib.gen6_sig44_label(handle), n_ev, np.uint8)
+
         if store_csr:
             n_pix = int(lib.gen5_n_pix(handle))
-            n_bar = int(lib.gen5_n_bars(handle))
-            n_spc = int(lib.gen5_n_spec(handle))
             out["pix_indptr"] = _copy_c_array(lib.gen5_pix_indptr(handle), n_ev + 1, np.uint32)
             out["pix_plane"] = _copy_c_array(lib.gen5_pix_plane(handle), n_pix, np.uint8)
             out["pix_row_q"] = _copy_c_array(lib.gen5_pix_row_q(handle), n_pix, np.uint16)
@@ -553,16 +695,21 @@ def extract_chunk_via_rdf(
                 _copy_c_array(lib.gen5_pix_edep_mip(handle), n_pix, np.float32), 0.0, 65000.0
             ).astype(np.float16)
 
+        if store_csr or export_r3:
+            n_bar = int(lib.gen5_n_bars(handle))
+            n_spc = int(lib.gen5_n_spec(handle))
             out["bar_indptr"] = _copy_c_array(lib.gen5_bar_indptr(handle), n_ev + 1, np.uint32)
             out["bar_station"] = _copy_c_array(lib.gen5_bar_station(handle), n_bar, np.uint8)
             out["bar_view_idx"] = _copy_c_array(lib.gen5_bar_view_idx(handle), n_bar, np.uint8)
             out["bar_pe_sat"] = _copy_c_array(lib.gen5_bar_pe_sat(handle), n_bar, np.uint16)
+            t_lo = -10.0 if export_r3 else -1.0
             out["bar_time_ns"] = np.clip(
-                _copy_c_array(lib.gen5_bar_time_ns(handle), n_bar, np.float32), -1.0, 65000.0
+                _copy_c_array(lib.gen5_bar_time_ns(handle), n_bar, np.float32), t_lo, 65000.0
             ).astype(np.float16)
-            out["bar_flank_near_pe"] = _copy_c_array(lib.gen5_bar_flank_near_pe(handle), n_bar, np.uint16)
-            out["bar_flank_far_pe"] = _copy_c_array(lib.gen5_bar_flank_far_pe(handle), n_bar, np.uint16)
-            out["bar_flank_long_pe"] = _copy_c_array(lib.gen5_bar_flank_long_pe(handle), n_bar, np.uint16)
+            if store_csr:
+                out["bar_flank_near_pe"] = _copy_c_array(lib.gen5_bar_flank_near_pe(handle), n_bar, np.uint16)
+                out["bar_flank_far_pe"] = _copy_c_array(lib.gen5_bar_flank_far_pe(handle), n_bar, np.uint16)
+                out["bar_flank_long_pe"] = _copy_c_array(lib.gen5_bar_flank_long_pe(handle), n_bar, np.uint16)
 
             out["spec_indptr"] = _copy_c_array(lib.gen5_spec_indptr(handle), n_ev + 1, np.uint32)
             out["spec_station"] = _copy_c_array(lib.gen5_spec_station(handle), n_spc, np.uint8)
@@ -571,11 +718,44 @@ def extract_chunk_via_rdf(
             out["spec_y_mm"] = _copy_c_array(lib.gen5_spec_y_mm(handle), n_spc, np.float32)
 
             if extract_truth and store_csr_truth:
-                out["pix_origin"] = _copy_c_array(lib.gen5_pix_origin(handle), n_pix, np.uint8)
-                out["pix_dom_tid"] = _copy_c_array(lib.gen5_pix_dom_tid(handle), n_pix, np.int32)
                 out["bar_true_edep_mev"] = np.clip(
                     _copy_c_array(lib.gen5_bar_true_edep_mev(handle), n_bar, np.float32), 0.0, 65000.0
                 ).astype(np.float16)
+
+        if store_csr and extract_truth and store_csr_truth:
+            n_pix = int(lib.gen5_n_pix(handle))
+            out["pix_origin"] = _copy_c_array(lib.gen5_pix_origin(handle), n_pix, np.uint8)
+            out["pix_dom_tid"] = _copy_c_array(lib.gen5_pix_dom_tid(handle), n_pix, np.int32)
+            if hasattr(lib, "gen6_pix_parent_tid"):
+                out["pix_parent_tid"] = _copy_c_array(lib.gen6_pix_parent_tid(handle), n_pix, np.int32)
+                out["pix_dom_pdg"] = _copy_c_array(lib.gen6_pix_dom_pdg(handle), n_pix, np.int32)
+
+        if export_r3:
+            n_r3_cl = int(lib.gen6_n_r3_clusters(handle))
+            n_r3_sp = int(lib.gen6_n_r3_subpix(handle))
+            cl_ptr = lib.gen6_r3_clusters_ptr(handle)
+            if n_r3_cl > 0 and cl_ptr:
+                cl_raw = ctypes.string_at(cl_ptr, n_r3_cl * R3_CLUSTER_DTYPE.itemsize)
+                r3_cl = np.frombuffer(cl_raw, dtype=R3_CLUSTER_DTYPE).copy()
+            else:
+                r3_cl = np.empty(0, dtype=R3_CLUSTER_DTYPE)
+            sp_ptr = lib.gen6_r3_subpix_ptr(handle)
+            if n_r3_sp > 0 and sp_ptr:
+                sp_raw = ctypes.string_at(sp_ptr, n_r3_sp * R3_SUBPIX_DTYPE.itemsize)
+                r3_sp = np.frombuffer(sp_raw, dtype=R3_SUBPIX_DTYPE).copy()
+            else:
+                r3_sp = np.empty(0, dtype=R3_SUBPIX_DTYPE)
+            # Store compact exact 14 B/cl master table + 4 B/subpix sidecar + event-level ev_raw_ptr ONLY
+            # (ZERO cl_raw_ptr on disk!)
+            out["batch_cl_ptr"] = _copy_c_array(lib.gen6_r3_ev_cl_ptr(handle), n_ev + 1, np.int64)
+            out["r3_clusters_14b"] = r3_cl
+            out["raw_subpix_rcq"] = r3_sp
+            out["ev_raw_ptr"] = _copy_c_array(lib.gen6_r3_ev_raw_ptr(handle), n_ev + 1, np.int64)
+            if (not store_csr) and extract_truth and store_csr_truth:
+                out["pix_origin"] = _copy_c_array(lib.gen5_pix_origin(handle), n_r3_cl, np.uint8)
+                out["pix_dom_tid"] = _copy_c_array(lib.gen5_pix_dom_tid(handle), n_r3_cl, np.int32)
+                out["pix_parent_tid"] = _copy_c_array(lib.gen6_pix_parent_tid(handle), n_r3_cl, np.int32)
+                out["pix_dom_pdg"] = _copy_c_array(lib.gen6_pix_dom_pdg(handle), n_r3_cl, np.int32)
         return out
     finally:
         lib.gen5_free_result(handle)
@@ -640,55 +820,232 @@ def merge_csr_chunks(
         full = np.concatenate(parts, axis=0)
         return full.astype(np.uint32) if int(full[-1]) < (1 << 32) else full.astype(np.uint64)
 
-    out: dict[str, np.ndarray] = {
-        # Event-level pure observables
-        "pix_indptr": _concat_indptr("pix_indptr"),
-        "pix_plane": np.concatenate([c["pix_plane"] for c in chunks], axis=0),
-        "pix_row_q": np.concatenate([c["pix_row_q"] for c in chunks], axis=0),
-        "pix_col_q": np.concatenate([c["pix_col_q"] for c in chunks], axis=0),
-        "pix_n_pix": np.concatenate([c["pix_n_pix"] for c in chunks], axis=0),
-        "pix_edep_mip": np.concatenate([c["pix_edep_mip"] for c in chunks], axis=0),
-        "bar_indptr": _concat_indptr("bar_indptr"),
-        "bar_station": np.concatenate([c["bar_station"] for c in chunks], axis=0),
-        "bar_view_idx": np.concatenate([c["bar_view_idx"] for c in chunks], axis=0),
-        "bar_pe_sat": np.concatenate([c["bar_pe_sat"] for c in chunks], axis=0),
-        "bar_time_ns": np.concatenate([c["bar_time_ns"] for c in chunks], axis=0),
-        "bar_flank_near_pe": np.concatenate([c["bar_flank_near_pe"] for c in chunks], axis=0),
-        "bar_flank_far_pe": np.concatenate([c["bar_flank_far_pe"] for c in chunks], axis=0),
-        "bar_flank_long_pe": np.concatenate([c["bar_flank_long_pe"] for c in chunks], axis=0),
-        "spec_indptr": _concat_indptr("spec_indptr"),
-        "spec_station": np.concatenate([c["spec_station"] for c in chunks], axis=0),
-        "spec_zone": np.concatenate([c["spec_zone"] for c in chunks], axis=0),
-        "spec_x_mm": np.concatenate([c["spec_x_mm"] for c in chunks], axis=0),
-        "spec_y_mm": np.concatenate([c["spec_y_mm"] for c in chunks], axis=0),
-    }
+    out: dict[str, np.ndarray] = {}
+    is_compact_r3 = ("r3_clusters_14b" in chunks[0]) and ("pix_plane" not in chunks[0])
 
-    # Add flat event-level observable arrays
+    if "pix_indptr" in chunks[0] and "pix_plane" in chunks[0]:
+        out["pix_indptr"] = _concat_indptr("pix_indptr")
+        out["pix_plane"] = np.concatenate([c["pix_plane"] for c in chunks], axis=0)
+        out["pix_row_q"] = np.concatenate([c["pix_row_q"] for c in chunks], axis=0)
+        out["pix_col_q"] = np.concatenate([c["pix_col_q"] for c in chunks], axis=0)
+        out["pix_n_pix"] = np.concatenate([c["pix_n_pix"] for c in chunks], axis=0)
+        out["pix_edep_mip"] = np.concatenate([c["pix_edep_mip"] for c in chunks], axis=0)
+
+    if "bar_indptr" in chunks[0]:
+        out["bar_indptr"] = _concat_indptr("bar_indptr")
+        out["bar_station"] = np.concatenate([c["bar_station"] for c in chunks], axis=0)
+        out["bar_view_idx"] = np.concatenate([c["bar_view_idx"] for c in chunks], axis=0)
+        out["bar_pe_sat"] = np.concatenate([c["bar_pe_sat"] for c in chunks], axis=0)
+        out["bar_time_ns"] = np.concatenate([c["bar_time_ns"] for c in chunks], axis=0)
+        if "bar_flank_near_pe" in chunks[0]:
+            out["bar_flank_near_pe"] = np.concatenate([c["bar_flank_near_pe"] for c in chunks], axis=0)
+            out["bar_flank_far_pe"] = np.concatenate([c["bar_flank_far_pe"] for c in chunks], axis=0)
+            out["bar_flank_long_pe"] = np.concatenate([c["bar_flank_long_pe"] for c in chunks], axis=0)
+
+    if "spec_indptr" in chunks[0]:
+        out["spec_indptr"] = _concat_indptr("spec_indptr")
+        out["spec_station"] = np.concatenate([c["spec_station"] for c in chunks], axis=0)
+        out["spec_zone"] = np.concatenate([c["spec_zone"] for c in chunks], axis=0)
+        out["spec_x_mm"] = np.concatenate([c["spec_x_mm"] for c in chunks], axis=0)
+        out["spec_y_mm"] = np.concatenate([c["spec_y_mm"] for c in chunks], axis=0)
+
+    # Add flat event-level observable arrays (skip redundant o_route_0..7 in compact Gen6 R3 mode)
     for col in PURE_OBS_INDEX_COLS:
         if (not include_truth) and col in ("run_id", "chunk_id", "evt_id"):
+            continue
+        if is_compact_r3 and col.startswith("o_route_"):
             continue
         out[col] = events[col].copy()
     out["o_route"] = np.stack([events[f"o_route_{i}"] for i in range(8)], axis=1).astype(np.float32)
 
+    if "batch_cl_ptr" in chunks[0]:
+        out["batch_cl_ptr"] = _concat_indptr("batch_cl_ptr").astype(np.int64)
+        out["r3_clusters_14b"] = np.concatenate([c["r3_clusters_14b"] for c in chunks], axis=0)
+        out["raw_subpix_rcq"] = np.concatenate([c["raw_subpix_rcq"] for c in chunks], axis=0)
+        out["ev_raw_ptr"] = _concat_indptr("ev_raw_ptr").astype(np.int64)
+    if "sim_diffusion_um" in chunks[0]:
+        out["sim_diffusion_um"] = np.concatenate([c["sim_diffusion_um"] for c in chunks], axis=0)
+    if "mc_provenance_id" in chunks[0]:
+        out["mc_provenance_id"] = np.concatenate([c["mc_provenance_id"] for c in chunks], axis=0)
+
     if include_truth:
         for col in TRUTH_INDEX_COLS:
             out[col] = events[col].copy()
-        out["vertex_xyz_mm"] = np.stack(
+        pv_xyz = np.stack(
             [events["init_x_mm"], events["init_y_mm"], events["init_z_mm"]], axis=1
         ).astype(np.float32)
+        out["vertex_xyz_mm"] = pv_xyz
+        out["true_pv_xyz_mm"] = pv_xyz.copy()
+        out["true_sv_xyz_mm"] = np.stack(
+            [events["true_sv_x_mm"], events["true_sv_y_mm"], events["true_sv_z_mm"]], axis=1
+        ).astype(np.float32)
+        out["true_sv_valid"] = (events["has_true_sv"] != 0).astype(np.bool_)
         out["true_p_vis_gev"] = np.stack(
             [events["true_p_vis_x_gev"], events["true_p_vis_y_gev"], events["true_p_vis_z_gev"]], axis=1
         ).astype(np.float32)
+        n_ev_tot = len(events)
+        out["ht_weight"] = np.ones(n_ev_tot, dtype=np.float32)
+        out["rn_log_u7"] = np.zeros((n_ev_tot, 7), dtype=np.float32)
+        is_tau = events["label_4"] == 2
+        out["pos_idx"] = np.where(is_tau, np.cumsum(is_tau, dtype=np.int64) - 1, -1).astype(np.int64)
         if "pix_origin" in chunks[0]:
             out["pix_origin"] = np.concatenate([c["pix_origin"] for c in chunks], axis=0)
             out["pix_dom_tid"] = np.concatenate([c["pix_dom_tid"] for c in chunks], axis=0)
+        if "pix_parent_tid" in chunks[0]:
+            out["pix_parent_tid"] = np.concatenate([c["pix_parent_tid"] for c in chunks], axis=0)
+        if "pix_dom_pdg" in chunks[0]:
+            out["pix_dom_pdg"] = np.concatenate([c["pix_dom_pdg"] for c in chunks], axis=0)
         if "bar_true_edep_mev" in chunks[0]:
             out["bar_true_edep_mev"] = np.concatenate([c["bar_true_edep_mev"] for c in chunks], axis=0)
+        if "sig44_label" in chunks[0]:
+            out["sig44_label"] = np.concatenate([c["sig44_label"] for c in chunks], axis=0)
 
     if extra_event_fields:
         for k, v in extra_event_fields.items():
             out[k] = np.asarray(v)
     return out
+
+
+def unpack_r3_clusters_14b(
+    r3_clusters_14b: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack exact 14 B/cl structured `R3_CLUSTER_DTYPE` into:
+      `(cl_plane [u8], cl_peak_col [u16], cl_peak_row [u16], cl_morph_feat [N, 8 fp32])`
+    where `cl_morph_feat` columns are:
+      `[dc_box, dr_box, sig_c, sig_r, sig_cr, edep_mip, emax_frac, n_pix_peaks_packed]`.
+    """
+    n = len(r3_clusters_14b)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.uint8),
+            np.empty(0, dtype=np.uint16),
+            np.empty(0, dtype=np.uint16),
+            np.empty((0, 8), dtype=np.float32),
+        )
+    cl_plane = np.asarray(r3_clusters_14b["plane"], dtype=np.uint8)
+    cl_peak_col = np.asarray(r3_clusters_14b["peak_col"], dtype=np.uint16)
+    cl_peak_row = np.asarray(r3_clusters_14b["peak_row"], dtype=np.uint16)
+    morph = np.empty((n, 8), dtype=np.float32)
+    morph[:, 0] = r3_clusters_14b["dc_box"].astype(np.float32)
+    morph[:, 1] = r3_clusters_14b["dr_box"].astype(np.float32)
+    morph[:, 2] = r3_clusters_14b["sig_c_q"].astype(np.float32) * (8.0 / 255.0)
+    morph[:, 3] = r3_clusters_14b["sig_r_q"].astype(np.float32) * (8.0 / 255.0)
+    # Exact zero-centered correlation unpack: q=127 -> 0.0 exact, [0, 254] -> [-1.0, +1.0]
+    morph[:, 4] = np.clip((r3_clusters_14b["sig_cr_q"].astype(np.float32) - 127.0) / 127.0, -1.0, 1.0)
+    morph[:, 5] = r3_clusters_14b["edep_mip"].astype(np.float32)
+    morph[:, 6] = r3_clusters_14b["emax_q"].astype(np.float32) * (1.0 / 255.0)
+    morph[:, 7] = r3_clusters_14b["n_pix_peaks"].astype(np.float32)
+    return cl_plane, cl_peak_col, cl_peak_row, morph
+
+
+def derive_cl_raw_ptr_np(n_pix_peaks: np.ndarray) -> np.ndarray:
+    """Derive batch-local `cl_raw_ptr (N_cl + 1,) int64` on the fly from `n_pix_peaks (u8)`
+    via `cumsum(where(n_pix >= 2, n_pix, 0))` — NEVER stored on disk (saves 8.89 GB!).
+    """
+    n_pix = np.asarray(n_pix_peaks, dtype=np.uint8) & np.uint8(0x1F)
+    counts = np.where(n_pix >= 2, n_pix.astype(np.int64), np.int64(0))
+    ptr = np.zeros(len(counts) + 1, dtype=np.int64)
+    if len(counts) > 0:
+        np.cumsum(counts, out=ptr[1:])
+    return ptr
+
+
+def save_mmap_dir(
+    out_dir: Path,
+    arrays: dict[str, np.ndarray],
+    *,
+    is_pure_ssl: bool = False,
+    shard_meta: dict[str, Any] | None = None,
+) -> Path:
+    """Write an uncompressed zero-copy `numpy.memmap`-readable `.npy` shard directory.
+
+    Hard Gen6 invariants enforced before writing a single byte:
+      1. NEVER writes `cl_raw_ptr` on disk (`FORBIDDEN_ON_DISK_R3_KEYS`); only `ev_raw_ptr` is allowed.
+      2. When `is_pure_ssl=True` (`r_mod20 == 14`), strictly asserts ZERO truth keys are present!
+    """
+    out_dir = Path(out_dir)
+    for bad_key in FORBIDDEN_ON_DISK_R3_KEYS:
+        if bad_key in arrays:
+            raise ValueError(
+                f"Gen6 R3 storage violation: '{bad_key}' must NEVER be written to disk "
+                "(derive per-batch via cumsum(where(n_pix>=2, n_pix, 0)) instead!)."
+            )
+    if is_pure_ssl:
+        leaked = sorted(set(arrays.keys()) & R3_TRUTH_KEYS)
+        if leaked:
+            raise SealViolationError(
+                f"Pure-SSL (r==14) truth leak blocked before mmap_dir write: {leaked}"
+            )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_arrays: dict[str, dict[str, Any]] = {}
+    for k, v in arrays.items():
+        arr = np.ascontiguousarray(v)
+        npy_path = out_dir / f"{k}.npy"
+        tmp_path = out_dir / f".{k}.tmp.{os.getpid()}.npy"
+        mm = np.lib.format.open_memmap(tmp_path, mode="w+", dtype=arr.dtype, shape=arr.shape)
+        if arr.size > 0:
+            mm[:] = arr
+        mm.flush()
+        del mm
+        tmp_path.replace(npy_path)
+        meta_arrays[k] = {
+            "shape": list(arr.shape),
+            "dtype": str(arr.dtype),
+            "nbytes": int(arr.nbytes),
+        }
+
+    manifest = {
+        "format": "gen6_r3_mmap_dir_v1",
+        "is_pure_ssl": bool(is_pure_ssl),
+        "truth_columns_count": 0 if is_pure_ssl else len(set(arrays.keys()) & R3_TRUTH_KEYS),
+        "has_cl_raw_ptr_on_disk": False,
+        "bar_view_idx_encoding": "linear40",
+        "bar_pe_is_saturated": True,
+        "pix_enc_applied_e": 10.0,
+        "arrays": meta_arrays,
+    }
+    if shard_meta:
+        manifest.update(shard_meta)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return out_dir
+
+
+def save_r3_mmap_shards_by_rmod20(
+    base_dir: Path,
+    merged: dict[str, np.ndarray],
+    *,
+    allowed_moduli: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14),
+) -> dict[str, Any]:
+    """Shard a merged R3 CSR dict by `r_mod20` into uncompressed `numpy.memmap` directories
+    under `base_dir/r{r:02d}/`. Automatically strips all truth keys on `r == 14` (`Pure-SSL`)
+    and blocks sealed moduli `r >= 16` and retired `r == 15`.
+    """
+    base_dir = Path(base_dir)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    r_arr = np.asarray(merged["r_mod20"], dtype=np.int64)
+    written: dict[str, Any] = {}
+    for r in allowed_moduli:
+        if r >= 16 or r == 15:
+            raise SealViolationError(f"Refusing to write sealed/retired modulus r={r} into Gen6 mmap_dir.")
+        sel = np.nonzero(r_arr == r)[0]
+        if len(sel) == 0:
+            continue
+        sub = _reorder_csr_dict(merged, sel)
+        sub.pop("cl_raw_ptr", None)
+        is_ssl = (r == 14)
+        if is_ssl:
+            for tk in list(sub.keys()):
+                if tk in R3_TRUTH_KEYS:
+                    sub.pop(tk, None)
+        sdir = save_mmap_dir(
+            base_dir / f"r{r:02d}",
+            sub,
+            is_pure_ssl=is_ssl,
+            shard_meta={"r_mod20": int(r), "n_events": int(len(sel))},
+        )
+        written[f"r{r:02d}"] = {"path": str(sdir), "n_events": int(len(sel)), "is_pure_ssl": is_ssl}
+    return written
 
 
 def reconstruct_pix_xyz_mm(
@@ -831,17 +1188,32 @@ def build_legacy_tune8k_p0_csr(
 
 
 def _reorder_csr_dict(d: dict[str, np.ndarray], perm: np.ndarray) -> dict[str, np.ndarray]:
-    """Reorder all event-level and CSR jagged arrays in `d` according to event permutation `perm`."""
-    n_ev = len(perm)
+    """Reorder or subset all event-level and CSR jagged arrays in `d` according to `perm`."""
+    n_out = len(perm)
+    n_src_ev = -1
+    for ip_cand in ("batch_cl_ptr", "pix_indptr", "bar_indptr", "spec_indptr"):
+        if ip_cand in d:
+            n_src_ev = int(len(d[ip_cand]) - 1)
+            break
+    if n_src_ev < 0:
+        n_src_ev = n_out
     out: dict[str, np.ndarray] = {}
     csr_groups = {
-        "pix_indptr": ["pix_plane", "pix_row_q", "pix_col_q", "pix_n_pix", "pix_edep_mip", "pix_origin", "pix_dom_tid"],
+        "pix_indptr": [
+            "pix_plane", "pix_row_q", "pix_col_q", "pix_n_pix", "pix_edep_mip",
+            "pix_origin", "pix_dom_tid", "pix_parent_tid", "pix_dom_pdg", "pix_parent_pdg",
+        ],
+        "batch_cl_ptr": ["r3_clusters_14b", "cl_plane", "cl_peak_col", "cl_peak_row", "cl_morph_feat"],
+        "ev_raw_ptr": ["raw_subpix_rcq"],
         "bar_indptr": [
             "bar_station", "bar_view_idx", "bar_pe_sat", "bar_time_ns",
             "bar_flank_near_pe", "bar_flank_far_pe", "bar_flank_long_pe", "bar_true_edep_mev",
         ],
         "spec_indptr": ["spec_station", "spec_zone", "spec_x_mm", "spec_y_mm"],
     }
+    # If batch_cl_ptr is present without pix_indptr, attach pix truth sidecars to batch_cl_ptr
+    if "batch_cl_ptr" in d and "pix_indptr" not in d:
+        csr_groups["batch_cl_ptr"].extend(["pix_origin", "pix_dom_tid", "pix_parent_tid", "pix_dom_pdg", "pix_parent_pdg"])
     handled: set[str] = set()
     for ip_key, val_keys in csr_groups.items():
         if ip_key not in d:
@@ -850,8 +1222,9 @@ def _reorder_csr_dict(d: dict[str, np.ndarray], perm: np.ndarray) -> dict[str, n
         ip = d[ip_key]
         lengths = ip[1:] - ip[:-1]
         new_lengths = lengths[perm]
-        new_ip = np.zeros(n_ev + 1, dtype=ip.dtype)
-        np.cumsum(new_lengths, out=new_ip[1:])
+        new_ip = np.zeros(n_out + 1, dtype=ip.dtype)
+        if n_out > 0:
+            np.cumsum(new_lengths, out=new_ip[1:])
         out[ip_key] = new_ip
         # Build flat gather index once per CSR group
         starts = ip[perm]
@@ -866,14 +1239,14 @@ def _reorder_csr_dict(d: dict[str, np.ndarray], perm: np.ndarray) -> dict[str, n
         else:
             gather = np.empty(0, dtype=np.int64)
         for vk in val_keys:
-            if vk in d:
+            if vk in d and vk not in handled:
                 handled.add(vk)
                 out[vk] = d[vk][gather]
 
     for k, v in d.items():
         if k in handled:
             continue
-        if v.ndim >= 1 and v.shape[0] == n_ev:
+        if v.ndim >= 1 and v.shape[0] == n_src_ev:
             out[k] = v[perm]
         else:
             out[k] = v
@@ -969,34 +1342,57 @@ def run_worker_shard(
     data_root: Path = DEFAULT_MC8588_DATA_ROOT,
     n_threads: int = 8,
     lib_path: Path = DEFAULT_LIB_PATH,
+    output_format: str = "npz",
+    export_r3: bool = False,
+    input_already_saturated: bool = False,
+    input_already_has_enc: bool = False,
+    sim_diffusion_um: float = 0.0,
 ) -> dict[str, Any]:
     """Process `items[worker_id::num_workers]` in parallel on `n_threads` CPUs.
 
     Writes compact temporary shard outputs under `cache_dir/_tmp_shards/`:
-      - Per-tier Parquet index shards (`idx_{tier}_w{worker_id:03d}.parquet`),
-        with `pure_ssl` (`r == 14`) physically stripped to `PURE_SSL_OBS_COLS` (0 truth!).
-      - For `dev_screen (r==10)` and `dev_val (r==11)`: compact CSR `.npz` temp shard
-        (`csr_{tier}_w{worker_id:03d}.npz`) so we NEVER re-read those ROOT files during consolidation!
+      - Default Gen5 `npz` mode: per-tier Parquet index shards + `dev_screen`/`dev_val` `.npz`.
+      - Gen6 `mmap_dir` / `export_r3=True` mode: lossless R3 `mmap_dir` worker shards grouped
+        by `r_mod20` (`r in 0..11, 14`, strictly skipping retired `r == 15` and `r == 13`!)
+        with provenance single-sat/single-ENC flags honored verbatim.
     """
     t0 = time.perf_counter()
     tmp_dir = cache_dir / "_tmp_shards"
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    gen6_r3_mode = bool(export_r3 or output_format == "mmap_dir")
 
-    # Allow holdout ONLY for one-shot index write of r == 15 (still strictly blocks r >= 16!)
-    with Gen5SealAuditGuard(allow_untouched_holdout=True) as guard:
-        geom = load_geometry_p0()
+    # Gen6 mode strictly blocks retired r==15; legacy Gen5 mode keeps one-shot r==15 index write.
+    with Gen5SealAuditGuard(allow_untouched_holdout=(not gen6_r3_mode)) as guard:
+        geom = load_geometry_p0(use_exact_pitch=gen6_r3_mode)
         geom_c = build_geom_c(geom)
         lib = compile_or_load_rdf_lib(lib_path, n_threads=n_threads)
 
-        all_items = list_all_unsealed_chunks_sorted(data_root)
+        if gen6_r3_mode:
+            by_tier = list_unsealed_mc8588_chunks(
+                data_root,
+                tiers=("dev_train", "dev_screen", "dev_val", "pure_ssl"),
+                run_ids=MC8588_RUN_IDS,
+                allow_untouched_holdout=False,
+            )
+            all_items: list[tuple[str, int, int, Path]] = []
+            for tier, paths in by_tier.items():
+                for p in paths:
+                    parsed = parse_mc8588_chunk_id(p)
+                    assert parsed is not None
+                    all_items.append((tier, parsed[0], parsed[1], p))
+            all_items.sort(key=lambda x: (x[2], x[1]))
+        else:
+            all_items = list_all_unsealed_chunks_sorted(data_root)
+
         my_items = all_items[worker_id::num_workers]
         if not my_items:
-            return {"worker_id": worker_id, "chunks": 0, "events": 0}
+            return {"worker_id": worker_id, "chunks": 0, "events": 0, "format": output_format}
 
-        def _proc_chunk(item: tuple[str, int, int, Path]) -> tuple[str, dict[str, Any] | None, str | None]:
+        def _proc_chunk(item: tuple[str, int, int, Path]) -> tuple[str, int, dict[str, Any] | None, str | None]:
             tier, run_id, cid, p = item
-            is_ssl = (tier == "pure_ssl") or ((cid % 20) == 14)
-            need_csr = tier in ("dev_screen", "dev_val")
+            r_mod = cid % 20
+            is_ssl = (tier == "pure_ssl") or (r_mod == 14)
+            need_csr = (not gen6_r3_mode) and (tier in ("dev_screen", "dev_val"))
             try:
                 out = extract_chunk_via_rdf(
                     p,
@@ -1004,26 +1400,34 @@ def run_worker_shard(
                     geom_c,
                     extract_truth=(not is_ssl),
                     store_csr=need_csr,
-                    store_csr_truth=False,  # eval CSR keeps full event truth + pure-obs clouds (compact <=2.5 GB!)
-                    allow_holdout=(tier == "dev_holdout"),
+                    store_csr_truth=(gen6_r3_mode and (not is_ssl)),
+                    allow_holdout=((not gen6_r3_mode) and (tier == "dev_holdout")),
+                    export_r3=gen6_r3_mode,
+                    input_already_saturated=input_already_saturated,
+                    input_already_has_enc=input_already_has_enc,
+                    sim_diffusion_um=sim_diffusion_um,
+                    apply_spec_dedup_0p1mm=gen6_r3_mode,
                 )
-                return tier, out, None
+                return tier, r_mod, out, None
             except Exception as exc:
-                return tier, None, f"{p}: {exc}"
+                return tier, r_mod, None, f"{p}: {exc}"
 
         by_tier_ev: dict[str, list[np.ndarray]] = {t: [] for t in GEN5_SPLIT_TIERS}
         by_tier_csr: dict[str, list[dict[str, Any]]] = {"dev_screen": [], "dev_val": []}
+        by_rmod_r3: dict[int, list[dict[str, Any]]] = {}
         errors: list[str] = []
         n_chunks_ok = 0
 
         with ThreadPoolExecutor(max_workers=max(1, n_threads)) as pool:
-            for tier, out, err in pool.map(_proc_chunk, my_items):
+            for tier, r_mod, out, err in pool.map(_proc_chunk, my_items):
                 if err is not None or out is None:
                     errors.append(str(err))
                     continue
                 n_chunks_ok += 1
                 by_tier_ev[tier].append(out["events"])
-                if tier in by_tier_csr:
+                if gen6_r3_mode:
+                    by_rmod_r3.setdefault(r_mod, []).append(out)
+                elif tier in by_tier_csr:
                     by_tier_csr[tier].append(out)
 
         total_events = 0
@@ -1038,18 +1442,54 @@ def run_worker_shard(
             df.write_parquet(tmp_pq, compression="zstd", compression_level=3)
             tmp_pq.replace(out_pq)
 
-        for tier in ("dev_screen", "dev_val"):
-            if by_tier_csr[tier]:
-                merged = merge_csr_chunks(by_tier_csr[tier], include_truth=True)
-                # Drop redundant derived flank arrays on 254k eval shards (reconstructible O(1) from bar_pe_sat)
-                for fk in ("bar_flank_near_pe", "bar_flank_far_pe", "bar_flank_long_pe"):
-                    merged.pop(fk, None)
-                save_npz_atomic(tmp_dir / f"csr_{tier}_w{worker_id:03d}.npz", merged, compressed=False)
+        if gen6_r3_mode:
+            for r_mod, c_list in sorted(by_rmod_r3.items()):
+                is_ssl = (r_mod == 14)
+                merged = merge_csr_chunks(c_list, include_truth=(not is_ssl))
+                if is_ssl:
+                    raw_ev = np.concatenate([c["events"] for c in c_list], axis=0)
+                    r_u = raw_ev["run_id"].astype(np.uint64)
+                    c_u = raw_ev["chunk_id"].astype(np.uint64)
+                    e_u = raw_ev["evt_id"].astype(np.uint64)
+                    x = (r_u * np.uint64(0x9E3779B97F4A7C15)) ^ (c_u * np.uint64(0xBF58476D1CE4E5B9)) ^ (e_u * np.uint64(0x94D049BB133111EB))
+                    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+                    uid = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+                    uid = uid ^ (uid >> np.uint64(31))
+                    merged["ssl_event_uid"] = uid
+                    merged = _reorder_csr_dict(merged, np.argsort(uid, kind="mergesort"))
+                    for tk in list(merged.keys()):
+                        if tk in R3_TRUTH_KEYS:
+                            merged.pop(tk, None)
+                merged.pop("cl_raw_ptr", None)
+                save_mmap_dir(
+                    tmp_dir / f"r3_r{r_mod:02d}_w{worker_id:03d}",
+                    merged,
+                    is_pure_ssl=is_ssl,
+                    shard_meta={
+                        "r_mod20": int(r_mod),
+                        "n_events": int(len(merged["r_mod20"])),
+                        "export_r3": True,
+                        "sim_diffusion_um": float(sim_diffusion_um),
+                        "bar_view_idx_encoding": "linear40",
+                        "bar_pe_is_saturated": True,
+                        "pix_enc_applied_e": 10.0,
+                    },
+                )
+        else:
+            for tier in ("dev_screen", "dev_val"):
+                if by_tier_csr[tier]:
+                    merged = merge_csr_chunks(by_tier_csr[tier], include_truth=True)
+                    # Drop redundant derived flank arrays on 254k eval shards (reconstructible O(1) from bar_pe_sat)
+                    for fk in ("bar_flank_near_pe", "bar_flank_far_pe", "bar_flank_long_pe"):
+                        merged.pop(fk, None)
+                    save_npz_atomic(tmp_dir / f"csr_{tier}_w{worker_id:03d}.npz", merged, compressed=False)
 
         assert len(guard.violations) == 0, f"Seal violations in worker {worker_id}: {guard.violations}"
         summary = {
             "worker_id": worker_id,
             "num_workers": num_workers,
+            "format": output_format,
+            "export_r3": gen6_r3_mode,
             "chunks_assigned": len(my_items),
             "chunks_ok": n_chunks_ok,
             "events": total_events,
@@ -1256,6 +1696,75 @@ def _consolidate_temp_csr_npz(
     }
 
 
+def _consolidate_temp_r3_mmap_dirs(
+    tmp_dirs: list[Path],
+    out_dir: Path,
+    *,
+    r_mod20: int,
+) -> dict[str, Any]:
+    """Consolidate per-worker Gen6 R3 `mmap_dir` shards for one `r_mod20` into `out_dir`."""
+    is_ssl = (r_mod20 == 14)
+    parts: list[dict[str, np.ndarray]] = []
+    for dpath in sorted(tmp_dirs):
+        part: dict[str, np.ndarray] = {}
+        for npy_p in sorted(dpath.glob("*.npy")):
+            part[npy_p.stem] = np.load(npy_p, allow_pickle=False)
+        if part:
+            parts.append(part)
+    if not parts:
+        raise RuntimeError(f"No temp R3 mmap shards found for r={r_mod20}")
+
+    ip_keys = {"batch_cl_ptr", "ev_raw_ptr", "bar_indptr", "spec_indptr", "pix_indptr"}
+    out: dict[str, np.ndarray] = {}
+    for k in sorted(ip_keys):
+        if k not in parts[0]:
+            continue
+        arrs = []
+        off = np.int64(0)
+        for i, d in enumerate(parts):
+            ip = d[k].astype(np.int64)
+            arrs.append(ip if i == 0 else ip[1:] + off)
+            off += ip[-1]
+        full = np.concatenate(arrs, axis=0)
+        out[k] = full if k in ("batch_cl_ptr", "ev_raw_ptr") else (
+            full.astype(np.uint32) if int(full[-1]) < (1 << 32) else full.astype(np.uint64)
+        )
+    for k in parts[0]:
+        if k in ip_keys:
+            continue
+        out[k] = np.concatenate([d[k] for d in parts], axis=0)
+
+    if is_ssl:
+        if "ssl_event_uid" in out:
+            out = _reorder_csr_dict(out, np.argsort(out["ssl_event_uid"], kind="mergesort"))
+        for tk in list(out.keys()):
+            if tk in R3_TRUTH_KEYS:
+                out.pop(tk, None)
+    elif "run_id" in out and "chunk_id" in out and "evt_id" in out:
+        order = np.lexsort((out["evt_id"], out["chunk_id"], out["run_id"]))
+        out = _reorder_csr_dict(out, order)
+        if "label_4" in out:
+            is_tau = out["label_4"] == 2
+            out["pos_idx"] = np.where(is_tau, np.cumsum(is_tau, dtype=np.int64) - 1, -1).astype(np.int64)
+
+    out.pop("cl_raw_ptr", None)
+    n_ev = int(len(out["r_mod20"]))
+    sdir = save_mmap_dir(
+        out_dir,
+        out,
+        is_pure_ssl=is_ssl,
+        shard_meta={
+            "r_mod20": int(r_mod20),
+            "n_events": n_ev,
+            "export_r3": True,
+            "bar_view_idx_encoding": "linear40",
+            "bar_pe_is_saturated": True,
+            "pix_enc_applied_e": 10.0,
+        },
+    )
+    return {"path": str(sdir), "n_events": n_ev, "is_pure_ssl": is_ssl}
+
+
 def consolidate_all(
     cache_dir: Path = GEN5_CACHE_ROOT,
     *,
@@ -1263,14 +1772,45 @@ def consolidate_all(
     n_threads: int = 8,
     lib_path: Path = DEFAULT_LIB_PATH,
     cleanup_tmp: bool = True,
+    output_format: str = "npz",
 ) -> dict[str, Any]:
-    """Merge all worker shards into 6 consolidated Parquet tables + CSR shards + manifest,
-    apply `chmod 444` to `dev_holdout_index.parquet`, and delete all temporary worker shards.
+    """Merge all worker shards into consolidated Parquet tables + CSR / Gen6 R3 `mmap_dir` shards.
+
+    In default `npz` mode, preserves 100% Gen5 consolidation (6 Parquets, `dev_holdout` chmod 444,
+    `train80k_ht_csr.npz`, `dev_screen`/`dev_val` `.npz`). In `mmap_dir` mode, consolidates
+    worker `r3_r{r:02d}_w*` directories into final `cache_dir/r{r:02d}/` shards (never touching
+    retired `r == 15` or sealed `r >= 16`).
     """
     t0 = time.perf_counter()
     tmp_dir = cache_dir / "_tmp_shards"
     if not tmp_dir.is_dir():
         raise FileNotFoundError(f"Temp shard directory not found: {tmp_dir}")
+
+    if output_format == "mmap_dir":
+        manifest_r3: dict[str, Any] = {
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "format": "mmap_dir",
+            "export_r3": True,
+            "shards": {},
+            "seal_violations": 0,
+        }
+        with Gen5SealAuditGuard(allow_untouched_holdout=False) as guard:
+            for r in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14):
+                w_dirs = sorted(p for p in tmp_dir.glob(f"r3_r{r:02d}_w*") if p.is_dir())
+                if not w_dirs:
+                    continue
+                manifest_r3["shards"][f"r{r:02d}"] = _consolidate_temp_r3_mmap_dirs(
+                    w_dirs, cache_dir / f"r{r:02d}", r_mod20=r
+                )
+            if cleanup_tmp:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            total_bytes = sum(p.stat().st_size for p in cache_dir.rglob("*") if p.is_file())
+            manifest_r3["total_cache_gb"] = round(total_bytes / 1e9, 3)
+            manifest_r3["consolidate_elapsed_sec"] = round(time.perf_counter() - t0, 2)
+            manifest_r3["seal_violations"] = len(guard.violations)
+            assert manifest_r3["seal_violations"] == 0, f"Seal violations: {guard.violations}"
+        (cache_dir / "cache_manifest.json").write_text(json.dumps(manifest_r3, indent=2) + "\n")
+        return manifest_r3
 
     # Load legacy key sets before entering holdout-allowed guard
     s329_val_keys = load_stage329_legacy_val_keys()
@@ -1428,8 +1968,170 @@ def consolidate_all(
     return manifest
 
 
+def build_gen6_r3_mmap_shards(
+    out_dir: Path,
+    *,
+    data_root: Path = DEFAULT_MC8588_DATA_ROOT,
+    moduli: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14),
+    n_threads: int = 8,
+    lib_path: Path = DEFAULT_LIB_PATH,
+    export_r3: bool = True,
+    input_already_saturated: bool = False,
+    input_already_has_enc: bool = False,
+    sim_diffusion_um: float = 0.0,
+    max_chunks_per_modulus: int | None = None,
+    build_holdout_r12: bool = False,
+) -> dict[str, Any]:
+    """Extract unsealed MC 10085-10088 chunks into Gen6 `mmap_dir` sharded by `r_mod20`.
+
+    Never accesses sealed `r >= 16`, retired `r == 15`, or locked `r == 13`.
+    When `build_holdout_r12=True`, permits `r == 12` (`Gen6-Holdout-Int`) ONLY while
+    physically filtering out all `is_legacy_tune_screen` (`Tune2k`) rows and applying
+    `chmod 0444` read-only permissions to every `.npy` and `manifest.json` in `r12/`.
+    On `r == 14` (`Pure-SSL`), permutes events by opaque SplitMix64 `ssl_event_uid` and
+    physically strips all truth keys (`truth_columns_count == 0`). Never stores `cl_raw_ptr`.
+    """
+    for r in moduli:
+        if r >= 16 or r == 15 or r == 13:
+            raise SealViolationError(f"Forbidden modulus r={r} in build_gen6_r3_mmap_shards.")
+        if r == 12 and not build_holdout_r12:
+            raise SealViolationError(
+                "Modulus r=12 (Gen6-Holdout-Int) is locked by default; pass build_holdout_r12=True "
+                "for one-shot Tune2k-excluded chmod-0444 cache construction."
+            )
+
+    tune2k_keys: set[tuple[int, int, int]] = set()
+    if build_holdout_r12 and (12 in moduli):
+        tune_meta = pl.read_parquet(STAGE329_TUNE_META_PATH)
+        scr = tune_meta.filter(pl.col("in_screen") == True)
+        for r_i, c_i, e_i in zip(scr["run"].to_list(), scr["chunk"].to_list(), scr["evt_id"].to_list()):
+            tune2k_keys.add((int(r_i), int(c_i), int(e_i)))
+
+    out_dir = Path(out_dir)
+    with Gen5SealAuditGuard(allow_untouched_holdout=False) as guard:
+        geom = load_geometry_p0(use_exact_pitch=True)
+        geom_c = build_geom_c(geom)
+        lib = compile_or_load_rdf_lib(lib_path, n_threads=n_threads)
+        tiers_needed = []
+        if any(r in range(0, 10) for r in moduli):
+            tiers_needed.append("dev_train")
+        if 10 in moduli:
+            tiers_needed.append("dev_screen")
+        if 11 in moduli:
+            tiers_needed.append("dev_val")
+        if 12 in moduli:
+            tiers_needed.append("legacy_reg")
+        if 14 in moduli:
+            tiers_needed.append("pure_ssl")
+        by_tier = list_unsealed_mc8588_chunks(
+            data_root, tiers=tuple(tiers_needed), run_ids=MC8588_RUN_IDS, allow_untouched_holdout=False
+        )
+        by_r: dict[int, list[Path]] = {r: [] for r in moduli}
+        for paths in by_tier.values():
+            for p in paths:
+                parsed = parse_mc8588_chunk_id(p)
+                if parsed is not None:
+                    r = parsed[1] % 20
+                    if r in by_r:
+                        by_r[r].append(p)
+        summary: dict[str, Any] = {"format": "mmap_dir", "export_r3": bool(export_r3), "shards": {}}
+        for r in moduli:
+            cpaths = sorted(by_r[r])
+            if max_chunks_per_modulus is not None:
+                cpaths = cpaths[: int(max_chunks_per_modulus)]
+            if not cpaths:
+                continue
+            is_ssl = (r == 14)
+            is_r12 = (r == 12)
+
+            def _extract_one(p: Path) -> dict[str, Any]:
+                return extract_chunk_via_rdf(
+                    p,
+                    lib,
+                    geom_c,
+                    extract_truth=(not is_ssl),
+                    store_csr=(not export_r3),  # compact Gen6 R3: zero duplicate Gen5 pix_*/bar_flank_*!
+                    store_csr_truth=(not is_ssl),
+                    allow_holdout=is_r12,
+                    export_r3=export_r3,
+                    input_already_saturated=input_already_saturated,
+                    input_already_has_enc=input_already_has_enc,
+                    sim_diffusion_um=sim_diffusion_um,
+                    apply_spec_dedup_0p1mm=True,
+                )
+
+            chunks_out: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=max(1, n_threads)) as pool:
+                for res in pool.map(_extract_one, cpaths):
+                    chunks_out.append(res)
+            merged = merge_csr_chunks(chunks_out, include_truth=(not is_ssl))
+            merged.pop("cl_raw_ptr", None)
+
+            extra_meta: dict[str, Any] = {
+                "r_mod20": int(r),
+                "export_r3": bool(export_r3),
+                "sim_diffusion_um": float(sim_diffusion_um),
+                "bar_view_idx_encoding": "linear40",
+                "bar_pe_is_saturated": True,
+                "pix_enc_applied_e": 10.0,
+            }
+            if is_ssl:
+                # Deterministically shuffle Pure-SSL across 10085..10088 via opaque SplitMix64 UID
+                raw_ev = np.concatenate([c["events"] for c in chunks_out], axis=0)
+                r_u = raw_ev["run_id"].astype(np.uint64)
+                c_u = raw_ev["chunk_id"].astype(np.uint64)
+                e_u = raw_ev["evt_id"].astype(np.uint64)
+                x = (r_u * np.uint64(0x9E3779B97F4A7C15)) ^ (c_u * np.uint64(0xBF58476D1CE4E5B9)) ^ (e_u * np.uint64(0x94D049BB133111EB))
+                x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+                uid = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+                uid = uid ^ (uid >> np.uint64(31))
+                merged["ssl_event_uid"] = uid
+                merged = _reorder_csr_dict(merged, np.argsort(uid, kind="mergesort"))
+                for tk in list(merged.keys()):
+                    if tk in R3_TRUTH_KEYS:
+                        merged.pop(tk, None)
+            elif is_r12:
+                # Physically filter out legacy Tune2k rows from Gen6-Holdout-Int (r==12)
+                keep_idx = np.array(
+                    [
+                        idx
+                        for idx, (ri, ci, ei) in enumerate(
+                            zip(merged["run_id"].tolist(), merged["chunk_id"].tolist(), merged["evt_id"].tolist())
+                        )
+                        if (int(ri), int(ci), int(ei)) not in tune2k_keys
+                    ],
+                    dtype=np.int64,
+                )
+                n_excluded = int(len(merged["r_mod20"]) - len(keep_idx))
+                merged = _reorder_csr_dict(merged, keep_idx)
+                merged["is_legacy_tune_screen"] = np.zeros(len(keep_idx), dtype=np.bool_)
+                extra_meta["legacy_tune2k_excluded"] = True
+                extra_meta["n_legacy_tune2k_excluded"] = n_excluded
+
+            extra_meta["n_events"] = int(len(merged["r_mod20"]))
+            sdir = save_mmap_dir(
+                out_dir / f"r{r:02d}",
+                merged,
+                is_pure_ssl=is_ssl,
+                shard_meta=extra_meta,
+            )
+            if is_r12:
+                ro_mode = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # chmod 0444!
+                for fp in sdir.iterdir():
+                    if fp.is_file():
+                        os.chmod(fp, ro_mode)
+            summary["shards"][f"r{r:02d}"] = {
+                "path": str(sdir),
+                "n_events": int(len(merged["r_mod20"])),
+                "is_pure_ssl": is_ssl,
+            }
+        assert len(guard.violations) == 0, f"Seal violations: {guard.violations}"
+        summary["seal_violations"] = 0
+        return summary
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Gen5 C++/ROOT RDataFrame + Polars CSR Cache Builder")
+    parser = argparse.ArgumentParser(description="Gen5/Gen6 C++/ROOT RDataFrame + Polars CSR / R3 mmap_dir Cache Builder")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_comp = sub.add_parser("compile", help="Compile libfast_rdf_extractor.so")
@@ -1447,11 +2149,29 @@ def main(argv: list[str] | None = None) -> int:
     p_wrk.add_argument("--num-workers", type=int, required=True)
     p_wrk.add_argument("--threads", type=int, default=8)
     p_wrk.add_argument("--cache-dir", type=Path, default=GEN5_CACHE_ROOT)
+    p_wrk.add_argument("--format", choices=("npz", "mmap_dir"), default="npz")
+    p_wrk.add_argument("--export-r3", action="store_true")
+    p_wrk.add_argument("--input-already-saturated", action="store_true")
+    p_wrk.add_argument("--input-already-has-enc", action="store_true")
+    p_wrk.add_argument("--sim-diffusion-um", type=float, default=0.0)
 
     p_cons = sub.add_parser("consolidate", help="Consolidate worker shards into final Parquets + CSR + manifest")
     p_cons.add_argument("--threads", type=int, default=8)
     p_cons.add_argument("--cache-dir", type=Path, default=GEN5_CACHE_ROOT)
     p_cons.add_argument("--keep-tmp", action="store_true")
+    p_cons.add_argument("--format", choices=("npz", "mmap_dir"), default="npz")
+
+    p_r3 = sub.add_parser("build-r3-mmap", help="Build Gen6 R3 lossless dual-table mmap_dir shards by r_mod20")
+    p_r3.add_argument("--out-dir", type=Path, required=True)
+    p_r3.add_argument("--format", choices=("mmap_dir",), default="mmap_dir")
+    p_r3.add_argument("--export-r3", action="store_true", default=True)
+    p_r3.add_argument("--input-already-saturated", action="store_true")
+    p_r3.add_argument("--input-already-has-enc", action="store_true")
+    p_r3.add_argument("--sim-diffusion-um", type=float, default=0.0)
+    p_r3.add_argument("--moduli", type=int, nargs="+", default=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14])
+    p_r3.add_argument("--threads", type=int, default=8)
+    p_r3.add_argument("--max-chunks-per-modulus", type=int, default=None)
+    p_r3.add_argument("--build-holdout-r12", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "compile":
@@ -1463,12 +2183,42 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(build_legacy_tune8k_p0_csr(cache_dir=args.cache_dir, n_threads=args.threads), indent=2))
     elif args.cmd == "worker":
         print(json.dumps(
-            run_worker_shard(args.worker_id, args.num_workers, cache_dir=args.cache_dir, n_threads=args.threads),
+            run_worker_shard(
+                args.worker_id,
+                args.num_workers,
+                cache_dir=args.cache_dir,
+                n_threads=args.threads,
+                output_format=args.format,
+                export_r3=args.export_r3,
+                input_already_saturated=args.input_already_saturated,
+                input_already_has_enc=args.input_already_has_enc,
+                sim_diffusion_um=args.sim_diffusion_um,
+            ),
             indent=2,
         ))
     elif args.cmd == "consolidate":
         print(json.dumps(
-            consolidate_all(cache_dir=args.cache_dir, n_threads=args.threads, cleanup_tmp=(not args.keep_tmp)),
+            consolidate_all(
+                cache_dir=args.cache_dir,
+                n_threads=args.threads,
+                cleanup_tmp=(not args.keep_tmp),
+                output_format=args.format,
+            ),
+            indent=2,
+        ))
+    elif args.cmd == "build-r3-mmap":
+        print(json.dumps(
+            build_gen6_r3_mmap_shards(
+                args.out_dir,
+                moduli=tuple(args.moduli),
+                n_threads=args.threads,
+                export_r3=args.export_r3,
+                input_already_saturated=args.input_already_saturated,
+                input_already_has_enc=args.input_already_has_enc,
+                sim_diffusion_um=args.sim_diffusion_um,
+                max_chunks_per_modulus=args.max_chunks_per_modulus,
+                build_holdout_r12=args.build_holdout_r12,
+            ),
             indent=2,
         ))
     return 0

@@ -787,7 +787,7 @@ class TestGen5Phase3Scaling(unittest.TestCase):
         vram_e4f_gib = 0.0
         if dev.type == "cuda":
             b128 = _to_device(_tile_batch(batch_cpu, 128), dev)
-            amp_dt = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            amp_dt = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
             for tag, mdl in (("Unified", model), ("E4-F", model_e4f)):
                 mdl.to(dev).train()
                 mdl.zero_grad(set_to_none=True)

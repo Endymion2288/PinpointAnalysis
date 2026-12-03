@@ -337,7 +337,7 @@ def run_pass1_shard(args: argparse.Namespace) -> dict[str, Any]:
     dev = torch.device("cuda:0" if torch.cuda.is_available() and not args.cpu else "cpu")
     amp_dt = (
         torch.bfloat16
-        if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+        if (dev.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False))
         else (torch.float16 if dev.type == "cuda" else None)
     )
 

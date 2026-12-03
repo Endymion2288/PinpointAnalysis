@@ -176,7 +176,7 @@ def train_phase5_model_with_swa(
 
     amp_dtype = _amp_dtype_for_device(device, cfg.use_amp)
     use_scaler = amp_dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=use_scaler)
 
     swa_k = max(0, int(swa_last_k))
     swa_helper = LastKEpochSWAHelper(last_k=swa_k) if swa_k > 1 else None

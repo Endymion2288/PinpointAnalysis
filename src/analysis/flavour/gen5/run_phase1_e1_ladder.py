@@ -537,7 +537,7 @@ def infer_e1_model(
     """Strictly pure-observable inference collecting classification, PV, physical cal E/pT, and kin head."""
     model.eval()
     amp_dtype = (
-        (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+        (torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16)
         if (use_amp and device.type == "cuda")
         else None
     )

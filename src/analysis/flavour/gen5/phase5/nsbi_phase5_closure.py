@@ -3547,7 +3547,7 @@ def _infer_phase5_multifamily_perturbed(
     use_bf16 = (
         device.type == "cuda"
         and getattr(torch.version, "hip", None) is None
-        and torch.cuda.is_bf16_supported()
+        and torch.cuda.is_bf16_supported(including_emulation=False)
     )
     amp_dtype = torch.bfloat16 if use_bf16 else None
 

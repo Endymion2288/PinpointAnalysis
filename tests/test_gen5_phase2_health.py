@@ -438,7 +438,7 @@ def _measure_peak_vram_gib(
     b_big = _to_device(_tile_batch(batch_cpu, train_bs), dev)
     model.train()
     model.zero_grad(set_to_none=True)
-    amp_dt = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    amp_dt = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
     with torch.amp.autocast(device_type="cuda", dtype=amp_dt, enabled=True):
         out = model(b_big)
         loss = F.cross_entropy(out["logits7"].float(), b_big["label_7"].long())

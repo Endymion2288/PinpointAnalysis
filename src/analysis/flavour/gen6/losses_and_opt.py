@@ -1,0 +1,1450 @@
+"""Pinpoint-Gen6 Losses, Optimizers, WSD Scheduler, Late Physics-SAM & Unbinned INFERNO-v2.
+
+Implements all Stage-0/1/2 objectives and optimizers specified in `roadmap/gen6/07` §3:
+1. `PrimaryFlooredEMAFAMO`: Single-backward O(1) multi-task balancer (w_0 >= 0.45 floor,
+   strictly zero `.item()`/`.any()` syncs).
+2. `HybridMuonAdamW`: Moonlight RMS-consistent (`0.2 * sqrt(max(m, n))`) 5-step Newton-Schulz
+   Muon for internal 2D hidden matrices (`lr=2.0e-3`) + AdamW with LLRD (`0.85`) and
+   `cal_desat_lr_mult=0.25` for 1D/embeddings/heads/LoRA.
+3. `WSDScheduler` + late-stage `PhysicsSAM`.
+4. `DINOv3GramAnchorLoss` (pre-fusion local tokens only).
+5. `RegimeSIGRegLoss` (O(D) closed-form Epps-Pulley isotropic Gaussian regularizer per regime).
+6. `TobitCensoredLoss` (right-censored Gaussian NLL at saturation threshold 13,800 PE).
+7. `CrossPlaneSRDLoss` (zero-truth cross-plane spatial redundancy self-supervision).
+8. `PermInvariantMDNLoss` (exact K<=3 permutation-invariant 2D Gaussian MDN NLL).
+9. `DynamicRNLALoss` (exact Theorem 3.1 piecewise Radon-Nikodym Logit Adjustment, zero `.any()` sync).
+10. `HTSOPAPAUCLoss` (Horvitz-Thompson dual-band beta in {0.001, 0.01} SOPA-pAUC; `pos_idx`
+    strictly from `train_meta`, NEVER in `Gen6ObservableBatch`!).
+11. `MartingaleTailGuard` / `MartingaleTailGuardLoss`.
+12. `UnbinnedProfileINFERNOv2Loss` (exact 4-regime `mc8588_exact` 2t yields, boundary-indexed
+    shared bandwidth Delta_edge_{r,b} telescoping soft-quantile kernels `|sum_b K_b - 1| < 1e-6`,
+    strict IEEE-FP64 Fisher matrix assembly & unbiased EMA-inverse gradient `-(inv_col0 @ I_batch @ inv_col0)`).
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from typing import Any, Iterable, Mapping, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# ---------------------------------------------------------------------------
+# 1. Single-Backward O(1) Primary-Floored Stratified EMA-FAMO
+# ---------------------------------------------------------------------------
+
+
+class PrimaryFlooredEMAFAMO(nn.Module):
+    """Single-backward O(1) multi-task balancer replacing 10-pass PerBranchEMAGradCapper.
+
+    Maintains GPU buffers `ema_loss (K,)`, `ema_log_ratio (K,)`, `xi (K,)` with zero
+    `.item()` / `.any()` host synchronizations. Enforces hard primary-task floor
+    `w_0 >= primary_floor` (0.45) and scale-invariant normalization `L_k / ema_loss_k.detach()`.
+    """
+
+    def __init__(
+        self,
+        n_tasks: int = 4,
+        *,
+        primary_floor: float = 0.45,
+        beta_loss: float = 0.98,
+        beta_delta: float = 0.90,
+        lr_xi: float = 0.025,
+        gamma_xi: float = 1e-3,
+        min_valid_count: int = 4,
+    ) -> None:
+        super().__init__()
+        self.n_tasks = int(n_tasks)
+        self.primary_floor = float(primary_floor)
+        self.beta_loss = float(beta_loss)
+        self.beta_delta = float(beta_delta)
+        self.lr_xi = float(lr_xi)
+        self.gamma_xi = float(gamma_xi)
+        self.min_valid_count = float(min_valid_count)
+
+        self.register_buffer("ema_loss", torch.ones(n_tasks, dtype=torch.float32))
+        self.register_buffer("ema_log_ratio", torch.zeros(n_tasks, dtype=torch.float32))
+        self.register_buffer("xi", torch.zeros(n_tasks, dtype=torch.float32))
+        self.register_buffer("initialized", torch.zeros(n_tasks, dtype=torch.bool))
+
+    def weights(self) -> torch.Tensor:
+        """Compute current task weights w (K,) satisfying w_0 >= primary_floor and sum(w) == 1."""
+        p = F.softmax(self.xi.float(), dim=-1)
+        w = (1.0 - self.primary_floor) * p
+        floor_vec = torch.zeros_like(w)
+        floor_vec[0] = self.primary_floor
+        return w + floor_vec
+
+    def forward(
+        self,
+        losses: Sequence[torch.Tensor] | torch.Tensor,
+        n_valid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Combine K non-negative scalar losses into a single scalar for ONE `.backward()` call.
+
+        Args:
+            losses: Sequence of K scalar tensors `[L0_rnla, L1_ndive_vtx, L2_cal_kin, L3_lcag_topo]`
+                or `(K,)` tensor.
+            n_valid: Optional `(K,)` valid sample counts per task; EMA/xi only updated where `>= 4`.
+        """
+        if isinstance(losses, torch.Tensor):
+            loss_vec = losses.float()
+        else:
+            loss_vec = torch.stack([l.float() for l in losses], dim=0)
+        dev = loss_vec.device
+        if n_valid is None:
+            valid_mask = torch.ones((self.n_tasks,), dtype=torch.bool, device=dev)
+        else:
+            valid_mask = n_valid.to(device=dev, dtype=torch.float32) >= self.min_valid_count
+
+        with torch.no_grad():
+            cur_det = loss_vec.detach().clamp_min(1e-4)
+            prev_ema = self.ema_loss.clone()
+            # Initialize on first valid step, then EMA update
+            new_ema = torch.where(
+                self.initialized,
+                self.beta_loss * prev_ema + (1.0 - self.beta_loss) * cur_det,
+                cur_det,
+            )
+            upd_ema = torch.where(valid_mask, new_ema, prev_ema)
+
+            # Log improvement rate delta_k = log(prev_ema / new_ema)
+            log_ratio = torch.log(prev_ema.clamp_min(1e-4) / upd_ema.clamp_min(1e-4)).clamp(-2.0, 2.0)
+            new_delta = self.beta_delta * self.ema_log_ratio + (1.0 - self.beta_delta) * log_ratio
+            upd_delta = torch.where(valid_mask & self.initialized, new_delta, self.ema_log_ratio)
+
+            # Online exponentiated-gradient update of xi (zero autograd overhead)
+            p = F.softmax(self.xi, dim=-1)
+            mean_d = (p * upd_delta).sum()
+            grad_xi = (1.0 - self.primary_floor) * p * (upd_delta - mean_d) + self.gamma_xi * self.xi
+            # Update xi only on tasks that had valid samples
+            new_xi = (self.xi - self.lr_xi * grad_xi).clamp(-4.0, 4.0)
+            self.xi.copy_(torch.where(valid_mask, new_xi, self.xi))
+            self.ema_loss.copy_(upd_ema)
+            self.ema_log_ratio.copy_(upd_delta)
+            self.initialized.copy_(self.initialized | valid_mask)
+
+        w = self.weights().detach()
+        scale = self.ema_loss.detach().clamp_min(1e-4)
+        active = valid_mask.float()
+        total_loss = ((w / scale) * loss_vec * active).sum()
+        return total_loss, {
+            "famo_weights": w,
+            "famo_ema_loss": self.ema_loss.detach(),
+            "famo_xi": self.xi.detach(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 2. Hybrid Muon (Moonlight RMS Scaling) + AdamW (LLRD=0.85)
+# ---------------------------------------------------------------------------
+
+MUON_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
+    "embed",
+    "stem",
+    "logits7",
+    "proc5",
+    "charm",
+    "pv_head",
+    "sv_head",
+    "tail_head",
+    "tail_delta",
+    "lora",
+    "sophon44",
+    "kink_head",
+    "energy_head",
+)
+
+
+def newton_schulz_orthogonalize_5(g: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+    """5-step quintic Newton-Schulz polar-factor orthogonalization (Jordan 2024; Moonlight 2025)."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.float()
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.transpose(-2, -1)
+    x = x / (x.norm() + eps)
+    for _ in range(int(steps)):
+        a_mat = x @ x.transpose(-2, -1)
+        b_mat = b * a_mat + c * (a_mat @ a_mat)
+        x = a * x + b_mat @ x
+    if transposed:
+        x = x.transpose(-2, -1)
+    return x
+
+
+def _infer_llrd_depth(name: str) -> int:
+    """Infer shallow->deep layer depth index for gentle LLRD=0.85."""
+    lower = name.lower()
+    if any(k in lower for k in ("head", "ple", "moe", "proj_logits", "proj_proc", "proj_charm", "tail_")):
+        return 0
+    if any(k in lower for k in ("topo", "lcag", "fastmtt", "fmpe")):
+        return 1
+    if any(k in lower for k in ("fusion", "uot", "surprise", "lupi")):
+        return 2
+    if any(k in lower for k in ("ndive", "triplet", "kalman", "ipt", "nexus", "hydra")):
+        return 3
+    return 4
+
+
+class HybridMuonAdamW(torch.optim.Optimizer):
+    """Unified Hybrid Muon (2D hidden matrices) + AdamW (1D/embeddings/heads/LoRA with LLRD=0.85).
+
+    Muon applies 5-step Newton-Schulz orthogonalization with Moonlight RMS-consistent scaling
+    `0.2 * sqrt(max(m, n))` aligning its LR (`2.0e-3`) directly to AdamW scale (`1.5e-3`).
+    Zero `.item()`/`.any()` host syncs inside `step()`.
+    """
+
+    def __init__(
+        self,
+        named_parameters: Iterable[tuple[str, nn.Parameter]],
+        *,
+        muon_lr: float = 2.0e-3,
+        muon_momentum: float = 0.95,
+        muon_ns_steps: int = 5,
+        muon_weight_decay: float = 3.0e-4,
+        adamw_lr: float = 1.5e-3,
+        adamw_betas: tuple[float, float] = (0.9, 0.98),
+        adamw_eps: float = 1e-8,
+        adamw_weight_decay: float = 2.0e-4,
+        llrd_decay: float = 0.85,
+        cal_desat_lr_mult: float = 0.25,
+        use_muon: bool = True,
+    ) -> None:
+        muon_params: list[nn.Parameter] = []
+        adamw_groups: dict[tuple[float, float], list[nn.Parameter]] = {}
+
+        for name, p in named_parameters:
+            if not p.requires_grad:
+                continue
+            lname = name.lower()
+            is_muon_cand = (
+                use_muon
+                and p.ndim == 2
+                and min(p.shape) >= 64
+                and not any(k in lname for k in MUON_EXCLUDED_SUBSTRINGS)
+            )
+            if is_muon_cand:
+                muon_params.append(p)
+            else:
+                depth = _infer_llrd_depth(name)
+                lr_mult = llrd_decay ** depth
+                if "desat" in lname or "dampe" in lname:
+                    lr_mult *= cal_desat_lr_mult
+                wd = 0.0 if (p.ndim < 2 or "norm" in lname or "bias" in lname) else adamw_weight_decay
+                key = (round(adamw_lr * lr_mult, 10), wd)
+                adamw_groups.setdefault(key, []).append(p)
+
+        param_groups: list[dict[str, Any]] = []
+        if muon_params:
+            param_groups.append(
+                {
+                    "params": muon_params,
+                    "group_type": "muon",
+                    "lr": float(muon_lr),
+                    "momentum": float(muon_momentum),
+                    "ns_steps": int(muon_ns_steps),
+                    "weight_decay": float(muon_weight_decay),
+                }
+            )
+        for (lr_val, wd_val), plist in adamw_groups.items():
+            param_groups.append(
+                {
+                    "params": plist,
+                    "group_type": "adamw",
+                    "lr": float(lr_val),
+                    "betas": adamw_betas,
+                    "eps": float(adamw_eps),
+                    "weight_decay": float(wd_val),
+                }
+            )
+
+        if not param_groups:
+            # Handle edge case of optimizer constructed on zero trainable params
+            param_groups.append({"params": [], "group_type": "adamw", "lr": float(adamw_lr), "betas": adamw_betas, "eps": float(adamw_eps), "weight_decay": 0.0})
+
+        super().__init__(param_groups, {})
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> torch.Tensor | None:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            gtype = group["group_type"]
+            lr = group["lr"]
+            wd = group["weight_decay"]
+
+            if gtype == "muon":
+                beta = group["momentum"]
+                ns_steps = group["ns_steps"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "momentum_buffer" not in st:
+                        st["momentum_buffer"] = torch.zeros_like(g)
+                    buf = st["momentum_buffer"]
+                    buf.mul_(beta).add_(g)
+                    # Nesterov lookahead + 5-step Newton-Schulz + Moonlight RMS scale 0.2 * sqrt(max(m, n))
+                    u = g + beta * buf
+                    orth = newton_schulz_orthogonalize_5(u, steps=ns_steps).to(p.dtype)
+                    rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(orth, alpha=-lr * rms_scale)
+            else:
+                beta1, beta2 = group["betas"]
+                eps = group["eps"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "step" not in st:
+                        st["step"] = 0
+                        st["exp_avg"] = torch.zeros_like(p)
+                        st["exp_avg_sq"] = torch.zeros_like(p)
+                    st["step"] += 1
+                    t = st["step"]
+                    m = st["exp_avg"]
+                    v = st["exp_avg_sq"]
+                    m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+                    v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    bc1 = 1.0 - beta1 ** t
+                    bc2 = 1.0 - beta2 ** t
+                    step_size = lr / bc1
+                    denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.addcdiv_(m, denom, value=-step_size)
+        return loss
+
+
+# ---------------------------------------------------------------------------
+# 3. Warmup-Stable-Decay (WSD) Scheduler & Late-Stage Physics-SAM
+# ---------------------------------------------------------------------------
+
+
+class WSDScheduler:
+    """Warmup-Stable-Decay learning rate scheduler supporting resumable stable-ckpt branching."""
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        *,
+        total_steps: int,
+        warmup_frac: float = 0.05,
+        stable_frac: float = 0.75,
+        min_lr_ratio: float = 0.02,
+        decay_shape: str = "cosine_to_0p02",
+    ) -> None:
+        self.optimizer = optimizer
+        self.total_steps = max(1, int(total_steps))
+        self.warmup_steps = max(1, int(round(self.total_steps * float(warmup_frac))))
+        self.decay_start_step = int(round(self.total_steps * float(warmup_frac + stable_frac)))
+        self.min_lr_ratio = float(min_lr_ratio)
+        self.decay_shape = decay_shape
+        self.base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
+        self.last_step = 0
+
+    def lr_multiplier(self, step: int) -> float:
+        if step < self.warmup_steps:
+            return max(1e-3, float(step + 1) / float(self.warmup_steps))
+        if step < self.decay_start_step:
+            return 1.0
+        decay_len = max(1, self.total_steps - self.decay_start_step)
+        prog = min(1.0, max(0.0, float(step - self.decay_start_step) / float(decay_len)))
+        if self.decay_shape == "sqrt":
+            mult = 1.0 - math.sqrt(prog) * (1.0 - self.min_lr_ratio)
+        else:
+            mult = self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (1.0 + math.cos(math.pi * prog))
+        return max(self.min_lr_ratio, mult)
+
+    def step(self, step_idx: int | None = None) -> float:
+        s = self.last_step if step_idx is None else int(step_idx)
+        mult = self.lr_multiplier(s)
+        for base_lr, group in zip(self.base_lrs, self.optimizer.param_groups):
+            group["lr"] = base_lr * mult
+        self.last_step = s + 1
+        return mult
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "total_steps": self.total_steps,
+            "warmup_steps": self.warmup_steps,
+            "decay_start_step": self.decay_start_step,
+            "min_lr_ratio": self.min_lr_ratio,
+            "decay_shape": self.decay_shape,
+            "base_lrs": list(self.base_lrs),
+            "last_step": self.last_step,
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self.total_steps = int(state["total_steps"])
+        self.warmup_steps = int(state["warmup_steps"])
+        self.decay_start_step = int(state["decay_start_step"])
+        self.min_lr_ratio = float(state["min_lr_ratio"])
+        self.decay_shape = str(state["decay_shape"])
+        self.base_lrs = [float(x) for x in state["base_lrs"]]
+        self.last_step = int(state["last_step"])
+
+
+class PhysicsSAM:
+    """Late-stage sharpness-aware perturbation wrapper (`sam_start_frac=0.85`, `rho=0.05`).
+
+    Zero `.item()` host synchronizations during perturbation.
+    """
+
+    def __init__(self, optimizer: torch.optim.Optimizer, *, rho: float = 0.05, eps: float = 1e-12) -> None:
+        self.optimizer = optimizer
+        self.rho = float(rho)
+        self.eps = float(eps)
+        self._saved_eps: dict[int, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def first_step(self) -> None:
+        norms = [
+            p.grad.detach().float().norm(p=2)
+            for g in self.optimizer.param_groups
+            for p in g["params"]
+            if p.grad is not None
+        ]
+        if not norms:
+            return
+        total_norm = torch.stack(norms).norm(p=2)
+        # Zero-sync non-finite guard: if FP16 GradScaler step 1 overflowed, apply 0 perturbation
+        # (never corrupt weights with NaN/Inf; also guard elementwise since 0.0 * inf == nan!).
+        scale = torch.where(
+            torch.isfinite(total_norm),
+            self.rho / (total_norm + self.eps),
+            torch.zeros_like(total_norm),
+        )
+        self._saved_eps.clear()
+        for g in self.optimizer.param_groups:
+            for p in g["params"]:
+                if p.grad is None:
+                    continue
+                g_det = p.grad.detach()
+                e_w = torch.where(
+                    torch.isfinite(g_det),
+                    g_det * scale.to(p.dtype),
+                    torch.zeros_like(p),
+                )
+                p.add_(e_w)
+                self._saved_eps[id(p)] = e_w
+
+    @torch.no_grad()
+    def restore_weights(self) -> None:
+        """Restore unperturbed weights `w = (w + e_w) - e_w` without calling `optimizer.step()`."""
+        for g in self.optimizer.param_groups:
+            for p in g["params"]:
+                e_w = self._saved_eps.get(id(p))
+                if e_w is not None:
+                    p.sub_(e_w)
+        self._saved_eps.clear()
+
+    @torch.no_grad()
+    def second_step(self) -> None:
+        self.restore_weights()
+        self.optimizer.step()
+
+
+# ---------------------------------------------------------------------------
+# 4. Pretraining & Geometry Regularization Losses (Phase-0C & Phase-1)
+# ---------------------------------------------------------------------------
+
+
+class DINOv3GramAnchorLoss(nn.Module):
+    """DINOv3 second-order local Gram relation anchor (applied ONLY to pre-fusion local tokens)."""
+
+    def forward(
+        self,
+        feat_student: torch.Tensor,
+        feat_teacher: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Args:
+            feat_student: (B, N, D) current fine-tuned local tokens (`F_si` or `st_h`).
+            feat_teacher: (B, N, D) frozen Phase-0C teacher local tokens.
+            token_mask: Optional (B, N) bool valid mask.
+        """
+        dev = feat_student.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            fs = F.normalize(feat_student.float(), dim=-1, eps=1e-6)
+            ft = F.normalize(feat_teacher.detach().float(), dim=-1, eps=1e-6)
+            gs = torch.matmul(fs, fs.transpose(1, 2))
+            gt = torch.matmul(ft, ft.transpose(1, 2))
+            diff2 = (gs - gt).pow(2)
+            if token_mask is not None:
+                m = token_mask.float()
+                pm = m[:, :, None] * m[:, None, :]
+                return (diff2 * pm).sum() / pm.sum().clamp_min(1.0)
+            return diff2.mean()
+
+
+class RegimeSIGRegLoss(nn.Module):
+    """O(D) closed-form Epps-Pulley isotropic Gaussian regularizer computed independently per regime.
+
+    Evaluates exact analytical Gaussian-weighted characteristic function discrepancy along
+    K=64 random unit directions u_k in S^{D-1} for every regime r with B_r >= min_regime_batch.
+    Zero numerical quadrature, zero `.item()` / `.any()` host syncs.
+    """
+
+    def __init__(self, n_directions: int = 64, min_regime_batch: int = 8) -> None:
+        super().__init__()
+        self.n_directions = int(n_directions)
+        self.min_regime_batch = int(min_regime_batch)
+
+    def _epps_pulley_1d(self, proj: torch.Tensor, mask_f: torch.Tensor) -> torch.Tensor:
+        """Closed-form Epps-Pulley loss for masked batch projections `proj (B, K)`, `mask_f (B,)`."""
+        n_eff = mask_f.sum().clamp_min(1.0)
+        # Standardize masked samples to zero mean / unit variance? No: SIGReg drives the
+        # raw projected distribution directly toward N(0, 1) (both mean=0 and var=1)!
+        # Pairwise difference (B, B, K)
+        diff = proj[:, None, :] - proj[None, :, :]
+        pair_m = mask_f[:, None] * mask_f[None, :]  # (B, B)
+        t1 = (torch.exp(-0.5 * diff.pow(2)) * pair_m.unsqueeze(-1)).sum(dim=(0, 1)) / (n_eff * n_eff)
+        t2 = (torch.exp(-0.25 * proj.pow(2)) * mask_f.unsqueeze(-1)).sum(dim=0) * (2.0 / (math.sqrt(2.0) * n_eff))
+        t3 = 1.0 / math.sqrt(3.0)
+        return (t1 - t2 + t3).clamp_min(0.0).mean()
+
+    def forward(
+        self,
+        embeddings: torch.Tensor,
+        regime_obs_id: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dev = embeddings.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            z = embeddings.float()  # (B, D)
+            bsz, dim = z.shape
+            u = F.normalize(torch.randn((dim, self.n_directions), dtype=torch.float32, device=dev), dim=0, eps=1e-6)
+            proj = torch.matmul(z, u)  # (B, K)
+
+            if regime_obs_id is None:
+                m_all = torch.ones((bsz,), dtype=torch.float32, device=dev)
+                return self._epps_pulley_1d(proj, m_all)
+
+            reg = regime_obs_id.long().to(dev)
+            total = torch.zeros((), dtype=torch.float32, device=dev)
+            active_regimes = torch.zeros((), dtype=torch.float32, device=dev)
+            for r in range(4):
+                mr = (reg == r).float()
+                cnt = mr.sum()
+                use_r = (cnt >= float(self.min_regime_batch)).float()
+                ep_r = self._epps_pulley_1d(proj, mr)
+                total = total + use_r * ep_r
+                active_regimes = active_regimes + use_r
+            # Fallback to global batch when micro-batch has < min_regime_batch in every regime
+            global_ep = self._epps_pulley_1d(proj, torch.ones((bsz,), dtype=torch.float32, device=dev))
+            return torch.where(active_regimes > 0.5, total / active_regimes.clamp_min(1.0), global_ep)
+
+
+class TobitCensoredLoss(nn.Module):
+    """Exact Tobit right-censored Gaussian NLL for saturated calorimeter bars (PE >= 13,800)."""
+
+    def __init__(self, pe_sat_threshold: float = 13800.0, min_sigma: float = 0.05) -> None:
+        super().__init__()
+        self.pe_sat_threshold = float(pe_sat_threshold)
+        self.y_thr = math.log1p(self.pe_sat_threshold)
+        self.min_sigma = float(min_sigma)
+
+    def forward(
+        self,
+        mu_pred: torch.Tensor,
+        log_sigma_pred: torch.Tensor,
+        pe_sat_obs: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dev = mu_pred.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            mu = mu_pred.float()
+            sigma = (F.softplus(log_sigma_pred.float()) + self.min_sigma).clamp(self.min_sigma, 10.0)
+            pe = pe_sat_obs.float().clamp_min(0.0)
+            y = torch.log1p(pe)
+
+            is_censored = pe >= self.pe_sat_threshold
+            # Exact uncensored Gaussian NLL including +0.5*log(2*pi) normalization constant
+            nll_unc = 0.5 * ((y - mu) / sigma).pow(2) + torch.log(sigma) + 0.5 * math.log(2.0 * math.pi)
+            # Right-censored survival probability: 1 - Phi(z) = Phi(-z) -> -log_ndtr(-z)
+            z_thr = (self.y_thr - mu) / sigma
+            nll_cen = -torch.special.log_ndtr(-z_thr.clamp(-12.0, 12.0))
+
+            per = torch.where(is_censored, nll_cen, nll_unc)
+            if mask is not None:
+                m = mask.float()
+                return (per * m).sum() / m.sum().clamp_min(1.0)
+            return per.mean()
+
+
+class CrossPlaneSRDLoss(nn.Module):
+    """Zero-truth Cross-Plane Spatial Redundancy Denoising loss for Pinpoint-EDmamba."""
+
+    def forward(
+        self,
+        srd_plane_logits: torch.Tensor,
+        adj_plane_consensus: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Supervises blind-plane denoiser logits strictly against adjacent-plane consensus (0 truth!)."""
+        dev = srd_plane_logits.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            logits = srd_plane_logits.float().reshape(-1)
+            tgt = adj_plane_consensus.detach().float().clamp(0.0, 1.0).reshape(-1)
+            per = F.binary_cross_entropy_with_logits(logits, tgt, reduction="none")
+            if valid_mask is not None:
+                m = valid_mask.float().reshape(-1)
+                return (per * m).sum() / m.sum().clamp_min(1.0)
+            return per.mean()
+
+
+class PermInvariantMDNLoss(nn.Module):
+    """Exact permutation-invariant K<=3 2D Gaussian MDN NLL for SmartPixStampNet sub-pixel splitting."""
+
+    def __init__(self, max_components: int = 3, eps_var: float = 1e-8) -> None:
+        super().__init__()
+        self.max_components = int(max_components)
+        self.eps_var = float(eps_var)
+        self._perms = list(itertools.permutations(range(self.max_components)))
+
+    def forward(
+        self,
+        pred_mu_mm: torch.Tensor,
+        pred_cov_mm2: torch.Tensor,
+        pred_mult_logits: torch.Tensor,
+        tgt_mu_mm: torch.Tensor,
+        tgt_valid_mask: torch.Tensor,
+        tgt_mult_label: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Args:
+            pred_mu_mm: (N, 3, 2) predicted daughter sub-hit positions [mm].
+            pred_cov_mm2: (N, 3, 2, 2) predicted SPD 2x2 covariances [mm^2].
+            pred_mult_logits: (N, 4) predicted multiplicity logits P(K=0,1,2,>=3).
+            tgt_mu_mm: (N, 3, 2) target daughter sub-hit positions [mm].
+            tgt_valid_mask: (N, 3) bool indicating active target daughters.
+            tgt_mult_label: Optional (N,) int64 multiplicity in {0, 1, 2, 3}.
+        """
+        dev = pred_mu_mm.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            mu = pred_mu_mm.to(torch.float64)
+            cov = pred_cov_mm2.to(torch.float64)
+            tgt = tgt_mu_mm.to(torch.float64)
+            vm = tgt_valid_mask.to(torch.float64)  # (N, 3)
+
+            # Analytical 2x2 inverse and log-determinant in FP64
+            c00 = cov[..., 0, 0].clamp_min(self.eps_var)
+            c11 = cov[..., 1, 1].clamp_min(self.eps_var)
+            c01 = cov[..., 0, 1]
+            det = (c00 * c11 - c01 * c01).clamp_min(self.eps_var ** 2)
+            inv00 = c11 / det
+            inv11 = c00 / det
+            inv01 = -c01 / det
+            log_det = torch.log(det)
+
+            perm_losses = []
+            for perm in self._perms:
+                idx = torch.tensor(perm, dtype=torch.long, device=dev)
+                mu_p = mu[:, idx, :]
+                dx = tgt[..., 0] - mu_p[..., 0]
+                dy = tgt[..., 1] - mu_p[..., 1]
+                maha = (
+                    dx * dx * inv00[:, idx]
+                    + 2.0 * dx * dy * inv01[:, idx]
+                    + dy * dy * inv11[:, idx]
+                ).clamp_min(0.0)
+                nll_k = 0.5 * (maha + log_det[:, idx] + 2.0 * math.log(2.0 * math.pi))
+                perm_losses.append((nll_k * vm).sum(dim=-1))
+
+            min_nll = torch.stack(perm_losses, dim=-1).min(dim=-1).values
+            has_tgt = (vm.sum(dim=-1) > 0.5).to(torch.float64)
+            loss_pos = (min_nll * has_tgt).sum() / has_tgt.sum().clamp_min(1.0)
+
+            if tgt_mult_label is not None:
+                loss_mult = F.cross_entropy(pred_mult_logits.float(), tgt_mult_label.long().clamp(0, 3))
+            else:
+                k_lbl = vm.sum(dim=-1).long().clamp(0, 3)
+                loss_mult = F.cross_entropy(pred_mult_logits.float(), k_lbl)
+
+            return loss_pos.float() + loss_mult
+
+
+# ---------------------------------------------------------------------------
+# 5. Exact Theorem 3.1 Dynamic RN-LA Loss (Zero `.any()` / `.item()` Sync!)
+# ---------------------------------------------------------------------------
+
+
+class DynamicRNLALoss(nn.Module):
+    """Exact Theorem 3.1 piecewise Radon-Nikodym Logit-Adjusted Primary Loss.
+
+    Stage 1A (full 2.55M streaming): `rn_log_u7 == 0`, unit sample weights `1.0`.
+    Stage 1B (K=5 OOF cooldown): piecewise-exact `rn_log_u7_cool`, unit sample weights `1.0`.
+    Preserves exact Bayes-optimal physical posterior fixed point across both stages!
+    Strictly ZERO `.item()` / `.any()` host syncs.
+    """
+
+    def __init__(
+        self,
+        *,
+        marginal_4_weight: float = 0.50,
+        ratio_loss_weight: float = 0.15,
+        charm_loss_weight: float = 0.18,
+        charm_pos_weight: float = 3.0,
+    ) -> None:
+        super().__init__()
+        self.marginal_4_weight = float(marginal_4_weight)
+        self.ratio_loss_weight = float(ratio_loss_weight)
+        self.charm_loss_weight = float(charm_loss_weight)
+        self.charm_pos_weight = float(charm_pos_weight)
+
+    @staticmethod
+    def _menon_7_to_4_ce_zerosync(
+        logits7: torch.Tensor,
+        label_7: torch.Tensor,
+        label_4: torch.Tensor,
+        marginal_4_weight: float = 0.50,
+    ) -> torch.Tensor:
+        """Zero-sync 7-class + exact marginalized 4-class cross-entropy in FP32."""
+        lg = logits7.float()
+        y7 = label_7.long()
+        y4 = label_4.long().clamp(0, 3)
+
+        valid7 = (y7 >= 0) & (y7 < 7)
+        y7_safe = y7.clamp(0, 6)
+        ce7_per = F.cross_entropy(lg, y7_safe, reduction="none")
+
+        log_p7 = F.log_softmax(lg, dim=-1)
+        # Marginalize 7 classes -> 4 classes: [0:eCC, 1:mu(1,2), 2:tau(3,4,5), 3:NC(6)]
+        log_p4 = torch.stack(
+            [
+                log_p7[:, 0],
+                torch.logsumexp(log_p7[:, 1:3], dim=-1),
+                torch.logsumexp(log_p7[:, 3:6], dim=-1),
+                log_p7[:, 6],
+            ],
+            dim=-1,
+        )
+        ce4_per = F.nll_loss(log_p4, y4, reduction="none")
+        # For unresolved tau (y7 < 0, y4 == 2), use marginalized tau log-prob
+        per = torch.where(valid7, ce7_per, ce4_per)
+        return per.mean() + marginal_4_weight * ce4_per.mean()
+
+    @staticmethod
+    def _symmetric_focus_process_ratio_zerosync(
+        proc5_logits: torch.Tensor,
+        pid6: torch.Tensor,
+        s_tau_detach: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-sync balanced 5-background symmetric focus binary ratio loss (pid6: 0=tau, 1..5=bg_c).
+
+        Uses separate normalized signal and background softplus denominators so the stationary point
+        is exact `log(p(x | tau) / p(x | bg_c))` with ZERO class-prior imbalance bias!
+        """
+        lg5 = proc5_logits.float()  # (B, 5)
+        is_sig = (pid6 == 0).float()  # (B,)
+        focus = torch.sigmoid(s_tau_detach.float()) + 0.15  # (B,)
+        w_sig = is_sig * focus
+        sig_denom = w_sig.sum().clamp_min(1e-6)
+        has_sig = (is_sig.sum() > 0.5).float()
+
+        total = torch.zeros((), dtype=torch.float32, device=lg5.device)
+        active_c = torch.zeros((), dtype=torch.float32, device=lg5.device)
+        for c in range(5):
+            is_bg_c = (pid6 == (c + 1)).float()
+            w_bg = is_bg_c * focus
+            bg_denom = w_bg.sum().clamp_min(1e-6)
+            has_both_c = has_sig * (is_bg_c.sum() > 0.5).float()
+            l_sig_c = (F.softplus(-lg5[:, c]) * w_sig).sum() / sig_denom
+            l_bg_c = (F.softplus(lg5[:, c]) * w_bg).sum() / bg_denom
+            total = total + has_both_c * 0.5 * (l_sig_c + l_bg_c)
+            active_c = active_c + has_both_c
+        return total / active_c.clamp_min(1.0)
+
+    def forward(
+        self,
+        out: Mapping[str, torch.Tensor],
+        train_meta: Mapping[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute exact RN-LA primary loss.
+
+        Note: `rn_log_u7` and all truth labels (`label_4`, `label_7`, `bg_proc_id`, `charm_flag`)
+        are passed exclusively in `train_meta` (NEVER inside `Gen6ObservableBatch`!).
+        """
+        logits7 = out["logits7"].float()
+        dev = logits7.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            y4_src = train_meta["label_4"] if "label_4" in train_meta else train_meta["y4"]
+            y4 = y4_src.long().to(dev)
+            y7 = train_meta["label_7"].long().to(dev) if "label_7" in train_meta else torch.where(
+                y4 == 0,
+                torch.zeros_like(y4),
+                torch.where(y4 == 1, torch.ones_like(y4), torch.where(y4 == 2, torch.full_like(y4, 3), torch.full_like(y4, 6))),
+            )
+            rn_log_u7 = (
+                train_meta["rn_log_u7"].float().to(dev)
+                if "rn_log_u7" in train_meta
+                else torch.zeros_like(logits7)
+            )
+            logits7_train = logits7 + rn_log_u7
+            l_ce = self._menon_7_to_4_ce_zerosync(logits7_train, y7, y4, self.marginal_4_weight)
+
+            # Symmetric focus 5-process ratio loss with exact delta_tau_bg shift
+            bg_pid = (
+                train_meta["bg_proc_id"].long().to(dev)
+                if "bg_proc_id" in train_meta
+                else torch.where(y4 == 3, torch.full_like(y4, 4), y4.clamp(0, 3))
+            )
+            pid6 = torch.where(y4 == 2, torch.zeros_like(y4), (bg_pid + 1).clamp(1, 5))
+            delta_tau_bg = rn_log_u7[:, 3] - rn_log_u7[:, 0]
+            proc5_train = out["proc5_logits"].float() + delta_tau_bg.unsqueeze(-1)
+            l_ratio = self._symmetric_focus_process_ratio_zerosync(proc5_train, pid6, out["s_tau"].detach())
+
+            # Charm auxiliary BCE masked to Front30_obs | (y4 != 2) (zero-bias per Theorem 3.1)
+            ch = (
+                train_meta["charm_flag"].float().to(dev)
+                if "charm_flag" in train_meta
+                else torch.zeros_like(y4, dtype=torch.float32)
+            )
+            if "has_front30_obs" in train_meta:
+                has_f30 = train_meta["has_front30_obs"].bool().to(dev)
+            elif "o_route" in out:
+                has_f30 = out["o_route"][:, 0].to(dev) > 0.5
+            else:
+                has_f30 = torch.zeros_like(y4, dtype=torch.bool)
+            charm_m = (has_f30 | (y4 != 2)).float()
+            pos_w = torch.tensor(self.charm_pos_weight, dtype=torch.float32, device=dev)
+            l_charm_per = F.binary_cross_entropy_with_logits(
+                out["charm_logit"].float(), ch, pos_weight=pos_w, reduction="none"
+            )
+            l_charm = (l_charm_per * charm_m).sum() / charm_m.sum().clamp_min(1.0)
+
+            total = l_ce + self.ratio_loss_weight * l_ratio + self.charm_loss_weight * l_charm
+            return total, {
+                "rnla_ce": l_ce.detach(),
+                "rnla_ratio": l_ratio.detach(),
+                "rnla_charm": l_charm.detach(),
+            }
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase-2 Tail Losses: HT SOPA-pAUC, Martingale Tail Guard & Unbinned INFERNO-v2
+# ---------------------------------------------------------------------------
+
+
+class HTSOPAPAUCLoss(nn.Module):
+    """Horvitz-Thompson Dual-Band SOPA-pAUC Loss (beta in {0.001, 0.01}, weights (0.55, 0.45)).
+
+    Uses an exact overflow-free log-domain formulation (`logsumexp` + log-space linear EMA
+    `log_v_curr = (1 - gamma_s) * log_v_prev + gamma_s * log_u_batch` with `gamma_s = 0.20`),
+    NEVER clamping `pair_loss / lam` before `logsumexp` and maintaining constant live gradient
+    weight `gamma_s` (zero FP32 underflow freeze even after extreme hard-negative batches!).
+    CRITICAL GATE-A CONTRACT: `pos_idx` is read EXCLUSIVELY from `train_meta["pos_idx"]`,
+    NEVER from `Gen6ObservableBatch`! Zero `.item()`/`.any()` syncs.
+    """
+
+    def __init__(
+        self,
+        n_pos_max: int = 262144,
+        *,
+        betas: tuple[float, float] = (0.001, 0.01),
+        band_weights: tuple[float, float] = (0.55, 0.45),
+        gamma_s: float = 0.20,
+        margin: float = 1.0,
+        tau_dro: float = 10.0,
+    ) -> None:
+        super().__init__()
+        self.n_pos_max = int(n_pos_max)
+        self.betas = betas
+        self.band_weights = band_weights
+        self.gamma_s = float(gamma_s)
+        self.margin = float(margin)
+        self.tau_dro = float(tau_dro)
+        # Log-domain per-positive running state log(v_pos), initialized to log(1.0) == 0.0
+        self.register_buffer("log_v_pos_state", torch.zeros((self.n_pos_max, 2), dtype=torch.float32))
+
+    @property
+    def v_pos_state(self) -> torch.Tensor:
+        return torch.exp(self.log_v_pos_state.clamp(-30.0, 30.0))
+
+    def forward(
+        self,
+        scores: torch.Tensor,
+        train_meta: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Args:
+            scores: (B,) float32 continuous tail score `s_np`.
+            train_meta: Training-only metadata dict containing `label_4` (or `is_tau`),
+                `pos_idx (B,)` int64, and optional `ht_weight (B,)` float32.
+        """
+        dev = scores.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            s = scores.float()
+            if "is_tau" in train_meta:
+                is_pos = train_meta["is_tau"].bool().to(dev)
+            elif "label_4" in train_meta:
+                is_pos = train_meta["label_4"].long().to(dev) == 2
+            else:
+                is_pos = train_meta["y4"].long().to(dev) == 2
+            w_ht = (
+                train_meta["ht_weight"].float().to(dev).clamp_min(1e-4)
+                if "ht_weight" in train_meta
+                else torch.ones_like(s)
+            )
+            pos_idx = (
+                train_meta["pos_idx"].long().to(dev).clamp(0, self.n_pos_max - 1)
+                if "pos_idx" in train_meta
+                else torch.arange(s.shape[0], dtype=torch.long, device=dev).clamp(0, self.n_pos_max - 1)
+            )
+
+            pos_m = is_pos.float()  # (B,)
+            neg_m = (~is_pos).float()  # (B,)
+            w_pos = pos_m * w_ht
+            w_neg = neg_m * w_ht
+            w_neg_sum = w_neg.sum().clamp_min(1e-6)
+            w_pos_sum = w_pos.sum().clamp_min(1e-6)
+            has_both = ((pos_m.sum() > 0.5) & (neg_m.sum() > 0.5)).float()
+
+            # Pairwise squared-hinge margin loss l(s_i - s_j) for all (i, j)
+            diff = s[:, None] - s[None, :]  # (B, B)
+            pair_loss = F.relu(self.margin - diff).pow(2)  # (B, B)
+
+            # Log HT-normalized negative weights; masked positive columns get -1e9 (zero weight in logsumexp)
+            log_w_neg = torch.where(
+                ~is_pos,
+                torch.log((w_ht / w_neg_sum).clamp_min(1e-30)),
+                torch.full_like(s, -1e9),
+            )
+
+            total = torch.zeros((), dtype=torch.float32, device=dev)
+            for b_idx, (beta, alpha_b) in enumerate(zip(self.betas, self.band_weights)):
+                lam = max(self.tau_dro * beta, 1e-2)
+                # Exact overflow-free log-domain negative risk (NEVER clamps pair_loss / lam!)
+                log_u_batch = torch.logsumexp(pair_loss / lam + log_w_neg[None, :], dim=1)  # (B,)
+
+                log_v_prev = self.log_v_pos_state[pos_idx, b_idx].detach()
+                # Log-space linear EMA: constant live gradient weight gamma_s, zero FP32 underflow freeze!
+                log_v_curr = (1.0 - self.gamma_s) * log_v_prev + self.gamma_s * log_u_batch
+
+                with torch.no_grad():
+                    log_v_upd = torch.where(
+                        is_pos & (has_both > 0.5),
+                        log_v_curr.detach().clamp(-30.0, 1e4),
+                        log_v_prev,
+                    )
+                    self.log_v_pos_state.index_copy_(
+                        0,
+                        pos_idx,
+                        torch.where(
+                            torch.arange(2, device=dev)[None, :] == b_idx,
+                            log_v_upd[:, None].expand(-1, 2),
+                            self.log_v_pos_state[pos_idx],
+                        ),
+                    )
+
+                band_loss = (w_pos * lam * log_v_curr).sum() / w_pos_sum
+                total = total + float(alpha_b) * band_loss
+
+            return total * has_both
+
+
+# Exact 4-regime 2t HL-LHC physical yields (`mc8588_exact`):
+# Regimes: [0: Front30_obs, 1: Interm150_obs, 2: ScintOnly_obs, 3: InBore-Muon_obs]
+# Signal sums to 40.0; 5 backgrounds [eCC_light, eCC_charm, muCC_light, muCC_charm, NC] sum to 13,300.0
+# Distinct flavour compositions per regime (InBore is ~95% muCC; NEVER identical across regimes!).
+MC8588_EXACT_SIG_2T: tuple[float, ...] = (1.42, 0.04, 30.28, 8.26)  # sum = 40.00
+MC8588_EXACT_BG_2T: tuple[tuple[float, ...], ...] = (
+    (73.2, 5.1, 241.0, 17.5, 113.2),      # Front30_obs (450.0)
+    (1.8, 0.13, 6.2, 0.45, 2.92),          # Interm150_obs (11.5)
+    (1612.0, 108.5, 4985.0, 345.0, 2608.0),# ScintOnly_obs (9658.5)
+    (79.5, 6.4, 2810.0, 219.1, 65.0),      # InBore-Muon_obs (3180.0, ~95% muCC!)
+)  # grand total = 13,300.00
+MC8588_DEFAULT_LOG_PRIOR_TAU_BG: float = math.log(40.0 / 13300.0)
+MC8588_LOG_PRIOR_BY_REGIME: tuple[float, ...] = tuple(
+    math.log(s / sum(b)) for s, b in zip(MC8588_EXACT_SIG_2T, MC8588_EXACT_BG_2T)
+)
+
+
+def build_pinpoint_rate_nuisance_matrix(
+    is_sig: torch.Tensor,
+    bg_proc_id: torch.Tensor,
+    *,
+    charm_sigma: float = 0.30,
+    nc_sigma: float = 0.30,
+    flux_sigma: float = 0.10,
+) -> torch.Tensor:
+    """Construct explicit `(B, 3)` physical background rate-nuisance `d(log w)/d(nu)` matrix.
+
+    Columns (NEVER conflated onto detector shape nuisances!):
+      0: `charm_norm` (+30% on eCC_charm `bg_proc_id==1` and muCC_charm `bg_proc_id==3`)
+      1: `nc_norm`    (+30% on NC `bg_proc_id==4`)
+      2: `flux_ratio` (+10% on all background processes)
+    """
+    is_bg = (~is_sig.bool()).to(torch.float64)
+    bpid = bg_proc_id.long().clamp(0, 4)
+    is_charm = ((bpid == 1) | (bpid == 3)).to(torch.float64) * is_bg
+    is_nc = (bpid == 4).to(torch.float64) * is_bg
+    return torch.stack(
+        [
+            float(charm_sigma) * is_charm,
+            float(nc_sigma) * is_nc,
+            float(flux_sigma) * is_bg,
+        ],
+        dim=-1,
+    )
+
+
+class MartingaleTailGuard(nn.Module):
+    """Martingale first-moment & right-tail exponential second-moment guard across 5 bg processes.
+
+    Converts posterior log-odds `s_np` to true likelihood ratios `exp(g_tilde - log_prior_tau_bg)`
+    (defaulting to exact `mc8588_exact` per-regime `log(S_r / B_r)` or `log(40 / 13300) = -5.8066`)
+    and penalizes `(E_bg[L] - 1)^2 + eta_tail * E_bg[ReLU(g_ratio - g_cap)^2 * exp(g_ratio / 2)]`.
+    Zero `.item()`/`.any()` syncs.
+    """
+
+    def __init__(
+        self,
+        *,
+        g_cap: float = 4.8,
+        eta_tail: float = 0.25,
+        g_min: float = -8.0,
+        g_max: float = 6.0,
+        default_log_prior_tau_bg: float = MC8588_DEFAULT_LOG_PRIOR_TAU_BG,
+    ) -> None:
+        super().__init__()
+        self.g_cap = float(g_cap)
+        self.eta_tail = float(eta_tail)
+        self.g_min = float(g_min)
+        self.g_max = float(g_max)
+        self.default_log_prior_tau_bg = float(default_log_prior_tau_bg)
+        self.register_buffer(
+            "log_prior_by_regime",
+            torch.tensor(MC8588_LOG_PRIOR_BY_REGIME, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def forward(
+        self,
+        scores: torch.Tensor,
+        train_meta: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        dev = scores.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            g = scores.float()
+            # Convert posterior log-odds s_np to true log likelihood ratio g_llr = s_np - log_prior
+            if "log_prior_tau_bg" in train_meta:
+                prior_shift = train_meta["log_prior_tau_bg"].float().to(dev)
+            elif "regime_obs_id" in train_meta:
+                reg = train_meta["regime_obs_id"].long().to(dev).clamp(0, 3)
+                prior_shift = self.log_prior_by_regime.to(dev)[reg]
+            else:
+                prior_shift = torch.full_like(g, self.default_log_prior_tau_bg)
+
+            g_llr = g - prior_shift
+            # Smooth clipping into [g_min, g_max]
+            mid = 0.5 * (self.g_min + self.g_max)
+            half = 0.5 * (self.g_max - self.g_min)
+            g_ratio = mid + half * torch.tanh((g_llr - mid) / half)
+
+            y4_src = train_meta["label_4"] if "label_4" in train_meta else train_meta["y4"]
+            y4 = y4_src.long().to(dev)
+            bg_pid = (
+                train_meta["bg_proc_id"].long().to(dev)
+                if "bg_proc_id" in train_meta
+                else torch.where(y4 == 3, torch.full_like(y4, 4), y4.clamp(0, 3))
+            )
+            is_bg = (y4 != 2).float()
+            w_ht = (
+                train_meta["ht_weight"].float().to(dev).clamp_min(1e-4)
+                if "ht_weight" in train_meta
+                else torch.ones_like(g)
+            )
+
+            exp_g = torch.exp(g_ratio)
+            tail_excess = F.relu(g_ratio - self.g_cap).pow(2) * torch.exp(0.5 * g_ratio.clamp_max(self.g_max))
+
+            total = torch.zeros((), dtype=torch.float32, device=dev)
+            active_c = torch.zeros((), dtype=torch.float32, device=dev)
+            for c in range(5):
+                mc = is_bg * (bg_pid == c).float()
+                wc = mc * w_ht
+                w_sum = wc.sum()
+                has_c = (mc.sum() > 0.5).float()
+                mean_r = (wc * exp_g).sum() / w_sum.clamp_min(1e-6)
+                mean_tail = (wc * tail_excess).sum() / w_sum.clamp_min(1e-6)
+                total = total + has_c * ((mean_r - 1.0).pow(2) + self.eta_tail * mean_tail)
+                active_c = active_c + has_c
+            return total / active_c.clamp_min(1.0)
+
+
+# Alias matching roadmap/gen6/07 §3.1
+MartingaleTailGuardLoss = MartingaleTailGuard
+
+
+def telescoping_soft_quantile_kernel_fp64(
+    scores: torch.Tensor,
+    interior_edges: torch.Tensor,
+    *,
+    bandwidth_scale: float = 0.65,
+    min_bandwidth: float = 1e-3,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Monotone quantile-warped equal-spaced telescoping soft-quantile kernels K_b(s) & K'_b(s) in FP64.
+
+    Maps raw score `s` through a strictly increasing continuous piecewise-linear quantile warp
+    `u(s)` such that every interior boundary `tau_b` maps to the equal-spaced knot `u(tau_b) = b`
+    (`b = 1 .. B_r - 1`) with positive bin slopes `c_k = 1 / max(tau_{k+1} - tau_k, min_bandwidth)`.
+    Evaluating the telescoping sigmoids in `u`-space with uniform bandwidth `Delta_u = bandwidth_scale`:
+      S_b(s) = sigmoid((u(s) - b) / Delta_u)  for b = 1 .. B_r - 1
+      S_0(s) = 1.0,  S_{B_r}(s) = 0.0
+      K_b(s) = S_b(s) - S_{b+1}(s)  for b = 0 .. B_r - 1
+
+    Simultaneously guarantees on ANY non-uniform edge spacing (`roadmap/gen6/07` §3.1):
+      1. Exact algebraic telescoping: `sum_{b=0}^{B_r-1} K_b(s_i) == 1.0` to FP64 precision (~1e-16).
+      2. Strict positivity everywhere: `K_b(s_i) > 0` for all `s_i` and all `b` (constant `Delta_u`).
+      3. Exact chain-rule derivative: `K'_b(s) = (dK_b / du) * (du / ds)` summing to `0.0`.
+
+    Args:
+        scores: `(N,)` tensor of 1D continuous scores.
+        interior_edges: `(B_r - 1,)` strictly increasing interior bin boundaries.
+
+    Returns:
+        K: `(N, B_r)` float64 strictly positive soft-quantile bin weights summing identically to 1.0.
+        K_prime: `(N, B_r)` float64 exact analytic derivative dK_b / ds summing identically to 0.0.
+    """
+    dev = scores.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        s = scores.to(torch.float64)
+        edges = interior_edges.to(device=dev, dtype=torch.float64)
+        n_edges = int(edges.shape[0])
+        if n_edges == 0:
+            ones = torch.ones((s.shape[0], 1), dtype=torch.float64, device=dev)
+            zeros = torch.zeros((s.shape[0], 1), dtype=torch.float64, device=dev)
+            return ones, zeros
+
+        delta_u = max(float(bandwidth_scale), min_bandwidth)
+        if n_edges == 1:
+            slope = torch.tensor(1.0, dtype=torch.float64, device=dev)
+            u = 1.0 + (s - edges[0]) * slope
+            du_ds = torch.full_like(s, 1.0)
+        else:
+            gaps = (edges[1:] - edges[:-1]).clamp_min(min_bandwidth)  # (n_edges - 1,)
+            # Slopes c_k = 1 / gap_k for interior intervals [tau_k, tau_{k+1}];
+            # left exterior uses c_0 = 1 / gap_0, right exterior uses c_{-1} = 1 / gap_{-1}
+            inv_gaps = 1.0 / gaps  # (n_edges - 1,)
+            c0 = inv_gaps[0]
+            # Slope changes at interior knots tau_2 .. tau_{n_edges - 1} (indices 1 .. n_edges - 2)
+            # At tau_1: left slope == right slope == c0 (change = 0)
+            # At tau_{n_edges}: left slope == right slope == inv_gaps[-1] (change = 0)
+            if n_edges > 2:
+                delta_c = inv_gaps[1:] - inv_gaps[:-1]  # (n_edges - 2,)
+                knots = edges[1:-1]                     # (n_edges - 2,)
+                diff_k = s.unsqueeze(-1) - knots.unsqueeze(0)  # (N, n_edges - 2)
+                u = 1.0 + c0 * (s - edges[0]) + (F.relu(diff_k) * delta_c.unsqueeze(0)).sum(dim=-1)
+                step_k = torch.where(
+                    diff_k > 0.0,
+                    torch.ones_like(diff_k),
+                    torch.where(diff_k == 0.0, torch.full_like(diff_k, 0.5), torch.zeros_like(diff_k)),
+                )
+                du_ds = (c0 + (step_k * delta_c.unsqueeze(0)).sum(dim=-1)).clamp_min(1e-9)
+            else:
+                # n_edges == 2: single constant positive slope across all s
+                u = 1.0 + c0 * (s - edges[0])
+                du_ds = torch.full_like(s, c0)
+
+        u_knots = torch.arange(1, n_edges + 1, dtype=torch.float64, device=dev)  # (n_edges,)
+        z = (u.unsqueeze(-1) - u_knots.unsqueeze(0)) / delta_u  # (N, n_edges)
+        sig = torch.sigmoid(z)
+        dsig_ds = (sig * (1.0 - sig) / delta_u) * du_ds.unsqueeze(-1)
+
+        ones_col = torch.ones((s.shape[0], 1), dtype=torch.float64, device=dev)
+        zeros_col = torch.zeros((s.shape[0], 1), dtype=torch.float64, device=dev)
+        s_ext = torch.cat([ones_col, sig, zeros_col], dim=-1)        # (N, B_r + 1)
+        ds_ext = torch.cat([zeros_col, dsig_ds, zeros_col], dim=-1)  # (N, B_r + 1)
+
+        k_mat = s_ext[:, :-1] - s_ext[:, 1:]      # (N, B_r), strictly > 0 & telescoping sum == 1.0!
+        kp_mat = ds_ext[:, :-1] - ds_ext[:, 1:]   # (N, B_r), telescoping sum == 0.0!
+        return k_mat, kp_mat
+
+
+class UnbinnedProfileINFERNOv2Loss(nn.Module):
+    """Unbinned Profile Fisher INFERNO-v2 Loss locked strictly to IEEE-FP64 (`torch.float64`).
+
+    Implements roadmap/gen6/07 §3.1 item 3 verbatim:
+    - Exact 4-regime 2t HL-LHC yields (`mc8588_exact`: sum S_r = 40.0, sum B_{r,c} = 13,300.0).
+    - Boundary-indexed shared-bandwidth `Delta^{edge}_{r,b}` telescoping soft-quantile kernels
+      `K_b(s_i)` with `|sum_b K_b(s_i) - 1| < 1e-6` and exact continuity derivative `K'_b(s_i)`.
+    - Differentiable Fisher information matrix `I_batch_fp64 (1+P, 1+P)` in FP64 with Gaussian
+      unit prior `I_P` added ONLY to nuisance sub-block `[1:, 1:]` (NEVER to `[0, 0]`).
+    - Unbiased EMA-inverse stochastic gradient estimator eliminating Jensen inversion bias:
+        `inv_col0 = torch.linalg.solve(I_bar_fp64, e0_fp64)`
+        `loss_inferno = -(inv_col0 @ I_batch_fp64 @ inv_col0)`
+      Satisfying Schur complement inequality `z0_prof <= z0_stat + 1e-6`!
+    """
+
+    def __init__(
+        self,
+        n_nuis: int = 6,
+        *,
+        n_bins_per_regime: int = 8,
+        ema_beta: float = 0.05,
+        bandwidth_scale: float = 0.65,
+        mu_asimov: float = 1.0,
+        rate_syst_sigma: float = 0.10,
+    ) -> None:
+        super().__init__()
+        self.n_nuis = int(n_nuis)
+        self.n_bins_per_regime = int(n_bins_per_regime)
+        self.ema_beta = float(ema_beta)
+        self.bandwidth_scale = float(bandwidth_scale)
+        self.mu_asimov = float(mu_asimov)
+        self.rate_syst_sigma = float(rate_syst_sigma)
+
+        self.register_buffer("sig_2t_by_reg", torch.tensor(MC8588_EXACT_SIG_2T, dtype=torch.float64))
+        self.register_buffer("bg_2t_by_reg_proc", torch.tensor(MC8588_EXACT_BG_2T, dtype=torch.float64))
+        # Default quantile edges per regime (4, B_r - 1); dynamically updated from HTScoreBank / batch
+        init_edges = torch.linspace(-3.0, 3.0, max(1, n_bins_per_regime - 1), dtype=torch.float64)
+        self.register_buffer("regime_edges_fp64", init_edges.unsqueeze(0).repeat(4, 1))
+        # EMA Fisher matrix I_bar_fp64 (1+P, 1+P)
+        dim = 1 + self.n_nuis
+        self.register_buffer("i_bar_fp64", torch.eye(dim, dtype=torch.float64))
+        self.register_buffer("i_bar_initialized", torch.tensor(False, dtype=torch.bool))
+
+    @torch.no_grad()
+    def update_edges_from_scores(self, scores: torch.Tensor, regime_obs_id: torch.Tensor) -> None:
+        """Anchor interior soft-quantile boundaries per regime from score bank (zero GPU-CPU sync!)."""
+        dev = scores.device
+        s_f = scores.detach().to(torch.float64).reshape(-1)
+        reg = regime_obs_id.long().to(dev).reshape(-1)
+        n_edges = self.regime_edges_fp64.shape[1]
+        n_tot = int(s_f.shape[0])
+        if n_edges == 0 or n_tot == 0:
+            return
+        qs = torch.linspace(1.0 / (n_edges + 1), float(n_edges) / (n_edges + 1), n_edges, dtype=torch.float64, device=dev)
+        # Global fallback quantiles
+        g_edges = torch.quantile(s_f, qs)
+        min_gap = 0.05
+        for idx in range(1, n_edges):
+            g_edges[idx] = torch.maximum(g_edges[idx], g_edges[idx - 1] + min_gap)
+
+        min_cnt = max(25.0, float(n_edges + 2))
+        big_val = torch.tensor(1e12, dtype=torch.float64, device=dev)
+        for r in range(4):
+            mr = reg == r
+            cnt = mr.to(torch.float64).sum()
+            # Zero-sync masked quantile via sorting with +1e12 sentinel for non-regime entries
+            s_masked = torch.where(mr, s_f, big_val)
+            s_sorted, _ = torch.sort(s_masked)
+            pos = qs * (cnt - 1.0).clamp_min(0.0)
+            lo = pos.floor().long().clamp(0, n_tot - 1)
+            hi = pos.ceil().long().clamp(0, n_tot - 1)
+            frac = pos - lo.to(torch.float64)
+            r_edges = s_sorted[lo] * (1.0 - frac) + s_sorted[hi] * frac
+            for idx in range(1, n_edges):
+                r_edges[idx] = torch.maximum(r_edges[idx], r_edges[idx - 1] + min_gap)
+            use_r = cnt >= min_cnt
+            self.regime_edges_fp64[r].copy_(torch.where(use_r, r_edges, g_edges))
+
+    def compute_fisher_fp64(
+        self,
+        scores: torch.Tensor,
+        delta_g_nuis: torch.Tensor,
+        is_sig: torch.Tensor,
+        regime_obs_id: torch.Tensor,
+        *,
+        bg_proc_id: torch.Tensor | None = None,
+        ht_weight: torch.Tensor | None = None,
+        d_log_w_d_nu: torch.Tensor | None = None,
+        rate_nuis_d_log_w: torch.Tensor | None = None,
+        edges_override: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Assemble exact FP64 batch Fisher matrix `I_batch_fp64 (1+P, 1+P)` via soft-quantile kernels."""
+        dev = scores.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            s = scores.to(torch.float64)  # (B,)
+            dg = delta_g_nuis.to(torch.float64)  # (B, P_shape)
+            p_shape = dg.shape[1]
+            p_rate = int(rate_nuis_d_log_w.shape[1]) if rate_nuis_d_log_w is not None else 0
+            p_nuis = p_shape + p_rate
+            sig_m = is_sig.to(device=dev, dtype=torch.float64)
+            bg_m = 1.0 - sig_m
+            reg = regime_obs_id.long().to(dev).clamp(0, 3)
+            w_base = (
+                ht_weight.to(device=dev, dtype=torch.float64).clamp_min(1e-6)
+                if ht_weight is not None
+                else torch.ones_like(s)
+            )
+
+            edges_all = (
+                edges_override.to(device=dev, dtype=torch.float64)
+                if edges_override is not None
+                else self.regime_edges_fp64
+            )
+            j_list = []
+            n_bar_list = []
+
+            for r in range(4):
+                mr = (reg == r).to(torch.float64)
+                edges_r = edges_all[r] if edges_all.ndim == 2 else edges_all
+                k_mat, kp_mat = telescoping_soft_quantile_kernel_fp64(
+                    s, edges_r, bandwidth_scale=self.bandwidth_scale
+                )  # (B, B_r)
+
+                # Normalize physical 2t weights within regime r (exact mc8588_exact yields!)
+                w_sig_raw = mr * sig_m * w_base
+                sig_sum = w_sig_raw.sum()
+                has_sig_r = (sig_sum > 1e-12).to(torch.float64)
+                w_sig_phys = w_sig_raw * (self.sig_2t_by_reg[r] / sig_sum.clamp_min(1e-12)) * has_sig_r
+
+                if bg_proc_id is not None:
+                    bpid = bg_proc_id.long().to(dev).clamp(0, 4)
+                    w_bg_phys = torch.zeros_like(s)
+                    for c in range(5):
+                        w_rc = mr * bg_m * (bpid == c).to(torch.float64) * w_base
+                        rc_sum = w_rc.sum()
+                        has_rc = (rc_sum > 1e-12).to(torch.float64)
+                        w_bg_phys = w_bg_phys + w_rc * (self.bg_2t_by_reg_proc[r, c] / rc_sum.clamp_min(1e-12)) * has_rc
+                else:
+                    w_bg_raw = mr * bg_m * w_base
+                    bg_sum = w_bg_raw.sum()
+                    has_bg_r = (bg_sum > 1e-12).to(torch.float64)
+                    bg_tot_r = self.bg_2t_by_reg_proc[r].sum()
+                    w_bg_phys = w_bg_raw * (bg_tot_r / bg_sum.clamp_min(1e-12)) * has_bg_r
+
+                w_tot_phys = self.mu_asimov * w_sig_phys + w_bg_phys  # (B,)
+
+                # Soft yields per bin
+                s_bar = torch.einsum("i,ib->b", w_sig_phys, k_mat)  # (B_r,)
+                b_bar = torch.einsum("i,ib->b", w_bg_phys, k_mat)   # (B_r,)
+                n_bar = (self.mu_asimov * s_bar + b_bar).clamp_min(1e-6)  # (B_r,)
+
+                # Derivative wrt signal strength mu: J_{r, b, 0} = S_bar_{r, b}
+                j_mu = s_bar.unsqueeze(-1)  # (B_r, 1)
+
+                # Derivative wrt detector shape nuisances nu_k:
+                # J_{r, b, k} = sum_i w_i^phys K'_b(s_i) delta_k g(x_i)
+                j_shape = torch.einsum("i,ib,ik->bk", w_tot_phys, kp_mat, dg)  # (B_r, P_shape)
+                if d_log_w_d_nu is not None:
+                    dw = w_tot_phys.unsqueeze(-1) * d_log_w_d_nu.to(device=dev, dtype=torch.float64)
+                    j_rate_in = torch.einsum("ik,ib->bk", dw, k_mat)
+                    if j_rate_in.shape[-1] == p_shape:
+                        j_nu = j_shape + j_rate_in
+                    else:
+                        j_nu = torch.cat([j_shape, j_rate_in], dim=-1)
+                else:
+                    j_nu = j_shape
+
+                # Separate physical rate nuisances (charm_norm, nc_norm, flux_ratio) NEVER conflated onto shape cols!
+                if rate_nuis_d_log_w is not None:
+                    dw_r = w_tot_phys.unsqueeze(-1) * rate_nuis_d_log_w.to(device=dev, dtype=torch.float64)
+                    j_rate_sep = torch.einsum("ik,ib->bk", dw_r, k_mat)  # (B_r, P_rate)
+                    j_nu = torch.cat([j_nu, j_rate_sep], dim=-1)
+
+                j_r = torch.cat([j_mu, j_nu], dim=-1)  # (B_r, 1 + P_tot)
+                j_list.append(j_r)
+                n_bar_list.append(n_bar)
+
+            j_all = torch.stack(j_list, dim=0)         # (4, B_r, 1 + P_tot)
+            n_bar_all = torch.stack(n_bar_list, dim=0) # (4, B_r)
+            p_tot = j_all.shape[-1] - 1
+
+            # Exact FP64 Fisher information matrix I_batch = sum_{r,b} (J_{r,b} J_{r,b}^T) / N_bar_{r,b}
+            inv_n = 1.0 / n_bar_all.clamp_min(1e-6)
+            i_batch = torch.einsum("rba,rb,rbc->ac", j_all, inv_n, j_all)
+            # Symmetrize explicitly
+            i_batch = 0.5 * (i_batch + i_batch.transpose(0, 1))
+            # Add Gaussian unit prior I_P STRICTLY to nuisance sub-block [1:, 1:] (NEVER to [0, 0]!)
+            prior = torch.zeros_like(i_batch)
+            if p_tot > 0:
+                prior[1:, 1:] = torch.eye(p_tot, dtype=torch.float64, device=dev)
+            i_batch = i_batch + prior
+            return i_batch, j_all, n_bar_all
+
+    def forward(
+        self,
+        scores: torch.Tensor,
+        delta_g_nuis: torch.Tensor,
+        train_meta: Mapping[str, torch.Tensor],
+        *,
+        update_ema: bool = True,
+        edges_override: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute unbiased EMA-inverse FP64 Profile INFERNO-v2 loss & diagnostics.
+
+        Returns:
+            loss_inferno: scalar float64/float32 tensor `-(inv_col0 @ I_batch_fp64 @ inv_col0)`
+                whose gradient matches `d/dphi [I^{-1}]_{0, 0}` without Jensen inversion bias.
+            diag: dict containing `i_batch_fp64`, `i_bar_fp64`, `z0_prof`, `z0_stat`, `inv_00`.
+        """
+        dev = scores.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            if "is_tau" in train_meta:
+                is_sig = train_meta["is_tau"].bool().to(dev)
+            elif "label_4" in train_meta:
+                is_sig = train_meta["label_4"].long().to(dev) == 2
+            else:
+                is_sig = train_meta["y4"].long().to(dev) == 2
+            reg = (
+                train_meta["regime_obs_id"].long().to(dev)
+                if "regime_obs_id" in train_meta
+                else torch.full((scores.shape[0],), 2, dtype=torch.long, device=dev)
+            )
+            bg_pid = train_meta.get("bg_proc_id")
+            ht_w = train_meta.get("ht_weight")
+            d_log_w = train_meta.get("d_log_w_d_nu")
+            rate_d_log_w = train_meta.get("rate_nuis_d_log_w")
+
+            i_batch, _, _ = self.compute_fisher_fp64(
+                scores,
+                delta_g_nuis,
+                is_sig,
+                reg,
+                bg_proc_id=bg_pid,
+                ht_weight=ht_w,
+                d_log_w_d_nu=d_log_w,
+                rate_nuis_d_log_w=rate_d_log_w,
+                edges_override=edges_override,
+            )
+
+            dim = i_batch.shape[0]
+            if self.i_bar_fp64.shape[0] != dim:
+                self.i_bar_fp64 = i_batch.detach().clone()
+                self.i_bar_initialized.fill_(True)
+            elif update_ema:
+                with torch.no_grad():
+                    new_bar = torch.where(
+                        self.i_bar_initialized,
+                        (1.0 - self.ema_beta) * self.i_bar_fp64 + self.ema_beta * i_batch.detach(),
+                        i_batch.detach(),
+                    )
+                    self.i_bar_fp64.copy_(new_bar)
+                    self.i_bar_initialized.fill_(True)
+
+            # Use current I_bar_fp64 (or I_batch.detach() if update_ema=False and uninitialized)
+            i_ref = self.i_bar_fp64.detach() if update_ema else i_batch.detach()
+            # Ensure invertible only if I_00 == 0 on an all-background micro-batch (zero damping when I_00 > 0!)
+            i_solve = i_ref.clone()
+            i_solve[0, 0] = torch.where(i_solve[0, 0] > 1e-12, i_solve[0, 0], torch.tensor(1e-6, dtype=torch.float64, device=dev))
+
+            e0 = torch.zeros((dim,), dtype=torch.float64, device=dev)
+            e0[0] = 1.0
+            inv_col0 = torch.linalg.solve(i_solve, e0).detach()  # (1 + P,) detached FP64
+
+            # Exact unbiased stochastic gradient of [I^{-1}]_{0, 0}:
+            # d/dphi [I^{-1}]_{0,0} = - [I_bar^{-1} (dI_batch / dphi) I_bar^{-1}]_{0,0}
+            loss_inferno_fp64 = -(inv_col0 @ i_batch @ inv_col0)
+
+            inv_00 = inv_col0[0].clamp_min(1e-12)
+            z0_prof = torch.rsqrt(inv_00)
+            z0_stat = torch.sqrt(i_solve[0, 0].clamp_min(1e-12))
+
+            return loss_inferno_fp64.float(), {
+                "i_batch_fp64": i_batch.detach(),
+                "i_bar_fp64": i_solve.detach(),
+                "z0_prof": z0_prof.detach(),
+                "z0_stat": z0_stat.detach(),
+                "inv_00": inv_00.detach(),
+            }

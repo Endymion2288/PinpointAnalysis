@@ -1,0 +1,74 @@
+# Flagship Pinpoint-Gen6-M Full-Pixel Configuration (Engine 0 + Engines I-III, ~21.5M)
+# Matches roadmap/gen6/07_implementation_ready_technical_design.md §2 & §3.2 verbatim.
+tier: medium_21m_fullpix
+d_si: 192
+d_cal: 192
+d_fuse: 384
+n_trk_slots: 64
+n_vtx_slots: 9
+n_cal_subclusters: 64
+n_spec_slots: 8
+n_particle_slots: 64
+
+# Mandatory Gen6-P0 clean physics guards
+enable_p0_clean_fixes: true
+pitch_x_mm: 0.020800
+pitch_y_mm: 0.022800
+ndive_sigma_reg_min_mm: 0.0025
+enforce_sct_smearing: true
+enable_renyi_time_cleanse: true
+dark_safe_mip_thr: 0.24
+
+# 14 orthogonal causal branches (16 config fields) — Flagship Gen6-M Full-Pixel
+fullpix_encoder_mode: foveapix_splitnet
+vertex_kink_mode: floorless_triplet_ndive2
+pixel_denoise_ssl_mode: edmamba_srd_pixjepa
+enable_diffsensor_fullpix_bridge: true
+pretrain_mode: superjepa_p0c
+cal_backbone: masked_stereo_nexus
+silicon_mode: ptv3_maskndive
+kalman_mode: brem_moliere_kalmannet
+fusion_mode: mcs_hgpf_uot
+enable_varsurprise_lupi: true
+decay_mode: topodecay_mipart
+decay_equiv: mipart
+enable_taushell_fmpe: false
+mtl_head_mode: observable_film_ple
+stage2_mode: spectral_hydralora_inferno2
+
+enable_torch_compile: true
+compile_mode: reduce-overhead
+dropout: 0.08
+
+optimizer:
+  type: hybrid_muon_adamw
+  muon_group:
+    # Apply Newton-Schulz orthogonalization ONLY to internal 2D hidden matrices
+    filter: "ndim == 2 and min(shape) >= 64 and not any(k in name for k in ('embed','stem','logits7','proc5','charm','pv_head','sv_head','tail_head','lora'))"
+    lr: 2.0e-3                # Moonlight RMS-consistent scale 0.2 * sqrt(max(m, n)) aligns LR to AdamW scale (~1.5e-3-3.0e-3)
+    momentum: 0.95
+    ns_steps: 5
+    weight_decay: 3.0e-4
+  adamw_group:
+    lr: 1.5e-3
+    betas: [0.9, 0.98]
+    weight_decay: 2.0e-4
+    llrd_decay: 0.85          # gentle LLRD (never 0.78 which starved S328 sensors)
+    cal_desat_lr_mult: 0.25   # warm-started DAMPEDesat co-adaptation
+  grad_clip_norm: 5.0
+
+schedule_wsd:
+  phase1a_stable:
+    dataset: "gen6_train_full_2p55m"   # w_HT == 1.0, rn_log_u7 == 0.0
+    epochs: 5                          # 12.74M exposures, Kish N_eff = 2.55M
+    warmup_frac: 0.05
+    lr_mode: "constant_after_warmup"
+    save_stable_ckpt: true             # reusable branch-off checkpoint
+  phase1b_cooldown:
+    dataset: "gen6_oof_800k_k5"        # 100% F30/Interm/tau + K=5 OOF Top-15% bg (0.0% overlap)
+    epochs: 4                          # 3.20M exposures with piecewise-exact rn_log_u7_cool
+    decay_shape: "cosine_to_0p02"
+    enable_late_physics_sam: true
+    sam_start_frac: 0.85               # last 15% cooldown steps only (+15% amortized cost)
+    sam_rho: 0.05
+    ema_weights_last_epochs: 2

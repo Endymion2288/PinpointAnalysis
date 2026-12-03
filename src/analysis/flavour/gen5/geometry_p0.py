@@ -56,14 +56,34 @@ PINPOINT_W_BACK_INDICES: tuple[int, ...] = (0, 2, 4, 6, 8, 10, 24, 38, 52, 66, 8
 S_FRONT: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
 S_INTER: tuple[int, ...] = (12, 19, 26, 33, 40, 47)
 
-# Material & radiation length constants
+# Material & radiation / nuclear interaction length constants (PDG / Geant4 G4_NIST)
 X0_W_MM = 3.504
 LAMBDA_I_W_MM = 99.46
 RM_W_MM = 9.30
 X0_AL_MM = 88.97
+LAMBDA_I_AL_MM = 397.2
 X0_SCINT_MM = 425.4
+LAMBDA_I_SCINT_MM = 770.3
 X0_SI_MM = 93.70
+LAMBDA_I_SI_MM = 465.4
 X0_AIR_MM = 303900.0
+LAMBDA_I_AIR_MM = 747700.0
+
+# Exact Pinpoint_G4 CMOS silicon hardware geometry (geom.mac:11-19, DetectorConstruction.cc:949-959)
+PITCH_X_MM = 0.020800               # Exact 20.8000 um X pitch (fixes +9.60 um det_w/nx edge drift)
+PITCH_Y_MM = 0.022800               # Exact 22.8000 um Y pitch (fixes +11.20 um det_h/ny edge drift)
+SILICON_THICKNESS_MM = 0.010        # 10.0 um G4_Si epitaxial layer (B = 0.0 T in target)
+PIXEL_NX = 12788                    # int(266.0 / 0.020800) with 9.60 um +X dead edge
+PIXEL_NY = 8596                     # int(196.0 / 0.022800) with 11.20 um +Y dead edge
+PIXEL_DET_WIDTH_MM = 266.0
+PIXEL_DET_HEIGHT_MM = 196.0
+PIXEL_DEAD_EDGE_X_UM = 9.60
+PIXEL_DEAD_EDGE_Y_UM = 11.20
+PIXEL_DIFFUSION_SIGMA_48A9E3D_UM = 3.0
+PIXEL_DARK_RATE_48A9E3D = 1e-5
+PIXEL_TOTAL_PER_LAYER = PIXEL_NX * PIXEL_NY
+PIXEL_TOTAL_ALL_15 = 15 * PIXEL_TOTAL_PER_LAYER
+PIXEL_DARK_MEAN_ALL_15 = PIXEL_DARK_RATE_48A9E3D * PIXEL_TOTAL_ALL_15
 
 # Scintillator & SiPM physical readout constants
 SPEED_OF_LIGHT_MM_PER_NS = 299.792458
@@ -402,8 +422,15 @@ def load_geometry_p0(
     source: str | Path | None = None,
     *,
     provenance: str = "auto",
+    use_exact_pitch: bool = True,
 ) -> Gen5GeometryP0:
-    """Load P0-remediated PINPOINT geometry contract from JSON or unsealed ROOT file."""
+    """Load P0-remediated PINPOINT geometry contract from JSON or unsealed ROOT file.
+
+    When `use_exact_pitch=True` (default, Gen6 G1 fix), locks `dx_mm = PITCH_X_MM (0.020800 mm)`
+    and `dy_mm = PITCH_Y_MM (0.022800 mm)` matching `Pinpoint_G4/Pinpoint/macros/geom.mac:14-15`
+    and `DetectorConstruction.cc:949-959`, eliminating the legacy `+9.60/+11.20 um` edge drift.
+    Set `use_exact_pitch=False` only to reproduce legacy Gen5 `det_w/nx` diagnostics.
+    """
     src = Path(source) if source is not None else (
         DEFAULT_GEOMETRY_JSON if DEFAULT_GEOMETRY_JSON.is_file() else DEFAULT_GEOMETRY_ROOT
     )
@@ -439,7 +466,8 @@ def load_geometry_p0(
 
     w_thick_mm = float(g.get("tungsten_thickness", 5.0))
     scint_thick_mm = float(g.get("scint_thickness", 5.0))
-    si_thick_mm = float(g.get("silicon_thickness", 0.010))
+    si_raw = float(g.get("silicon_thickness", SILICON_THICKNESS_MM))
+    si_thick_mm = si_raw * 1e-3 if si_raw > 1.0 else si_raw  # JSON stores 10.0 um -> 0.010 mm
 
     knots_z, knots_x0 = _build_piecewise_x0(
         tungsten_z_true, w_thick_mm, scint_z_true, scint_thick_mm, pixel_z_true, si_thick_mm
@@ -447,13 +475,17 @@ def load_geometry_p0(
     pixel_x0 = np.interp(pixel_z_true, knots_z, knots_x0)
     station_x0 = np.interp(station_z_mm, knots_z, knots_x0)
 
-    # Exact transverse bounds matching Pinpoint_G4 DetectorConstruction.cc
-    det_w = float(g.get("detector_width", 266.0))
-    det_h = float(g.get("detector_height", 196.0))
-    nx = int(g.get("nPixelsX", 12788))
-    ny = int(g.get("nPixelsY", 8596))
-    dx_mm = det_w / nx
-    dy_mm = det_h / ny
+    # Exact transverse bounds matching Pinpoint_G4 DetectorConstruction.cc:949-959
+    det_w = float(g.get("detector_width", PIXEL_DET_WIDTH_MM))
+    det_h = float(g.get("detector_height", PIXEL_DET_HEIGHT_MM))
+    nx = int(g.get("nPixelsX", PIXEL_NX))
+    ny = int(g.get("nPixelsY", PIXEL_NY))
+    if use_exact_pitch:
+        dx_mm = float(PITCH_X_MM)
+        dy_mm = float(PITCH_Y_MM)
+    else:
+        dx_mm = det_w / nx
+        dy_mm = det_h / ny
     x_pix_center = 0.0
     y_pix_center = -12.0
     px_min, px_max = x_pix_center - 0.5 * det_w, x_pix_center + 0.5 * det_w
@@ -532,3 +564,271 @@ def load_geometry_p0(
         front30_z_bounds_mm=(-3000.0, -2819.94),
         interm_block_z_bounds_mm=interm_bounds,
     )
+
+
+def exact_pixel_rc_to_xy_mm(
+    row: np.ndarray | float | int,
+    col: np.ndarray | float | int,
+    *,
+    px_min: float = -0.5 * PIXEL_DET_WIDTH_MM,
+    py_min: float = -12.0 - 0.5 * PIXEL_DET_HEIGHT_MM,
+) -> tuple[np.ndarray | float, np.ndarray | float]:
+    """Convert 0-based pixel `(row, col)` to exact world `(x_mm, y_mm)` using `Pinpoint_G4`
+    hardware pitch `PITCH_X_MM = 0.020800` and `PITCH_Y_MM = 0.022800` (0.00 um edge drift).
+    """
+    x = float(px_min) + (np.asarray(col, dtype=np.float64) + 0.5) * PITCH_X_MM
+    y = float(py_min) + (np.asarray(row, dtype=np.float64) + 0.5) * PITCH_Y_MM
+    if np.ndim(row) == 0 and np.ndim(col) == 0:
+        return float(x), float(y)
+    return x, y
+
+
+def _analytic_pinpoint_g4_z_arrays() -> tuple[np.ndarray, np.ndarray]:
+    """Exact analytic `Pinpoint_G4` physical Z centers `(pixel_z_mm[15], station_z_mm[54])`
+    matching `Pinpoint_G4/Pinpoint/macros/geom.mac` and `DetectorConstruction.cc` verbatim.
+    Used when `load_exact_slab_stack_105()` / `load_material_budget_table_72()` are invoked
+    without an explicit `Gen5GeometryP0` and without requiring EOS disk I/O.
+    """
+    pp_len = 30.010
+    fort_len = 120.0
+    z_start = -3000.0
+
+    pixel_z = np.empty(15, dtype=np.float64)
+    station_z = np.empty(54, dtype=np.float64)
+
+    st_idx = 0
+    z = z_start
+    # 6 Front30 PinpointBlocks (Si planes 0..5, X-only scint stations 0..5)
+    for k in range(6):
+        pixel_z[k] = z + 8.005
+        station_z[st_idx] = z + 20.510
+        st_idx += 1
+        z += pp_len
+
+    # 7 FortuneBlocks interleaved with 6 Intermediate PinpointBlocks (Si planes 6..11)
+    for f in range(7):
+        for lay in range(6):
+            z_v = z + lay * 20.0 + 7.5
+            z_h = z + lay * 20.0 + 17.5
+            station_z[st_idx] = 0.5 * (z_v + z_h)
+            st_idx += 1
+        z += fort_len
+        if f < 6:
+            pixel_z[6 + f] = z + 8.005
+            station_z[st_idx] = z + 20.510
+            st_idx += 1
+            z += pp_len
+
+    # 3 IPT pure-air pixel planes (Si planes 12..14)
+    z_ipt_start = z + 50.0  # fFortuneToIPTClearance = 50.0 mm
+    for k in range(3):
+        pixel_z[12 + k] = z_ipt_start + (k + 0.5) * pp_len
+
+    assert st_idx == 54
+    return pixel_z, station_z
+
+
+def load_exact_slab_stack_105(geom: Gen5GeometryP0 | None = None) -> np.ndarray:
+    """Return the exact 105-slab physical material stack `(105, 5)` `float64` verified verbatim
+    against `Pinpoint_G4/Pinpoint/macros/geom.mac` and `DetectorConstruction.cc:273-491`.
+
+    Columns: `[z_lo_mm, z_hi_mm, thickness_mm, x0_mm, lambda_i_mm]`, sorted ascending in `z_lo_mm`.
+    Composition (84 + 14 + 3 + 4 = 105 non-overlapping slabs):
+      - 12 PinpointBlocks (6 Front30 + 6 Interm150) x 7 material slabs each = 84 slabs:
+          AlWall_Back (2mm), PixelSensor (0.010mm Si), AlCoolingPlate (5mm),
+          W_Back (5mm), Scint_V (5mm), W_Front (5mm), AlWall_Front (2mm).
+          Adjacent Front30 Si planes span exactly 2.9668 X0 (30.010 mm).
+      - 7 FortuneBlocks x 2 equal-half (60mm) effective W/Scint slabs = 14 slabs:
+          Exact homogenized 50% W + 50% BC408 (17.2643 X0 per 120mm block; Interm150 = 20.231 X0).
+      - 3 IPT PixelSensor slabs (0.010mm Si at Planes 12..14) = 3 slabs.
+      - 4 IPT/exit Air slabs (Fortune->IPT clearance, IPT0->IPT1, IPT1->IPT2, IPT2->M0) = 4 slabs
+          (adjacent IPT Si planes span 2.06e-4 X0 across 30.010 mm pure air).
+    """
+    if geom is not None:
+        pixel_z = np.asarray(geom.pixel_z_mm, dtype=np.float64)
+    else:
+        pixel_z, _ = _analytic_pinpoint_g4_z_arrays()
+
+    slabs: list[tuple[float, float, float, float, float]] = []
+
+    def _add_pinpoint_block_7(z_si: float) -> None:
+        # DetectorConstruction.cc:310-324 relative to Si center (z_si = z_block_lo + 8.005 mm)
+        z_lo = z_si - 8.005
+        slabs.append((z_lo, z_lo + 2.0, 2.0, X0_AL_MM, LAMBDA_I_AL_MM))
+        slabs.append((z_si - 0.005, z_si + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+        slabs.append((z_si + 0.005, z_si + 5.005, 5.0, X0_AL_MM, LAMBDA_I_AL_MM))
+        slabs.append((z_si + 5.005, z_si + 10.005, 5.0, X0_W_MM, LAMBDA_I_W_MM))
+        slabs.append((z_si + 10.005, z_si + 15.005, 5.0, X0_SCINT_MM, LAMBDA_I_SCINT_MM))
+        slabs.append((z_si + 15.005, z_si + 20.005, 5.0, X0_W_MM, LAMBDA_I_W_MM))
+        slabs.append((z_si + 20.005, z_si + 22.005, 2.0, X0_AL_MM, LAMBDA_I_AL_MM))
+
+    # Effective radiation and nuclear interaction lengths of 6x(5mm W + 5mm Scint) FortuneBlock
+    x0_fort_eff = 2.0 / (1.0 / X0_W_MM + 1.0 / X0_SCINT_MM)
+    li_fort_eff = 2.0 / (1.0 / LAMBDA_I_W_MM + 1.0 / LAMBDA_I_SCINT_MM)
+
+    # 6 Front30 PinpointBlocks (42 slabs)
+    for k in range(6):
+        _add_pinpoint_block_7(float(pixel_z[k]))
+
+    # 7 FortuneBlocks (14 slabs) interleaved with 6 Intermediate PinpointBlocks (42 slabs)
+    z_fort_start = float(pixel_z[5]) + 22.005  # -2819.940 mm
+    for f in range(7):
+        zf0 = z_fort_start + f * 150.010
+        slabs.append((zf0, zf0 + 60.0, 60.0, x0_fort_eff, li_fort_eff))
+        slabs.append((zf0 + 60.0, zf0 + 120.0, 60.0, x0_fort_eff, li_fort_eff))
+        if f < 6:
+            _add_pinpoint_block_7(float(pixel_z[6 + f]))
+
+    z_det_end = z_fort_start + 6 * 150.010 + 120.0  # -1799.880 mm
+    # 3 IPT Si planes + 4 pure-air gaps = 7 slabs
+    z_ipt0 = float(pixel_z[12])
+    z_ipt1 = float(pixel_z[13])
+    z_ipt2 = float(pixel_z[14])
+    slabs.append((z_det_end, z_ipt0 - 0.005, (z_ipt0 - 0.005) - z_det_end, X0_AIR_MM, LAMBDA_I_AIR_MM))
+    slabs.append((z_ipt0 - 0.005, z_ipt0 + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+    slabs.append((z_ipt0 + 0.005, z_ipt1 - 0.005, (z_ipt1 - 0.005) - (z_ipt0 + 0.005), X0_AIR_MM, LAMBDA_I_AIR_MM))
+    slabs.append((z_ipt1 - 0.005, z_ipt1 + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+    slabs.append((z_ipt1 + 0.005, z_ipt2 - 0.005, (z_ipt2 - 0.005) - (z_ipt1 + 0.005), X0_AIR_MM, LAMBDA_I_AIR_MM))
+    slabs.append((z_ipt2 - 0.005, z_ipt2 + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+    z_m0 = float(MAGNET0_Z_BOUNDS_MM[0])
+    slabs.append((z_ipt2 + 0.005, z_m0, max(1.0, z_m0 - (z_ipt2 + 0.005)), X0_AIR_MM, LAMBDA_I_AIR_MM))
+
+    arr = np.asarray(slabs, dtype=np.float64)
+    assert arr.shape == (105, 5), f"Expected (105, 5) slab stack, got {arr.shape}"
+    order = np.argsort(arr[:, 0], kind="mergesort")
+    return arr[order]
+
+
+def _integrate_slab_material_between(
+    z_lo: float,
+    z_hi: float,
+    slabs: np.ndarray,
+) -> tuple[float, float]:
+    """Integrate `(delta_x0, delta_lambda_i)` over `[z_lo, z_hi]` across `slabs (105, 5)` + Air."""
+    if z_hi <= z_lo:
+        return 0.0, 0.0
+    ov_lo = np.maximum(slabs[:, 0], z_lo)
+    ov_hi = np.minimum(slabs[:, 1], z_hi)
+    ov_len = np.maximum(0.0, ov_hi - ov_lo)
+    covered = float(np.sum(ov_len))
+    air_rem = max(0.0, (z_hi - z_lo) - covered)
+    dx0 = float(np.sum(ov_len / slabs[:, 3])) + air_rem / X0_AIR_MM
+    dli = float(np.sum(ov_len / slabs[:, 4])) + air_rem / LAMBDA_I_AIR_MM
+    return dx0, dli
+
+
+def _build_exact_full_slab_stack(geom: Gen5GeometryP0 | None = None) -> np.ndarray:
+    """Build exact non-homogenized physical slab stack `(259, 5)` `[z_lo, z_hi, t, X0, lambda_I]`
+    with every individual `5.0 mm W` and `5.0 mm Scint` plate inside all 7 FortuneBlocks
+    (`DetectorConstruction.cc:387-400`) + all 12 PinpointBlocks + 3 IPT planes + Air gaps.
+    Used by `load_material_budget_table_72()` and `get_w_radlen_cum_mm()` so FortuneBlock
+    entry/exit `delta_x0` and `delta_lambda_i` match `g.interp_x0` with 0.0000 error!
+    """
+    if geom is not None:
+        pixel_z = np.asarray(geom.pixel_z_mm, dtype=np.float64)
+    else:
+        pixel_z, _ = _analytic_pinpoint_g4_z_arrays()
+
+    slabs: list[tuple[float, float, float, float, float]] = []
+
+    def _add_pinpoint_block_7(z_si: float) -> None:
+        z_lo = z_si - 8.005
+        slabs.append((z_lo, z_lo + 2.0, 2.0, X0_AL_MM, LAMBDA_I_AL_MM))
+        slabs.append((z_si - 0.005, z_si + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+        slabs.append((z_si + 0.005, z_si + 5.005, 5.0, X0_AL_MM, LAMBDA_I_AL_MM))
+        slabs.append((z_si + 5.005, z_si + 10.005, 5.0, X0_W_MM, LAMBDA_I_W_MM))
+        slabs.append((z_si + 10.005, z_si + 15.005, 5.0, X0_SCINT_MM, LAMBDA_I_SCINT_MM))
+        slabs.append((z_si + 15.005, z_si + 20.005, 5.0, X0_W_MM, LAMBDA_I_W_MM))
+        slabs.append((z_si + 20.005, z_si + 22.005, 2.0, X0_AL_MM, LAMBDA_I_AL_MM))
+
+    for k in range(6):
+        _add_pinpoint_block_7(float(pixel_z[k]))
+
+    z_fort_start = float(pixel_z[5]) + 22.005  # -2819.940 mm
+    for f in range(7):
+        zf0 = z_fort_start + f * 150.010
+        # Exact 6 layers x (5mm W + 5mm Scint_V + 5mm W + 5mm Scint_H) = 24 alternating 5mm slabs
+        for lay in range(6):
+            zl = zf0 + lay * 20.0
+            slabs.append((zl, zl + 5.0, 5.0, X0_W_MM, LAMBDA_I_W_MM))
+            slabs.append((zl + 5.0, zl + 10.0, 5.0, X0_SCINT_MM, LAMBDA_I_SCINT_MM))
+            slabs.append((zl + 10.0, zl + 15.0, 5.0, X0_W_MM, LAMBDA_I_W_MM))
+            slabs.append((zl + 15.0, zl + 20.0, 5.0, X0_SCINT_MM, LAMBDA_I_SCINT_MM))
+        if f < 6:
+            _add_pinpoint_block_7(float(pixel_z[6 + f]))
+
+    z_det_end = z_fort_start + 6 * 150.010 + 120.0  # -1799.880 mm
+    z_ipt0, z_ipt1, z_ipt2 = float(pixel_z[12]), float(pixel_z[13]), float(pixel_z[14])
+    slabs.append((z_det_end, z_ipt0 - 0.005, (z_ipt0 - 0.005) - z_det_end, X0_AIR_MM, LAMBDA_I_AIR_MM))
+    slabs.append((z_ipt0 - 0.005, z_ipt0 + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+    slabs.append((z_ipt0 + 0.005, z_ipt1 - 0.005, (z_ipt1 - 0.005) - (z_ipt0 + 0.005), X0_AIR_MM, LAMBDA_I_AIR_MM))
+    slabs.append((z_ipt1 - 0.005, z_ipt1 + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+    slabs.append((z_ipt1 + 0.005, z_ipt2 - 0.005, (z_ipt2 - 0.005) - (z_ipt1 + 0.005), X0_AIR_MM, LAMBDA_I_AIR_MM))
+    slabs.append((z_ipt2 - 0.005, z_ipt2 + 0.005, SILICON_THICKNESS_MM, X0_SI_MM, LAMBDA_I_SI_MM))
+    z_m0 = float(MAGNET0_Z_BOUNDS_MM[0])
+    slabs.append((z_ipt2 + 0.005, z_m0, max(1.0, z_m0 - (z_ipt2 + 0.005)), X0_AIR_MM, LAMBDA_I_AIR_MM))
+
+    arr = np.asarray(slabs, dtype=np.float64)
+    return arr[np.argsort(arr[:, 0], kind="mergesort")]
+
+
+def load_material_budget_table_72(geom: Gen5GeometryP0 | None = None) -> np.ndarray:
+    """Return `(72, 3)` `float64` material budget table `[dz_mm, delta_x0, delta_lambda_i]`
+    across all 72 longitudinal detector planes sorted by physical `z`:
+      15 Silicon planes + 54 Causal Scintillator stations + 3 FASER Spectrometer trackers.
+    Integrates over exact non-homogenized `5 mm W` + `5 mm Scint` FortuneBlock sub-slabs so
+    `delta_x0` matches `g.interp_x0` verbatim (zero FortuneBlock entry/exit homogenization bias).
+    """
+    if geom is not None:
+        pixel_z = np.asarray(geom.pixel_z_mm, dtype=np.float64)
+        station_z = np.asarray(geom.station_z_mm, dtype=np.float64)
+    else:
+        pixel_z, station_z = _analytic_pinpoint_g4_z_arrays()
+
+    tracker_z = np.asarray(TRACKER_Z_MM, dtype=np.float64)
+    all_z = np.sort(np.concatenate([pixel_z, station_z, tracker_z], axis=0))
+    assert all_z.shape == (72,), f"Expected 72 longitudinal planes, got {all_z.shape}"
+
+    slabs = _build_exact_full_slab_stack(geom)
+    table = np.zeros((72, 3), dtype=np.float64)
+    prev_z = -3000.0
+    for i in range(72):
+        zi = float(all_z[i])
+        dz = max(0.0, zi - prev_z)
+        dx0, dli = _integrate_slab_material_between(prev_z, zi, slabs)
+        table[i, 0] = dz
+        table[i, 1] = dx0
+        table[i, 2] = dli
+        prev_z = zi
+    return table
+
+
+def get_w_radlen_cum_mm(
+    z_mm: np.ndarray | float | None = None,
+    geom: Gen5GeometryP0 | None = None,
+) -> np.ndarray | float:
+    """Return cumulative radiation-length budget expressed in tungsten-equivalent mm (`X/X0 * X0_W_MM`)
+    at longitudinal coordinate(s) `z_mm` (defaulting to the 15 physical silicon plane Z positions).
+    Computed from the exact non-homogenized `Pinpoint_G4` slab stack starting at `z = -3000.0 mm`.
+    """
+    slabs = _build_exact_full_slab_stack(geom)
+    if z_mm is None:
+        if geom is not None:
+            z_query = np.asarray(geom.pixel_z_mm, dtype=np.float64)
+        else:
+            z_query, _ = _analytic_pinpoint_g4_z_arrays()
+        is_scalar = False
+    else:
+        is_scalar = np.ndim(z_mm) == 0
+        z_query = np.atleast_1d(np.asarray(z_mm, dtype=np.float64))
+
+    out = np.empty(z_query.shape, dtype=np.float64)
+    flat_q = z_query.ravel()
+    flat_o = out.ravel()
+    for idx in range(flat_q.size):
+        dx0, _ = _integrate_slab_material_between(-3000.0, float(flat_q[idx]), slabs)
+        flat_o[idx] = dx0 * X0_W_MM
+    if is_scalar:
+        return float(flat_o[0])
+    return out
+

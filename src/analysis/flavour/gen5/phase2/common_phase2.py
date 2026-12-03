@@ -1324,7 +1324,7 @@ def train_phase2_scheme(
 
     amp_dtype = _amp_dtype_for_device(device, cfg.use_amp)
     use_scaler = amp_dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=use_scaler)
 
     last_aux_gammas: dict[str, float] = {}
     last_branch_gamma: dict[str, float] = {}

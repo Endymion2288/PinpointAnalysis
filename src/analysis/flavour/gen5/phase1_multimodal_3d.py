@@ -1111,7 +1111,7 @@ class Phase1TrainConfig:
 def _amp_dtype_for_device(device: torch.device, use_amp: bool) -> torch.dtype | None:
     if not use_amp or device.type != "cuda":
         return None
-    if torch.cuda.is_bf16_supported():
+    if torch.cuda.is_bf16_supported(including_emulation=False):
         return torch.bfloat16
     return torch.float16
 
@@ -1153,7 +1153,9 @@ def train_phase1_rung(
 
     amp_dtype = _amp_dtype_for_device(device, cfg.use_amp)
     use_scaler = amp_dtype == torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    # Use init_scale=1024.0 (instead of default 65536.0) so large multi-task auxiliary losses
+    # do not overflow FP16 (max 65504) on real FP16 Tensor Core GPUs such as Tesla T4 (sm_75).
+    scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=use_scaler)
 
     last_aux_gammas: dict[str, float] = {}
     last_branch_gamma: dict[str, float] = {}

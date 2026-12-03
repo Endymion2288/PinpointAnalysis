@@ -1,0 +1,61 @@
+# Single-Factor Pilot: Branch C2 (TopoDecay-MIParT + Ultrametric True-LCAG + 7-Node Topographs)
+tier: small_8m_centroid
+d_si: 128
+d_cal: 128
+d_fuse: 256
+n_trk_slots: 48
+n_vtx_slots: 9
+n_cal_subclusters: 64
+n_spec_slots: 8
+n_particle_slots: 64
+
+enable_p0_clean_fixes: true
+pitch_x_mm: 0.020800
+pitch_y_mm: 0.022800
+ndive_sigma_reg_min_mm: 0.0025
+enforce_sct_smearing: true
+enable_renyi_time_cleanse: true
+dark_safe_mip_thr: 0.24
+
+# Isolates Branch C2 over Gen6-P0 clean baseline
+fullpix_encoder_mode: centroid_only
+vertex_kink_mode: ptv3_maskndive
+pixel_denoise_ssl_mode: static_mip_gate
+enable_diffsensor_fullpix_bridge: false
+pretrain_mode: none
+cal_backbone: masked_stereo_nexus
+silicon_mode: clean_dual_si
+kalman_mode: clean_highland_fg
+fusion_mode: clean_global_gated
+enable_varsurprise_lupi: false
+decay_mode: topodecay_mipart
+decay_equiv: mipart
+enable_taushell_fmpe: false
+mtl_head_mode: clean_moe_54st
+stage2_mode: head_a_only
+
+enable_torch_compile: true
+compile_mode: reduce-overhead
+dropout: 0.08
+
+optimizer:
+  type: adamw_wsd_famo
+  adamw_group:
+    lr: 1.5e-3
+    betas: [0.9, 0.98]
+    weight_decay: 2.0e-4
+    llrd_decay: 0.85
+    cal_desat_lr_mult: 0.25
+  grad_clip_norm: 5.0
+schedule_wsd:
+  phase1a_stable:
+    dataset: gen6_oof_800k_k5
+    epochs: 5
+    warmup_frac: 0.05
+    lr_mode: constant_after_warmup
+    save_stable_ckpt: true
+  phase1b_cooldown:
+    dataset: gen6_oof_800k_k5
+    epochs: 3
+    decay_shape: cosine_to_0p02
+    enable_late_physics_sam: false

@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -38,6 +40,65 @@ static constexpr int N_TARGET_PLANES = 12;
 static constexpr int N_PANELS = 96;
 static constexpr int N_STATIONS = 54;
 static constexpr int N_BARS = 40;
+static constexpr double PITCH_X_MM = 0.020800;
+static constexpr double PITCH_Y_MM = 0.022800;
+static constexpr float SPEC_DEDUP_RADIUS_MM = 0.1f;
+
+// Exact IEEE-754 float32 -> float16 converter for 14 B/cl R3 master & 4 B/subpix sidecar
+inline uint16_t float32_to_fp16(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000U;
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFU) - 127 + 15;
+    uint32_t frac = bits & 0x007FFFFFU;
+    if (((bits >> 23) & 0xFFU) == 0xFFU) {
+        if (frac == 0) return static_cast<uint16_t>(sign | 0x7C00U); // Inf
+        return static_cast<uint16_t>(sign | 0x7E00U);                // NaN
+    }
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        frac |= 0x00800000U;
+        uint32_t shift = static_cast<uint32_t>(14 - exp);
+        uint32_t mant = frac >> shift;
+        return static_cast<uint16_t>(sign | mant);
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFU); // clamp finite max 65504
+    }
+    uint32_t round_bit = (frac >> 12) & 1U;
+    uint32_t mant = (frac >> 13) + round_bit;
+    if (mant >= 0x0400U) {
+        mant = 0;
+        ++exp;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant & 0x03FFU));
+}
+
+#pragma pack(push, 1)
+// Exact 14 B/cl R3 lossless dual-table master cluster record (Gen6 07 §1.1 & 08 §5)
+struct R3Cluster14B {
+    uint8_t plane;          // 1 B [0..14]
+    uint16_t peak_col;      // 2 B [0..12787 @ exact 0.020800 mm]
+    uint16_t peak_row;      // 2 B [0..8595  @ exact 0.022800 mm]
+    uint8_t dc_box;         // 1 B [1..255]
+    uint8_t dr_box;         // 1 B [1..255]
+    uint8_t emax_q;         // 1 B round(clamp(e_max / e_sum, 0, 1) * 255)
+    uint8_t sig_c_q;        // 1 B round(clamp(sig_c / 8.0, 0, 1) * 255)
+    uint8_t sig_r_q;        // 1 B round(clamp(sig_r / 8.0, 0, 1) * 255)
+    uint8_t sig_cr_q;       // 1 B round(clamp((rho_cr + 1.0) * 0.5, 0, 1) * 255)
+    uint8_t n_pix_peaks;    // 1 B low 5 bits: min(n_pix, 31); high 3 bits: min(n_peaks, 7)
+    uint16_t edep_mip_f16;  // 2 B IEEE-754 float16
+};
+
+struct R3SubPix4B {
+    int8_t dcol;            // 1 B col - peak_col clamped to [-127, 127]
+    int8_t drow;            // 1 B row - peak_row clamped to [-127, 127]
+    uint16_t q_mip_f16;     // 2 B IEEE-754 float16
+};
+#pragma pack(pop)
+static_assert(sizeof(R3Cluster14B) == 14, "R3Cluster14B must be exactly 14 bytes/cluster");
+static_assert(sizeof(R3SubPix4B) == 4, "R3SubPix4B must be exactly 4 bytes/subpixel");
 
 static constexpr double PIXEL_THR_MEV = 0.000360;       // 0.360 keV
 static constexpr double PIXEL_ENC_MEV = 0.000036;       // 0.036 keV (10 e-)
@@ -217,14 +278,30 @@ struct Gen5ChunkResult {
     std::vector<int8_t> spec_zone;
     std::vector<float> spec_x_mm;
     std::vector<float> spec_y_mm;
+
+    // Gen6 Priority-#1 Lossless R3 Dual-Table (populated when export_r3_uncapped == true)
+    // Exact 14 B/cl master table + 4 B/subpix n_pix>=2 sidecar + event-level ev_raw_ptr ONLY
+    // (ZERO cl_raw_ptr on disk; derived per-batch via cumsum(where(n_pix>=2, n_pix, 0)))
+    std::vector<int64_t> r3_ev_cl_ptr;
+    std::vector<R3Cluster14B> r3_clusters;
+    std::vector<R3SubPix4B> r3_raw_subpix;
+    std::vector<int64_t> r3_ev_raw_ptr;
+
+    // Gen6 truth & provenance extensions (truth vectors strictly empty when r_mod20 == 14 or !extract_truth)
+    std::vector<int32_t> pix_parent_tid;
+    std::vector<int32_t> pix_dom_pdg;     // full int32 PDG of dominant track (preserves nuclear ions 1000ZZZAAA0)
+    std::vector<uint8_t> sig44_label;
+    std::vector<float> ev_sim_diffusion_um;
+    std::vector<uint8_t> ev_mc_provenance_id;
 };
 
 // ---------------------------------------------------------------------------
-// Blinding guard in C++ (mirrors seal_and_splits.py)
+// Blinding guard in C++ (mirrors seal_and_splits.py & Gen6SealAuditGuard)
 // ---------------------------------------------------------------------------
-inline bool check_unsealed_root_path(
+inline bool _check_single_root_path_string(
     const std::string& path,
     bool allow_holdout,
+    bool gen6_mode,
     int32_t& out_run_id,
     int32_t& out_chunk_id,
     std::string& err
@@ -243,7 +320,7 @@ inline bool check_unsealed_root_path(
             return false;
         }
     }
-    static const std::regex kChunkRe(R"((?:^|[^0-9])(1008[5-8])[_/\\-]+0*(\d+)\.root$)");
+    static const std::regex kChunkRe(R"((?:^|[^0-9])(1008[5-8])(?:[_/\\-]+|(?:[/\\][^/\\]+)*[/\\](?:1008[5-8][_-])?)0*(\d+)\.root$)");
     std::smatch m;
     if (!std::regex_search(path, m, kChunkRe)) {
         err = "SealViolation: path is not an official MC 10085-10088 .root chunk: " + path;
@@ -256,9 +333,50 @@ inline bool check_unsealed_root_path(
         err = "SealViolation: sealed chunk r=" + std::to_string(r) + " blocked: " + path;
         return false;
     }
-    if (r == 15 && !allow_holdout) {
+    if (gen6_mode) {
+        if (r == 15) {
+            err = "SealViolation: retired Gen5 dev_holdout (r==15) permanently blocked in Gen6: " + path;
+            return false;
+        }
+        if (r == 13) {
+            err = "SealViolation: Gen6-Reserve-Holdout (r==13) locked: " + path;
+            return false;
+        }
+        if (r == 12 && !allow_holdout) {
+            err = "SealViolation: Gen6-Holdout-Int (r==12) locked without explicit authorization: " + path;
+            return false;
+        }
+    } else if (r == 15 && !allow_holdout) {
         err = "SealViolation: untouched dev_holdout (r==15) locked: " + path;
         return false;
+    }
+    return true;
+}
+
+inline bool check_unsealed_root_path(
+    const std::string& path,
+    bool allow_holdout,
+    int32_t& out_run_id,
+    int32_t& out_chunk_id,
+    std::string& err,
+    bool gen6_mode = false
+) {
+    // Check raw path first
+    if (!_check_single_root_path_string(path, allow_holdout, gen6_mode, out_run_id, out_chunk_id, err)) {
+        return false;
+    }
+    // Resolve symlinks via POSIX realpath() so symlinks cannot bypass blinding!
+    char resolved_buf[PATH_MAX];
+    if (::realpath(path.c_str(), resolved_buf) != nullptr) {
+        std::string resolved(resolved_buf);
+        if (resolved != path) {
+            int32_t r_id = 0, c_id = 0;
+            if (!_check_single_root_path_string(resolved, allow_holdout, gen6_mode, r_id, c_id, err)) {
+                return false;
+            }
+            out_run_id = r_id;
+            out_chunk_id = c_id;
+        }
     }
     return true;
 }
@@ -309,6 +427,8 @@ struct RawPixHit {
     float edep_mev;
     uint8_t origin;
     int32_t tid;
+    int32_t parent_tid;
+    int32_t pdg;
 };
 
 struct PixCluster {
@@ -322,14 +442,31 @@ struct PixCluster {
     float edep_mip;
     uint8_t origin;
     int32_t dom_tid;
+    int32_t parent_tid;
+    int32_t dom_pdg;
+    // Gen6 R3 14 B/cl morphology fields
+    uint16_t peak_col;
+    uint16_t peak_row;
+    uint8_t dc_box;
+    uint8_t dr_box;
+    uint8_t emax_q;
+    uint8_t sig_c_q;
+    uint8_t sig_r_q;
+    uint8_t sig_cr_q;
+    uint8_t n_pix_peaks;
+    uint32_t subpix_offset;
+    uint8_t subpix_count;
 };
 
 inline void cluster_pixels_8conn(
     std::vector<RawPixHit>& hits,
     const Gen5GeomC& g,
-    std::vector<PixCluster>& out_clusters
+    std::vector<PixCluster>& out_clusters,
+    std::vector<R3SubPix4B>* out_r3_subpix = nullptr,
+    bool compute_r3_morph = false
 ) {
     out_clusters.clear();
+    if (out_r3_subpix != nullptr) out_r3_subpix->clear();
     const size_t n = hits.size();
     if (n == 0) return;
 
@@ -347,6 +484,8 @@ inline void cluster_pixels_8conn(
             if (hits[k].edep_mev > hits[m - 1].edep_mev) {
                 hits[m - 1].origin = hits[k].origin;
                 hits[m - 1].tid = hits[k].tid;
+                hits[m - 1].parent_tid = hits[k].parent_tid;
+                hits[m - 1].pdg = hits[k].pdg;
             }
             hits[m - 1].edep_mev += hits[k].edep_mev;
         } else {
@@ -413,11 +552,22 @@ inline void cluster_pixels_8conn(
         double sum_col = 0.0;
         double sum_edep = 0.0;
         float max_edep = -1.0f;
+        uint16_t peak_col = 0;
+        uint16_t peak_row = 0;
+        uint16_t min_col = 65535;
+        uint16_t max_col = 0;
+        uint16_t min_row = 65535;
+        uint16_t max_row = 0;
         uint32_t count = 0;
         uint8_t best_origin = 4;
         int32_t best_tid = 0;
+        int32_t best_parent_tid = -1;
+        int32_t best_pdg = 0;
+        int32_t head_member = -1;
     };
     std::vector<int32_t> root_to_cid(m, -1);
+    std::vector<int32_t> next_member;
+    if (compute_r3_morph) next_member.assign(m, -1);
     std::vector<Accum> accs;
     accs.reserve(m);
 
@@ -438,18 +588,31 @@ inline void cluster_pixels_8conn(
         a.sum_col += w * static_cast<double>(hits[k].col);
         a.sum_edep += static_cast<double>(hits[k].edep_mev);
         a.count += 1;
+        if (hits[k].col < a.min_col) a.min_col = hits[k].col;
+        if (hits[k].col > a.max_col) a.max_col = hits[k].col;
+        if (hits[k].row < a.min_row) a.min_row = hits[k].row;
+        if (hits[k].row > a.max_row) a.max_row = hits[k].row;
         if (hits[k].edep_mev > a.max_edep) {
             a.max_edep = hits[k].edep_mev;
+            a.peak_col = hits[k].col;
+            a.peak_row = hits[k].row;
             a.best_origin = hits[k].origin;
             a.best_tid = hits[k].tid;
+            a.best_parent_tid = hits[k].parent_tid;
+            a.best_pdg = hits[k].pdg;
+        }
+        if (compute_r3_morph) {
+            next_member[k] = a.head_member;
+            a.head_member = static_cast<int32_t>(k);
         }
     }
 
     out_clusters.reserve(accs.size());
+    std::vector<uint32_t> members;
     for (const auto& a : accs) {
         double r_m = a.sum_row / a.sum_w;
         double c_m = a.sum_col / a.sum_w;
-        PixCluster cl;
+        PixCluster cl{};
         cl.plane = a.plane;
         cl.row_q = static_cast<uint16_t>(std::clamp(std::llround(r_m * 4.0), 0LL, 65535LL));
         cl.col_q = static_cast<uint16_t>(std::clamp(std::llround(c_m * 4.0), 0LL, 65535LL));
@@ -460,6 +623,110 @@ inline void cluster_pixels_8conn(
         cl.edep_mip = static_cast<float>((a.sum_edep * 1000.0) / PIXEL_MIP_MEDIAN_KEV);
         cl.origin = a.best_origin;
         cl.dom_tid = a.best_tid;
+        cl.parent_tid = a.best_parent_tid;
+        cl.dom_pdg = a.best_pdg;
+        cl.peak_col = a.peak_col;
+        cl.peak_row = a.peak_row;
+
+        if (compute_r3_morph) {
+            const uint32_t dc_b = static_cast<uint32_t>(a.max_col - a.min_col) + 1U;
+            const uint32_t dr_b = static_cast<uint32_t>(a.max_row - a.min_row) + 1U;
+            cl.dc_box = static_cast<uint8_t>(std::min<uint32_t>(dc_b, 255U));
+            cl.dr_box = static_cast<uint8_t>(std::min<uint32_t>(dr_b, 255U));
+            const double emax_frac = (a.sum_edep > 1e-12)
+                ? std::clamp(static_cast<double>(a.max_edep) / a.sum_edep, 0.0, 1.0)
+                : 1.0;
+            cl.emax_q = static_cast<uint8_t>(std::llround(emax_frac * 255.0));
+
+            uint32_t n_peaks = 1U;
+            double sig_c = 0.0, sig_r = 0.0, rho_cr = 0.0;
+            const uint8_t npix_5b = static_cast<uint8_t>(std::min<uint32_t>(a.count, 31U));
+
+            if (a.count >= 2) {
+                members.clear();
+                for (int32_t idx = a.head_member; idx >= 0; idx = next_member[static_cast<size_t>(idx)]) {
+                    members.push_back(static_cast<uint32_t>(idx));
+                }
+                double var_c = 0.0, var_r = 0.0, cov_cr = 0.0;
+                for (uint32_t idx : members) {
+                    const double w = std::max(1e-9, static_cast<double>(hits[idx].edep_mev));
+                    const double dc = static_cast<double>(hits[idx].col) - c_m;
+                    const double dr = static_cast<double>(hits[idx].row) - r_m;
+                    var_c += w * dc * dc;
+                    var_r += w * dr * dr;
+                    cov_cr += w * dc * dr;
+                }
+                var_c /= a.sum_w;
+                var_r /= a.sum_w;
+                cov_cr /= a.sum_w;
+                sig_c = std::sqrt(std::max(0.0, var_c));
+                sig_r = std::sqrt(std::max(0.0, var_r));
+                if (sig_c > 1e-6 && sig_r > 1e-6) {
+                    rho_cr = std::clamp(cov_cr / (sig_c * sig_r), -1.0, 1.0);
+                }
+
+                // Exact 8-neighbor local peak count within cluster (deterministic tie-break)
+                n_peaks = 0U;
+                const size_t nm = members.size();
+                if (nm <= 64) {
+                    for (size_t u = 0; u < nm; ++u) {
+                        const auto& hu = hits[members[u]];
+                        bool is_pk = true;
+                        for (size_t v = 0; v < nm; ++v) {
+                            if (u == v) continue;
+                            const auto& hv = hits[members[v]];
+                            const int dcv = std::abs(static_cast<int>(hv.col) - static_cast<int>(hu.col));
+                            const int drv = std::abs(static_cast<int>(hv.row) - static_cast<int>(hu.row));
+                            if (dcv <= 1 && drv <= 1) {
+                                if (hv.edep_mev > hu.edep_mev ||
+                                    (hv.edep_mev == hu.edep_mev &&
+                                     (hv.row < hu.row || (hv.row == hu.row && hv.col < hu.col)))) {
+                                    is_pk = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (is_pk) ++n_peaks;
+                    }
+                } else {
+                    n_peaks = 7U;
+                }
+                if (n_peaks == 0U) n_peaks = 1U;
+
+                // Emit exactly min(count, 31) highest-edep subpixels matching 5-bit n_pix field so
+                // batch-local cumsum(where(n_pix>=2, n_pix, 0)) equals ev_raw_ptr with 0 desync.
+                // Note: for rare >31-px showers, sum(subpix q_mip) <= cl.edep_mip (full cluster sum).
+                if (out_r3_subpix != nullptr) {
+                    if (members.size() > 31) {
+                        std::nth_element(
+                            members.begin(),
+                            members.begin() + 31,
+                            members.end(),
+                            [&](uint32_t u, uint32_t v) { return hits[u].edep_mev > hits[v].edep_mev; }
+                        );
+                        members.resize(31);
+                    }
+                    cl.subpix_offset = static_cast<uint32_t>(out_r3_subpix->size());
+                    cl.subpix_count = static_cast<uint8_t>(members.size());
+                    for (uint32_t idx : members) {
+                        const int dcol_i = static_cast<int>(hits[idx].col) - static_cast<int>(a.peak_col);
+                        const int drow_i = static_cast<int>(hits[idx].row) - static_cast<int>(a.peak_row);
+                        const float q_mip = static_cast<float>((static_cast<double>(hits[idx].edep_mev) * 1000.0) / PIXEL_MIP_MEDIAN_KEV);
+                        out_r3_subpix->push_back({
+                            static_cast<int8_t>(std::clamp(dcol_i, -127, 127)),
+                            static_cast<int8_t>(std::clamp(drow_i, -127, 127)),
+                            float32_to_fp16(std::max(0.0f, q_mip))
+                        });
+                    }
+                }
+            }
+            cl.sig_c_q = static_cast<uint8_t>(std::llround(std::clamp(sig_c / 8.0, 0.0, 1.0) * 255.0));
+            cl.sig_r_q = static_cast<uint8_t>(std::llround(std::clamp(sig_r / 8.0, 0.0, 1.0) * 255.0));
+            // Exact zero-centered quantization: rho_cr=0.0 -> 127, [-1,+1] -> [0,254] => (q-127)/127 == 0.0 exact!
+            cl.sig_cr_q = static_cast<uint8_t>(std::clamp<long long>(std::llround(std::clamp(rho_cr, -1.0, 1.0) * 127.0 + 127.0), 0LL, 254LL));
+            const uint8_t npeaks_3b = static_cast<uint8_t>(std::min<uint32_t>(n_peaks, 7U));
+            cl.n_pix_peaks = static_cast<uint8_t>((npix_5b & 0x1FU) | ((npeaks_3b & 0x07U) << 5));
+        }
         out_clusters.push_back(cl);
     }
 }
@@ -655,6 +922,58 @@ inline int8_t true_geometric_region(const Gen5GeomC& g, double x, double y, doub
     return 2; // Fortune_ScintOnly
 }
 
+inline uint8_t compute_sig44_label(const Gen5EventRow& row, int32_t fsl_pdg) {
+    // 44 fine-grained neutrino-interaction & heavy-flavour decay topology classes (0..43)
+    const int l4 = static_cast<int>(row.label_4);
+    const bool has_ch = (row.charm_flag != 0);
+    const bool has_sl = (row.has_semilep_charm_nu != 0);
+    const int n_pi0 = static_cast<int>(row.true_n_pi0);
+    const float e_nu = std::max(row.init_e_gev, 1e-3f);
+    const float y_bj = std::clamp(row.true_e_had_gev / e_nu, 0.0f, 1.0f);
+    if (l4 == 0) {
+        // nue_CC: 0..9
+        if (has_ch) {
+            if (has_sl) return 9;
+            return (row.charm_decay_L3d_mm >= 1.5f) ? 8 : 7;
+        }
+        if (n_pi0 == 0) return (y_bj < 0.35f) ? 0 : 1;
+        if (n_pi0 == 1) return (y_bj < 0.35f) ? 2 : 3;
+        return (y_bj < 0.35f) ? 4 : ((e_nu > 400.0f) ? 6 : 5);
+    }
+    if (l4 == 1) {
+        // numu_CC: 10..21 (split mu- vs mu+, charm, y, n_pi0)
+        const bool is_mup = (fsl_pdg == -13);
+        if (has_ch) {
+            if (has_sl) return is_mup ? 21 : 20;
+            return is_mup ? 19 : 18;
+        }
+        const int base = is_mup ? 14 : 10;
+        if (n_pi0 == 0) return static_cast<uint8_t>(base + ((y_bj < 0.35f) ? 0 : 1));
+        return static_cast<uint8_t>(base + ((y_bj < 0.35f) ? 2 : 3));
+    }
+    if (l4 == 2) {
+        // nutau_CC: 22..35 (split tau_e, tau_mu, tau_had x L3d x pi0 x charm)
+        if (has_ch) return 35;
+        const int tb = static_cast<int>(row.tau_branch);
+        const float l3d = row.tau_decay_L3d_mm;
+        const int lbin = (l3d < 1.0f) ? 0 : ((l3d < 5.0f) ? 1 : 2);
+        if (tb == 0) return static_cast<uint8_t>(22 + lbin); // 22..24 tau->e
+        if (tb == 1) return static_cast<uint8_t>(25 + lbin); // 25..27 tau->mu
+        // tau->had: 28..34
+        if (n_pi0 == 0) return static_cast<uint8_t>(28 + lbin); // 28..30
+        if (n_pi0 == 1) return static_cast<uint8_t>(31 + std::min(lbin, 1)); // 31..32
+        return (lbin >= 1) ? 34 : 33;
+    }
+    // NC: 36..43 (class 43 strictly reserved for NC + charm; non-W184 n_pi0>=1 folded into 42)
+    if (has_ch) return 43;
+    if (row.is_w184 != 0) {
+        if (n_pi0 == 0) return (e_nu > 300.0f) ? 37 : 36;
+        return (n_pi0 >= 2) ? 39 : 38;
+    }
+    if (n_pi0 == 0) return (e_nu > 300.0f) ? 41 : 40;
+    return 42;
+}
+
 // ---------------------------------------------------------------------------
 // Core Single-Chunk RDataFrame Extractor
 // ---------------------------------------------------------------------------
@@ -665,11 +984,18 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
     bool store_csr,
     bool store_csr_truth,
     bool allow_holdout,
-    const std::vector<int32_t>* selected_evt_ids
+    const std::vector<int32_t>* selected_evt_ids,
+    bool input_already_saturated = false,
+    bool input_already_has_enc = false,
+    float sim_diffusion_um = 0.0f,
+    bool export_r3_uncapped = false,
+    bool apply_spec_dedup_0p1mm = false,
+    bool r3_dark_safe_filter = false,
+    bool gen6_mode = false
 ) {
     auto res = std::make_unique<Gen5ChunkResult>();
     int32_t run_id = 0, chunk_id = 0;
-    if (!check_unsealed_root_path(root_path, allow_holdout, run_id, chunk_id, res->error_msg)) {
+    if (!check_unsealed_root_path(root_path, allow_holdout, run_id, chunk_id, res->error_msg, gen6_mode)) {
         res->status = -999;
         return res;
     }
@@ -711,11 +1037,15 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
         auto t_pix_lay = df_pix.Take<ROOT::VecOps::RVec<uint32_t>>("layerID");
         auto t_pix_edep = df_pix.Take<ROOT::VecOps::RVec<float>>("edep");
 
-        const bool want_pix_truth = (extract_truth && store_csr && store_csr_truth);
+        const bool want_pix_truth = (extract_truth && (store_csr || export_r3_uncapped) && store_csr_truth);
         ROOT::RDF::RResultPtr<std::vector<ROOT::VecOps::RVec<uint32_t>>> t_pix_tid;
+        ROOT::RDF::RResultPtr<std::vector<ROOT::VecOps::RVec<uint32_t>>> t_pix_ptid;
+        ROOT::RDF::RResultPtr<std::vector<ROOT::VecOps::RVec<int32_t>>> t_pix_pdg;
         ROOT::RDF::RResultPtr<std::vector<ROOT::VecOps::RVec<bool>>> t_pix_ft, t_pix_fc, t_pix_fe;
         if (want_pix_truth) {
             t_pix_tid = df_pix.Take<ROOT::VecOps::RVec<uint32_t>>("trackID");
+            t_pix_ptid = df_pix.Take<ROOT::VecOps::RVec<uint32_t>>("parentID");
+            t_pix_pdg = df_pix.Take<ROOT::VecOps::RVec<int32_t>>("pdg");
             t_pix_ft = df_pix.Take<ROOT::VecOps::RVec<bool>>("fromTau");
             t_pix_fc = df_pix.Take<ROOT::VecOps::RVec<bool>>("fromCharmedHadron");
             t_pix_fe = df_pix.Take<ROOT::VecOps::RVec<bool>>("fromPrimaryEMShower");
@@ -732,6 +1062,10 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
             res->pix_indptr.push_back(0);
             res->bar_indptr.push_back(0);
             res->spec_indptr.push_back(0);
+            if (export_r3_uncapped) {
+                res->r3_ev_cl_ptr.push_back(0);
+                res->r3_ev_raw_ptr.push_back(0);
+            }
             return res;
         }
 
@@ -907,11 +1241,24 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
         res->pix_indptr.push_back(0);
         res->bar_indptr.push_back(0);
         res->spec_indptr.push_back(0);
+        res->ev_sim_diffusion_um.reserve(est_ev);
+        res->ev_mc_provenance_id.reserve(est_ev);
+        if (extract_truth) {
+            res->sig44_label.reserve(est_ev);
+        }
+        if (export_r3_uncapped) {
+            res->r3_ev_cl_ptr.reserve(est_ev + 1);
+            res->r3_ev_raw_ptr.reserve(est_ev + 1);
+            res->r3_ev_cl_ptr.push_back(0);
+            res->r3_ev_raw_ptr.push_back(0);
+        }
+        const uint8_t prov_id = (input_already_saturated || input_already_has_enc || sim_diffusion_um > 0.0f) ? 1 : 0;
 
         const int8_t label_4_run = (run_id == 10085) ? 0 : (run_id == 10086) ? 1 : (run_id == 10087) ? 2 : 3;
 
         std::vector<RawPixHit> raw_pix;
         std::vector<PixCluster> clusters;
+        std::vector<R3SubPix4B> ev_r3_subpix;
         std::array<double, N_STATIONS * 2 * N_BARS> bar_npe_raw;
         std::array<double, N_STATIONS * 2 * N_BARS> bar_tmin;
         std::array<double, N_STATIONS * 2 * N_BARS> bar_edep_sum;
@@ -989,7 +1336,7 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                         active_bar_keys.push_back(key);
                     }
                     bar_npe_raw[key] += npe_v;
-                    if (std::isfinite(sc_ht[k]) && sc_ht[k] >= 0.0) {
+                    if (std::isfinite(sc_ht[k]) && sc_ht[k] > -0.5) {
                         if (static_cast<double>(sc_ht[k]) < bar_tmin[key]) {
                             bar_tmin[key] = static_cast<double>(sc_ht[k]);
                         }
@@ -1024,7 +1371,10 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
             int n_sat = 0;
 
             for (int key : active_bar_keys) {
-                double npe_obs = std::rint(SIPM_NPIX * (1.0 - std::exp(-bar_npe_raw[key] / SIPM_NPIX)));
+                // Provenance single-saturation guard (G1): skip 2nd SiPM saturation on 48a9e3d inputs!
+                double npe_obs = input_already_saturated
+                    ? std::rint(bar_npe_raw[key])
+                    : std::rint(SIPM_NPIX * (1.0 - std::exp(-bar_npe_raw[key] / SIPM_NPIX)));
                 if (npe_obs < 1.0) continue;
                 uint16_t pe_u16 = static_cast<uint16_t>(std::clamp(npe_obs, 1.0, SIPM_NPIX));
                 bar_pe_grid[key] = pe_u16;
@@ -1038,9 +1388,14 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                 double pe_tobit = -SIPM_NPIX * std::log(1.0 - frac);
                 double e_tobit = pe_tobit / SIPM_EFF_PE_PER_MEV;
 
-                float t_corr = -1.0f;
+                float t_corr = export_r3_uncapped ? -10.0f : -1.0f;
                 if (pe_u16 >= 3 && bar_tmin[key] < 1e17) {
-                    t_corr = static_cast<float>(bar_tmin[key] - BC408_TAU_SCINT_NS / std::max<double>(pe_u16, SIPM_TIME_THR_PE));
+                    if (input_already_saturated) {
+                        // 48a9e3d:ScintSD.cc:353-382 already applied Renyi 3rd-PE time + 0.15 ns TTS
+                        t_corr = static_cast<float>(bar_tmin[key]);
+                    } else {
+                        t_corr = static_cast<float>(bar_tmin[key] - BC408_TAU_SCINT_NS / std::max<double>(pe_u16, SIPM_TIME_THR_PE));
+                    }
                 }
 
                 if (pe_u16 >= static_cast<uint16_t>(SIPM_SAT_FLAG_PE)) ++n_sat;
@@ -1100,36 +1455,44 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                 row.true_bar_edep_mev_sum = static_cast<float>(true_edep_sum);
             }
 
-            if (store_csr) {
+            if (store_csr || export_r3_uncapped) {
                 for (const auto& b : bars_out) {
-                    // Exact 3-channel DAMPE flanks matching observables_frontend.py
-                    uint32_t f_near = 0, f_far = 0, f_long = 0;
-                    const int base_key = (static_cast<int>(b.station) * 2 + static_cast<int>(b.view)) * N_BARS;
-                    for (int db : {-2, -1, 1, 2}) {
-                        int nb = static_cast<int>(b.b_idx) + db;
-                        if (nb >= 0 && nb < N_BARS) f_near += bar_pe_grid[base_key + nb];
-                    }
-                    for (int db : {-6, -5, -4, -3, 3, 4, 5, 6}) {
-                        int nb = static_cast<int>(b.b_idx) + db;
-                        if (nb >= 0 && nb < N_BARS) f_far += bar_pe_grid[base_key + nb];
-                    }
-                    for (int ds : {-1, 1}) {
-                        int ns = static_cast<int>(b.station) + ds;
-                        if (ns >= 0 && ns < N_STATIONS) {
-                            int nbase = (ns * 2 + static_cast<int>(b.view)) * N_BARS;
-                            for (int db = -2; db <= 2; ++db) {
-                                int nb = static_cast<int>(b.b_idx) + db;
-                                if (nb >= 0 && nb < N_BARS) f_long += bar_pe_grid[nbase + nb];
-                            }
-                        }
-                    }
                     res->bar_station.push_back(b.station);
-                    res->bar_view_idx.push_back(static_cast<uint8_t>((b.view << 6) | b.b_idx));
+                    // Canonical Gen6 linear40 encoding (0..39 X, 40..79 Y) in R3 mode;
+                    // preserve legacy bit6 ((view << 6) | b_idx) for Gen5 backward compatibility.
+                    res->bar_view_idx.push_back(
+                        export_r3_uncapped
+                            ? static_cast<uint8_t>(b.view * N_BARS + b.b_idx)
+                            : static_cast<uint8_t>((b.view << 6) | b.b_idx)
+                    );
                     res->bar_pe_sat.push_back(b.pe_sat);
                     res->bar_time_ns.push_back(b.t_corr);
-                    res->bar_flank_near_pe.push_back(static_cast<uint16_t>(std::min<uint32_t>(f_near, 65535U)));
-                    res->bar_flank_far_pe.push_back(static_cast<uint16_t>(std::min<uint32_t>(f_far, 65535U)));
-                    res->bar_flank_long_pe.push_back(static_cast<uint16_t>(std::min<uint32_t>(f_long, 65535U)));
+                    if (store_csr) {
+                        // Exact 3-channel DAMPE flanks matching observables_frontend.py (Gen5 CSR only)
+                        uint32_t f_near = 0, f_far = 0, f_long = 0;
+                        const int base_key = (static_cast<int>(b.station) * 2 + static_cast<int>(b.view)) * N_BARS;
+                        for (int db : {-2, -1, 1, 2}) {
+                            int nb = static_cast<int>(b.b_idx) + db;
+                            if (nb >= 0 && nb < N_BARS) f_near += bar_pe_grid[base_key + nb];
+                        }
+                        for (int db : {-6, -5, -4, -3, 3, 4, 5, 6}) {
+                            int nb = static_cast<int>(b.b_idx) + db;
+                            if (nb >= 0 && nb < N_BARS) f_far += bar_pe_grid[base_key + nb];
+                        }
+                        for (int ds : {-1, 1}) {
+                            int ns = static_cast<int>(b.station) + ds;
+                            if (ns >= 0 && ns < N_STATIONS) {
+                                int nbase = (ns * 2 + static_cast<int>(b.view)) * N_BARS;
+                                for (int db = -2; db <= 2; ++db) {
+                                    int nb = static_cast<int>(b.b_idx) + db;
+                                    if (nb >= 0 && nb < N_BARS) f_long += bar_pe_grid[nbase + nb];
+                                }
+                            }
+                        }
+                        res->bar_flank_near_pe.push_back(static_cast<uint16_t>(std::min<uint32_t>(f_near, 65535U)));
+                        res->bar_flank_far_pe.push_back(static_cast<uint16_t>(std::min<uint32_t>(f_far, 65535U)));
+                        res->bar_flank_long_pe.push_back(static_cast<uint16_t>(std::min<uint32_t>(f_long, 65535U)));
+                    }
                     if (extract_truth && store_csr_truth) {
                         res->bar_true_edep_mev.push_back(b.true_edep);
                     }
@@ -1137,7 +1500,7 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
             }
 
             // ---------------------------------------------------------------
-            // B. Silicon Pixel Digitization + 8-Connected Clustering + 4,096 Cap
+            // B. Silicon Pixel Digitization + 8-Connected Clustering + Uncapped R3 / Gen5 4,096 Cap
             // ---------------------------------------------------------------
             raw_pix.clear();
             if (p_idx >= 0) {
@@ -1148,6 +1511,8 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                 const size_t n_px_raw = px_row.size();
                 raw_pix.reserve(n_px_raw);
                 const bool have_pix_truth = want_pix_truth && ((*t_pix_ft)[p_idx].size() == n_px_raw);
+                const bool have_pix_ptid = have_pix_truth && ((*t_pix_ptid)[p_idx].size() == n_px_raw);
+                const bool have_pix_pdg = have_pix_truth && ((*t_pix_pdg)[p_idx].size() == n_px_raw);
                 for (size_t k = 0; k < n_px_raw; ++k) {
                     uint32_t lay = px_lay[k];
                     uint32_t r = px_row[k];
@@ -1157,16 +1522,34 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                         c >= static_cast<uint32_t>(geom.nx)) {
                         continue;
                     }
-                    double e_noisy = static_cast<double>(px_edep[k]) + rng.normal(PIXEL_ENC_MEV);
-                    if (e_noisy < PIXEL_THR_MEV) continue;
+                    // Provenance single-ENC guard (G1): on 48a9e3d (input_already_has_enc == true),
+                    // PixelSD.cc:191-224 already applied 10 e- ENC ONLY for the >=100 e- threshold
+                    // check while writing NOISELESS edep (so genuine diffused edge pixels can have
+                    // 0 < edep < 0.000360 MeV) and all 16,489 noiseless 0.000360 MeV dark pixels.
+                    double e_noisy = input_already_has_enc
+                        ? static_cast<double>(px_edep[k])
+                        : (static_cast<double>(px_edep[k]) + rng.normal(PIXEL_ENC_MEV));
+                    if (input_already_has_enc) {
+                        if (e_noisy <= 0.0) continue;
+                    } else {
+                        if (e_noisy < PIXEL_THR_MEV) continue;
+                    }
                     uint8_t orig = 4;
                     int32_t tid_v = 0;
+                    int32_t ptid_v = -1;
+                    int32_t pdg_v = 0;
                     if (have_pix_truth) {
                         tid_v = static_cast<int32_t>((*t_pix_tid)[p_idx][k]);
+                        if (have_pix_ptid) {
+                            ptid_v = static_cast<int32_t>((*t_pix_ptid)[p_idx][k]);
+                        }
+                        if (have_pix_pdg) {
+                            pdg_v = (*t_pix_pdg)[p_idx][k];
+                        }
                         if ((*t_pix_ft)[p_idx][k]) orig = 1;
                         else if ((*t_pix_fc)[p_idx][k]) orig = 2;
                         else if ((*t_pix_fe)[p_idx][k]) orig = 3;
-                        else if (tid_v <= 40) orig = 0;
+                        else if (tid_v > 0 && tid_v <= 40) orig = 0;
                         else orig = 4;
                     }
                     raw_pix.push_back({
@@ -1175,17 +1558,36 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                         static_cast<uint16_t>(c),
                         static_cast<float>(e_noisy),
                         orig,
-                        tid_v
+                        tid_v,
+                        ptid_v,
+                        pdg_v
                     });
                 }
             }
 
-            cluster_pixels_8conn(raw_pix, geom, clusters);
+            cluster_pixels_8conn(
+                raw_pix,
+                geom,
+                clusters,
+                export_r3_uncapped ? &ev_r3_subpix : nullptr,
+                export_r3_uncapped
+            );
+
+            // Optional disk dark-safe pre-filter in R3 mode (off by default so EDmamba sees all 16,489 dark hits)
+            if (export_r3_uncapped && r3_dark_safe_filter) {
+                clusters.erase(
+                    std::remove_if(clusters.begin(), clusters.end(), [](const PixCluster& cl) {
+                        return (cl.n_pix < 2) && (cl.edep_mip <= 0.24f);
+                    }),
+                    clusters.end()
+                );
+            }
+
             const int32_t n_raw_cl = static_cast<int32_t>(clusters.size());
             row.n_raw_clusters = n_raw_cl;
 
-            // Exact axis-prioritized 4,096 retention matching observables_frontend.py
-            if (n_raw_cl > N_MAX_CLUSTERS) {
+            // Gen5 legacy mode: axis-prioritized 4,096 retention; Gen6 R3 mode: 0.00% truncation (uncapped)!
+            if ((!export_r3_uncapped) && (n_raw_cl > N_MAX_CLUSTERS)) {
                 double ax = axis_x_mm, ay = axis_y_mm;
                 if (!have_scint_axis && !clusters.empty()) {
                     std::vector<float> xs(clusters.size()), ys(clusters.size());
@@ -1230,6 +1632,35 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                     if (extract_truth && store_csr_truth) {
                         res->pix_origin.push_back(cl.origin);
                         res->pix_dom_tid.push_back(cl.dom_tid);
+                        res->pix_parent_tid.push_back(cl.parent_tid);
+                        res->pix_dom_pdg.push_back(cl.dom_pdg);
+                    }
+                }
+                if (export_r3_uncapped) {
+                    R3Cluster14B r3c{
+                        cl.plane,
+                        cl.peak_col,
+                        cl.peak_row,
+                        cl.dc_box,
+                        cl.dr_box,
+                        cl.emax_q,
+                        cl.sig_c_q,
+                        cl.sig_r_q,
+                        cl.sig_cr_q,
+                        cl.n_pix_peaks,
+                        float32_to_fp16(std::max(0.0f, cl.edep_mip))
+                    };
+                    res->r3_clusters.push_back(r3c);
+                    if (cl.subpix_count >= 2) {
+                        for (uint8_t s = 0; s < cl.subpix_count; ++s) {
+                            res->r3_raw_subpix.push_back(ev_r3_subpix[cl.subpix_offset + s]);
+                        }
+                    }
+                    if ((!store_csr) && extract_truth && store_csr_truth) {
+                        res->pix_origin.push_back(cl.origin);
+                        res->pix_dom_tid.push_back(cl.dom_tid);
+                        res->pix_parent_tid.push_back(cl.parent_tid);
+                        res->pix_dom_pdg.push_back(cl.dom_pdg);
                     }
                 }
             }
@@ -1270,31 +1701,82 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
             std::vector<SpecHit> spec_hits;
             std::array<std::vector<SpecHit>, 3> inbore_by_st;
             int16_t n_inbore = 0, n_nonbore = 0;
+            const bool do_spec_dedup = apply_spec_dedup_0p1mm || export_r3_uncapped;
             if (f_idx >= 0) {
                 const auto& fh_tid = v_fh_tid[f_idx];
                 const auto& fh_x = v_fh_x[f_idx];
                 const auto& fh_y = v_fh_y[f_idx];
                 const auto& fh_z = v_fh_z[f_idx];
-                for (size_t k = 0; k < fh_tid.size(); ++k) {
-                    int st = fh_tid[k];
-                    if (st < 0 || st > 2) continue;
-                    float hx = fh_x[k], hy = fh_y[k], hz = fh_z[k];
-                    if (!std::isfinite(hx) || !std::isfinite(hy) || !std::isfinite(hz)) continue;
-                    float r_b = std::hypot(hx - static_cast<float>(MAGNET_BORE_X_MM),
-                                           hy - static_cast<float>(MAGNET_BORE_Y_MM));
-                    int8_t zone = (r_b < static_cast<float>(IN_BORE_R_MAX_MM)) ? 1 :
-                                  (r_b > static_cast<float>(NON_BORE_R_MIN_MM)) ? -1 : 0;
-                    SpecHit sh{static_cast<uint8_t>(st), zone, hx, hy, r_b};
-                    spec_hits.push_back(sh);
-                    if (zone == 1) {
-                        ++n_inbore;
-                        inbore_by_st[st].push_back(sh);
-                    } else if (zone == -1) {
-                        ++n_nonbore;
+                if (do_spec_dedup) {
+                    struct DedupAccum {
+                        double sx, sy;
+                        int cnt;
+                    };
+                    std::array<std::vector<DedupAccum>, 3> dedup_st;
+                    constexpr double r2_dedup = static_cast<double>(SPEC_DEDUP_RADIUS_MM) * static_cast<double>(SPEC_DEDUP_RADIUS_MM);
+                    for (size_t k = 0; k < fh_tid.size(); ++k) {
+                        int st = fh_tid[k];
+                        if (st < 0 || st > 2) continue;
+                        float hx = fh_x[k], hy = fh_y[k], hz = fh_z[k];
+                        if (!std::isfinite(hx) || !std::isfinite(hy) || !std::isfinite(hz)) continue;
+                        bool merged = false;
+                        for (auto& acc : dedup_st[st]) {
+                            double mx = acc.sx / acc.cnt;
+                            double my = acc.sy / acc.cnt;
+                            double dx = static_cast<double>(hx) - mx;
+                            double dy = static_cast<double>(hy) - my;
+                            if (dx * dx + dy * dy < r2_dedup) {
+                                acc.sx += static_cast<double>(hx);
+                                acc.sy += static_cast<double>(hy);
+                                acc.cnt += 1;
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            dedup_st[st].push_back({static_cast<double>(hx), static_cast<double>(hy), 1});
+                        }
+                    }
+                    for (int st = 0; st < 3; ++st) {
+                        for (const auto& acc : dedup_st[st]) {
+                            float hx = static_cast<float>(acc.sx / acc.cnt);
+                            float hy = static_cast<float>(acc.sy / acc.cnt);
+                            float r_b = std::hypot(hx - static_cast<float>(MAGNET_BORE_X_MM),
+                                                   hy - static_cast<float>(MAGNET_BORE_Y_MM));
+                            int8_t zone = (r_b < static_cast<float>(IN_BORE_R_MAX_MM)) ? 1 :
+                                          (r_b > static_cast<float>(NON_BORE_R_MIN_MM)) ? -1 : 0;
+                            SpecHit sh{static_cast<uint8_t>(st), zone, hx, hy, r_b};
+                            spec_hits.push_back(sh);
+                            if (zone == 1) {
+                                ++n_inbore;
+                                inbore_by_st[st].push_back(sh);
+                            } else if (zone == -1) {
+                                ++n_nonbore;
+                            }
+                        }
+                    }
+                } else {
+                    for (size_t k = 0; k < fh_tid.size(); ++k) {
+                        int st = fh_tid[k];
+                        if (st < 0 || st > 2) continue;
+                        float hx = fh_x[k], hy = fh_y[k], hz = fh_z[k];
+                        if (!std::isfinite(hx) || !std::isfinite(hy) || !std::isfinite(hz)) continue;
+                        float r_b = std::hypot(hx - static_cast<float>(MAGNET_BORE_X_MM),
+                                               hy - static_cast<float>(MAGNET_BORE_Y_MM));
+                        int8_t zone = (r_b < static_cast<float>(IN_BORE_R_MAX_MM)) ? 1 :
+                                      (r_b > static_cast<float>(NON_BORE_R_MIN_MM)) ? -1 : 0;
+                        SpecHit sh{static_cast<uint8_t>(st), zone, hx, hy, r_b};
+                        spec_hits.push_back(sh);
+                        if (zone == 1) {
+                            ++n_inbore;
+                            inbore_by_st[st].push_back(sh);
+                        } else if (zone == -1) {
+                            ++n_nonbore;
+                        }
                     }
                 }
             }
-            if (store_csr) {
+            if (store_csr || export_r3_uncapped) {
                 for (const auto& sh : spec_hits) {
                     res->spec_station.push_back(sh.st);
                     res->spec_zone.push_back(sh.zone);
@@ -1595,12 +2077,22 @@ inline std::unique_ptr<Gen5ChunkResult> extract_single_chunk_rdf(
                 } else {
                     row.true_nomad_cos_philH = 0.0f;
                 }
+                res->sig44_label.push_back(compute_sig44_label(row, ev.fslPDG));
+            } else if (extract_truth) {
+                // Missing event-tree truth sentinel (255 = ignore_index; never collides with class 0!)
+                res->sig44_label.push_back(255);
             }
 
             res->events.push_back(row);
+            res->ev_sim_diffusion_um.push_back(sim_diffusion_um);
+            res->ev_mc_provenance_id.push_back(prov_id);
             res->pix_indptr.push_back(static_cast<uint32_t>(res->pix_plane.size()));
             res->bar_indptr.push_back(static_cast<uint32_t>(res->bar_station.size()));
             res->spec_indptr.push_back(static_cast<uint32_t>(res->spec_station.size()));
+            if (export_r3_uncapped) {
+                res->r3_ev_cl_ptr.push_back(static_cast<int64_t>(res->r3_clusters.size()));
+                res->r3_ev_raw_ptr.push_back(static_cast<int64_t>(res->r3_raw_subpix.size()));
+            }
         }
 
         res->status = 0;
@@ -1767,6 +2259,99 @@ GEN5_API const float* gen5_spec_x_mm(const void* handle) {
 }
 GEN5_API const float* gen5_spec_y_mm(const void* handle) {
     return static_cast<const gen5::Gen5ChunkResult*>(handle)->spec_y_mm.data();
+}
+
+// ---------------------------------------------------------------------------
+// Gen6 Priority-#1 Lossless R3 & Provenance-Guarded C ABI Extensions
+// ---------------------------------------------------------------------------
+GEN5_API void* gen6_extract_chunk(
+    const char* root_path,
+    const gen5::Gen5GeomC* geom,
+    int32_t extract_truth,
+    int32_t store_csr,
+    int32_t store_csr_truth,
+    int32_t allow_holdout,
+    const int32_t* sel_evt_ids,
+    int32_t n_sel_evts,
+    int32_t input_already_saturated,
+    int32_t input_already_has_enc,
+    float sim_diffusion_um,
+    int32_t export_r3_uncapped,
+    int32_t apply_spec_dedup_0p1mm,
+    int32_t r3_dark_safe_filter
+) {
+    std::vector<int32_t> sel_vec;
+    const std::vector<int32_t>* sel_ptr = nullptr;
+    if (sel_evt_ids != nullptr && n_sel_evts > 0) {
+        sel_vec.assign(sel_evt_ids, sel_evt_ids + n_sel_evts);
+        sel_ptr = &sel_vec;
+    }
+    auto res = gen5::extract_single_chunk_rdf(
+        std::string(root_path),
+        *geom,
+        extract_truth != 0,
+        store_csr != 0,
+        store_csr_truth != 0,
+        allow_holdout != 0,
+        sel_ptr,
+        input_already_saturated != 0,
+        input_already_has_enc != 0,
+        sim_diffusion_um,
+        export_r3_uncapped != 0,
+        apply_spec_dedup_0p1mm != 0,
+        r3_dark_safe_filter != 0,
+        true  // gen6_mode: blocks retired r==15, r==13, and r==12 unless allow_holdout
+    );
+    return static_cast<void*>(res.release());
+}
+
+GEN5_API int64_t gen6_r3_cluster_size() {
+    return static_cast<int64_t>(sizeof(gen5::R3Cluster14B));
+}
+GEN5_API int64_t gen6_r3_subpix_size() {
+    return static_cast<int64_t>(sizeof(gen5::R3SubPix4B));
+}
+GEN5_API int64_t gen6_n_r3_clusters(const void* handle) {
+    return static_cast<int64_t>(static_cast<const gen5::Gen5ChunkResult*>(handle)->r3_clusters.size());
+}
+GEN5_API const void* gen6_r3_clusters_ptr(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->r3_clusters;
+    return v.empty() ? nullptr : static_cast<const void*>(v.data());
+}
+GEN5_API const int64_t* gen6_r3_ev_cl_ptr(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->r3_ev_cl_ptr;
+    return v.empty() ? nullptr : v.data();
+}
+GEN5_API int64_t gen6_n_r3_subpix(const void* handle) {
+    return static_cast<int64_t>(static_cast<const gen5::Gen5ChunkResult*>(handle)->r3_raw_subpix.size());
+}
+GEN5_API const void* gen6_r3_subpix_ptr(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->r3_raw_subpix;
+    return v.empty() ? nullptr : static_cast<const void*>(v.data());
+}
+GEN5_API const int64_t* gen6_r3_ev_raw_ptr(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->r3_ev_raw_ptr;
+    return v.empty() ? nullptr : v.data();
+}
+GEN5_API const int32_t* gen6_pix_parent_tid(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->pix_parent_tid;
+    return v.empty() ? nullptr : v.data();
+}
+GEN5_API const int32_t* gen6_pix_dom_pdg(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->pix_dom_pdg;
+    return v.empty() ? nullptr : v.data();
+}
+GEN5_API const uint8_t* gen6_sig44_label(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->sig44_label;
+    return v.empty() ? nullptr : v.data();
+}
+GEN5_API const float* gen6_ev_sim_diffusion_um(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->ev_sim_diffusion_um;
+    return v.empty() ? nullptr : v.data();
+}
+GEN5_API const uint8_t* gen6_ev_mc_provenance_id(const void* handle) {
+    const auto& v = static_cast<const gen5::Gen5ChunkResult*>(handle)->ev_mc_provenance_id;
+    return v.empty() ? nullptr : v.data();
 }
 
 } // extern "C"
