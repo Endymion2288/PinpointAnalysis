@@ -3046,14 +3046,19 @@ class PinpointFullPixFrontend(nn.Module):
         else:
             self.kalman_net = None
 
-        eff_floor_mm = 0.150 if vertex_kink_mode == "legacy_billoir_150um" else float(ndive_sigma_reg_min_mm)
+        use_floorless_kink = vertex_kink_mode == "floorless_triplet_ndive2"
+        self.use_floorless_kink = use_floorless_kink
+        eff_floor_mm = float(ndive_sigma_reg_min_mm) if use_floorless_kink else 0.150
+        self.eff_floor_mm = eff_floor_mm
         self.ndive_v2 = NDIVEBilloirV2(
             d_si=d_si,
             n_trk_slots=n_trk_slots,
             n_vtx_slots=n_vtx_slots,
             ndive_sigma_reg_min_mm=eff_floor_mm,
         )
-        self.ipt_collimator = IPTSpecCollimator(d_hidden=max(160, d_si))
+        self.ipt_collimator: IPTSpecCollimator | None = (
+            IPTSpecCollimator(d_hidden=max(160, d_si)) if use_floorless_kink else None
+        )
 
         # Zero-truth 6D cross-plane micron kink surprise operator (kept at inference)
         self.kink_surprise_head = nn.Sequential(
@@ -3312,12 +3317,17 @@ class PinpointFullPixFrontend(nn.Module):
         )
 
         # 7. Stage-6 Zero-Scatter IPT (12..14) <-> Smeared Spectrometer Collimator
-        if spec_out is not None:
+        if self.ipt_collimator is not None and spec_out is not None:
             ipt_out = self.ipt_collimator(tri_out["trk_state_ipt"], spec_out)
         else:
+            n_sp = (
+                int(spec_out["spec_xyz_mm"].shape[1])
+                if (spec_out is not None and "spec_xyz_mm" in spec_out)
+                else 8
+            )
             ipt_out = {
                 "ipt_spec_stitched_feat": torch.zeros((n_act, 4, 8), dtype=torch.float32, device=dev),
-                "ipt_spec_chi2": torch.zeros((n_act, 8), dtype=torch.float32, device=dev),
+                "ipt_spec_chi2": torch.zeros((n_act, n_sp), dtype=torch.float32, device=dev),
             }
 
         # Global PID [Shared || Unique] silicon representations

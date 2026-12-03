@@ -552,6 +552,12 @@ def generate_freeze_manifest(
     return manifest
 
 
+def _collate_eval_varlen(
+    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+) -> tuple[Any, dict[str, torch.Tensor]]:
+    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pinpoint-Gen6 Unified Evaluator, FlopCounterMode Profiler & Freeze Manifest CLI")
     p.add_argument("--config", type=str, required=True, help="Path to Gen6 YAML config.")
@@ -562,6 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--log-every", type=int, default=200, help="Print evaluation progress every N batches.")
     p.add_argument("--max-batches", type=int, default=None)
     p.add_argument("--authorize-gen6-holdout-r12", action="store_true", help="Unlock r==12 ONLY with verified freeze manifest.")
     p.add_argument("--freeze-manifest", type=str, default=None, help="Path to SHA-256 freeze manifest.")
@@ -582,6 +589,7 @@ def evaluate_dataset(
     amp_dtype: torch.dtype | None = None,
     authorize_gen6_holdout_r12: bool = False,
     freeze_manifest_path: str | Path | None = None,
+    log_every: int = 200,
 ) -> dict[str, Any]:
     """Run pure-observable evaluation over R3 mmap shards and compute full Gen6 scorecard."""
     model.eval()
@@ -593,22 +601,34 @@ def evaluate_dataset(
         authorize_gen6_holdout_r12=authorize_gen6_holdout_r12,
         freeze_manifest_path=freeze_manifest_path,
     )
+    n_workers = int(num_workers)
     loader = DataLoader(
         ds,
         batch_size=int(batch_size),
         shuffle=False,
-        num_workers=int(num_workers),
-        collate_fn=lambda batch: collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True),
+        num_workers=n_workers,
+        pin_memory=(dev.type == "cuda"),
+        persistent_workers=False,
+        prefetch_factor=(2 if n_workers > 0 else None),
+        collate_fn=_collate_eval_varlen,
     )
 
     p4_list, sc_list, y4_list, reg_list = [], [], [], []
     ch_list, w184_list, ch_logit_list, w_ht_list = [], [], [], []
     pv_pred_list, pv_sc_list, pv_true_list = [], [], []
     sv_pred_list, sv_true_list, has_sv_list = [], [], []
+    n_total_ev = len(ds)
+    n_seen_ev = 0
+    n_log = max(0, int(log_every))
+    t0 = time.perf_counter()
+    batches_done = 0
     for b_idx, (obs_b, meta_b) in enumerate(loader):
         if max_batches is not None and b_idx >= int(max_batches):
             break
-        obs_dev = {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in obs_b.items()}
+        obs_dev = {
+            k: (v.to(dev, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+            for k, v in obs_b.items()
+        }
         with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
             out = model(obs_dev)
         p4_list.append(out["probs4"].float().cpu().numpy())
@@ -638,8 +658,27 @@ def evaluate_dataset(
         if sv_flag_key is not None:
             has_sv_list.append(meta_b[sv_flag_key].bool().cpu().numpy())
 
+        batches_done += 1
+        n_seen_ev += int(y4_np.shape[0])
+        if n_log > 0 and (batches_done % n_log == 0):
+            dt = max(time.perf_counter() - t0, 1e-6)
+            print(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Eval/batch] "
+                f"batches={batches_done} events={n_seen_ev}/{n_total_ev} "
+                f"evt/s={float(n_seen_ev) / dt:.1f}",
+                flush=True,
+            )
+
+    del loader
     if not p4_list:
         return {}
+    dt_tot = max(time.perf_counter() - t0, 1e-6)
+    print(
+        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Eval/done] "
+        f"batches={batches_done} events={n_seen_ev}/{n_total_ev} "
+        f"elapsed_s={dt_tot:.2f} evt/s={float(n_seen_ev) / dt_tot:.1f}",
+        flush=True,
+    )
     n_b = len(p4_list)
     return compute_scorecard_metrics(
         np.concatenate(p4_list, axis=0),
@@ -734,6 +773,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 amp_dtype=amp_dtype,
                 authorize_gen6_holdout_r12=bool(args.authorize_gen6_holdout_r12),
                 freeze_manifest_path=args.freeze_manifest,
+                log_every=int(args.log_every),
             )
 
         if args.write_freeze_manifest is not None:

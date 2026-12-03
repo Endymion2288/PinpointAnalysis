@@ -17,13 +17,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import random
+import time
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 from analysis.flavour.gen6.config import (
     Gen6Config,
@@ -608,8 +612,154 @@ class Phase0CPretrainWrapper(nn.Module):
         }
 
 
+def _seed_everything(seed: int) -> None:
+    s = int(seed)
+    random.seed(s)
+    np.random.seed(s)
+    torch.manual_seed(s)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(s)
+
+
+def _capture_rng_state(dev: torch.device) -> dict[str, Any]:
+    cuda_state = None
+    if dev.type == "cuda" and torch.cuda.is_available():
+        cuda_state = torch.cuda.get_rng_state(dev).cpu()
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state().cpu(),
+        "cuda": cuda_state,
+    }
+
+
+def _restore_rng_state(
+    rng_state: Mapping[str, Any] | None,
+    *,
+    dev: torch.device,
+    fallback_seed: int,
+    start_epoch: int,
+) -> None:
+    if isinstance(rng_state, Mapping):
+        py_s = rng_state.get("python")
+        if py_s is not None:
+            random.setstate(py_s)
+        np_s = rng_state.get("numpy")
+        if np_s is not None:
+            np.random.set_state(np_s)
+        th_s = rng_state.get("torch")
+        if isinstance(th_s, torch.Tensor):
+            torch.set_rng_state(th_s.to(device="cpu", dtype=torch.uint8))
+        cu_s = rng_state.get("cuda")
+        if dev.type == "cuda" and torch.cuda.is_available() and isinstance(cu_s, torch.Tensor):
+            torch.cuda.set_rng_state(cu_s.to(device="cpu", dtype=torch.uint8), dev)
+    elif start_epoch > 0:
+        _seed_everything(int(fallback_seed) + 10007 * int(start_epoch))
+
+
+class _MixedLabelSSLDataset(Dataset):
+    """Picklable tagged wrapper multiplexing labeled MC (`src=0`) and Pure-SSL (`src=1`) datasets."""
+
+    def __init__(self, lab_ds: Dataset, ssl_ds: Dataset) -> None:
+        self.lab_ds = lab_ds
+        self.ssl_ds = ssl_ds
+
+    def __len__(self) -> int:
+        return len(self.lab_ds) + len(self.ssl_ds)
+
+    def __getitem__(self, tag_idx: tuple[int, int]) -> tuple[int, Any]:
+        src, idx = tag_idx
+        if int(src) == 0:
+            return 0, self.lab_ds[int(idx)]
+        return 1, self.ssl_ds[int(idx)]
+
+
+def _collate_mixed_ssl_tagged(
+    tagged_batch: Sequence[tuple[int, tuple[Mapping[str, Any], Mapping[str, Any]]]],
+) -> tuple[Any, dict[str, torch.Tensor]]:
+    lab_items = [item for src, item in tagged_batch if int(src) == 0]
+    ssl_items = [item for src, item in tagged_batch if int(src) == 1]
+    return collate_pure_ssl_mixed_batch(lab_items, ssl_items, scatter_cal_grid=True)
+
+
+def _collate_phase0c_varlen(
+    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+) -> tuple[Any, dict[str, torch.Tensor]]:
+    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True)
+
+
 def _to_device_dict(d: Mapping[str, Any], dev: torch.device) -> dict[str, Any]:
     return {k: (v.to(dev, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in d.items()}
+
+
+def _materialize_phase0c_losses(diag: Mapping[str, torch.Tensor]) -> dict[str, float]:
+    return {k: float(v.detach().cpu()) for k, v in diag.items()}
+
+
+def _gpu_peak_mb(dev: torch.device) -> float:
+    if dev.type == "cuda" and torch.cuda.is_available():
+        return float(torch.cuda.max_memory_allocated(dev)) / (1024.0 ** 2)
+    return 0.0
+
+
+def _log_phase0c_progress(
+    *,
+    tag: str,
+    epoch: int,
+    n_epochs: int,
+    step: int,
+    total_steps: int,
+    lr: float,
+    evt_per_s: float,
+    losses: Mapping[str, float],
+    dev: torch.device,
+) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(
+        f"[{ts}] [Phase0C/{tag}] ep={epoch + 1}/{max(1, n_epochs)} "
+        f"step={step}/{total_steps} lr={lr:.3e} evt/s={evt_per_s:.1f} "
+        f"total={float(losses.get('loss_total', 0.0)):.4f} "
+        f"jepa={float(losses.get('loss_jepa', 0.0)):.4f} "
+        f"tobit={float(losses.get('loss_tobit', 0.0)):.4f} "
+        f"srd={float(losses.get('loss_srd', 0.0)):.4f} "
+        f"sigreg={float(losses.get('loss_sigreg', 0.0)):.4f} "
+        f"gpu_peak_mb={_gpu_peak_mb(dev):.1f}",
+        flush=True,
+    )
+
+
+def _save_phase0c_checkpoint(
+    path: Path,
+    *,
+    epoch: int,
+    step: int,
+    cfg: Gen6Config,
+    model: PinpointGen6UnifiedNet,
+    wrapper: Phase0CPretrainWrapper,
+    opt: HybridMuonAdamW,
+    sched: WSDScheduler,
+    scaler: torch.amp.GradScaler,
+    last_losses: Mapping[str, float],
+) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    dev = next(model.parameters()).device
+    payload: dict[str, Any] = {
+        "epoch": int(epoch),
+        "step": int(step),
+        "config_sha256": cfg.config_sha256(),
+        "model_state_dict": model.state_dict(),
+        "wrapper_state_dict": wrapper.state_dict(),
+        "optimizer_state_dict": opt.state_dict(),
+        "scheduler_state_dict": sched.state_dict(),
+        "rng_state": _capture_rng_state(dev),
+        "last_losses": dict(last_losses),
+    }
+    if scaler.is_enabled():
+        payload["scaler_state_dict"] = scaler.state_dict()
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+    return str(path)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -625,8 +775,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--epochs", type=int, default=8)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-batches per optimizer step (>= 1).")
     p.add_argument("--ssl-per-batch", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--log-every", type=int, default=200, help="Sync & print progress every N steps (and at epoch end).")
     p.add_argument("--max-steps", type=int, default=None, help="Optional hard step cap (useful for smoke tests).")
     p.add_argument("--grad-clip", type=float, default=5.0)
     return p
@@ -640,11 +792,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     )
     with guard:
         cfg, raw_yaml = load_gen6_yaml_bundle(args.config)
-        torch.manual_seed(int(args.seed))
+        _seed_everything(int(args.seed))
         dev = torch.device(args.device if torch.cuda.is_available() else "cpu")
         amp_dtype = select_gen6_amp_dtype(dev)
         use_amp = (amp_dtype in (torch.float16, torch.bfloat16)) and (dev.type == "cuda")
         use_scaler = use_amp and (amp_dtype == torch.float16)
+        log_every = max(0, int(args.log_every))
+        grad_accum = int(args.grad_accum)
+        if grad_accum < 1:
+            raise ValueError(f"--grad-accum must be >= 1, got {grad_accum}")
 
         model = PinpointGen6UnifiedNet(cfg).to(dev)
         wrapper = Phase0CPretrainWrapper(cfg).to(dev)
@@ -668,92 +824,226 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     n_ssl_per_batch=n_ssl_b,
                     seed=int(args.seed),
                 )
-                steps_per_epoch = len(sampler)
+                n_micro_per_epoch = len(sampler)
             else:
                 sampler = None
-                steps_per_epoch = max(1, (len(lab_ds) + int(args.batch_size) - 1) // int(args.batch_size))
+                n_micro_per_epoch = max(1, (len(lab_ds) + int(args.batch_size) - 1) // int(args.batch_size))
+            steps_per_epoch = max(1, (n_micro_per_epoch + grad_accum - 1) // grad_accum)
         else:
             lab_ds = None
             ssl_ds = None
             sampler = None
             steps_per_epoch = int(args.max_steps) if args.max_steps is not None else (2 if args.smoke_test_only else 0)
 
-        total_steps = max(1, int(args.epochs) * max(1, steps_per_epoch))
+        n_epochs = int(args.epochs)
+        total_steps = max(1, n_epochs * max(1, steps_per_epoch))
         if args.max_steps is not None:
             total_steps = min(total_steps, int(args.max_steps))
         sched = WSDScheduler(opt, total_steps=total_steps)
 
         start_step = 0
+        start_epoch = 0
+        last_completed_epoch = -1
+        last_losses: dict[str, float] = {}
         if args.resume is not None and Path(args.resume).is_file():
             ckpt = torch.load(args.resume, map_location=dev, weights_only=False)
+            ckpt_sha = ckpt.get("config_sha256")
+            cur_sha = cfg.config_sha256()
+            if ckpt_sha is not None and str(ckpt_sha) != cur_sha:
+                raise ValueError(
+                    f"Phase-0C --resume config_sha256 mismatch: checkpoint={ckpt_sha} vs current={cur_sha}."
+                )
             model.load_state_dict(ckpt["model_state_dict"])
             if "wrapper_state_dict" in ckpt:
                 wrapper.load_state_dict(ckpt["wrapper_state_dict"])
             if "optimizer_state_dict" in ckpt:
                 opt.load_state_dict(ckpt["optimizer_state_dict"])
-            if "scheduler_state_dict" in ckpt:
-                sched.load_state_dict(ckpt["scheduler_state_dict"])
             start_step = int(ckpt.get("step", 0))
+            last_completed_epoch = int(ckpt.get("epoch", -1))
+            start_epoch = max(0, last_completed_epoch + 1)
+            if "scheduler_state_dict" in ckpt:
+                sd_sched = ckpt["scheduler_state_dict"]
+                if int(sd_sched.get("total_steps", -1)) == total_steps:
+                    sched.load_state_dict(sd_sched)
+                else:
+                    saved_base = sd_sched.get("base_lrs")
+                    if isinstance(saved_base, (list, tuple)) and len(saved_base) == len(opt.param_groups):
+                        sched.base_lrs = [float(x) for x in saved_base]
+                    if start_step > 0:
+                        sched.step(max(0, start_step - 1))
+                    sched.last_step = start_step
+            if "scaler_state_dict" in ckpt and scaler.is_enabled():
+                scaler.load_state_dict(ckpt["scaler_state_dict"])
+            if isinstance(ckpt.get("last_losses"), Mapping):
+                last_losses = {k: float(v) for k, v in ckpt["last_losses"].items()}
+            _restore_rng_state(
+                ckpt.get("rng_state"),
+                dev=dev,
+                fallback_seed=int(args.seed),
+                start_epoch=start_epoch,
+            )
 
         model.train()
         wrapper.train()
         step = start_step
-        last_losses: dict[str, float] = {}
+        last_diag: dict[str, torch.Tensor] | None = None
+        logged_step = -1
+        latest_ckpt_path: str | None = None
 
-        def _run_one_step(obs_b: Mapping[str, Any], meta_b: Mapping[str, Any] | None) -> None:
-            nonlocal step, last_losses
+        def _run_one_step(
+            obs_b: Mapping[str, Any],
+            meta_b: Mapping[str, Any] | None,
+            *,
+            accum_steps: int = 1,
+            is_accum_start: bool = True,
+            is_accum_end: bool = True,
+        ) -> dict[str, torch.Tensor]:
+            nonlocal step
             obs_dev = _to_device_dict(obs_b, dev)
             if augmentor is not None:
                 obs_dev = augmentor(obs_dev, sigma_target_um=getattr(cfg, "diffsensor_sigma_um", None))
             meta_dev = _to_device_dict(meta_b, dev) if meta_b is not None else None
 
-            opt.zero_grad(set_to_none=True)
+            if is_accum_start:
+                opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
                 loss, diag = wrapper.compute_loss(model, obs_dev, meta_dev)
+            scaled_loss = loss / float(accum_steps) if accum_steps > 1 else loss
             if use_scaler:
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_([p for _, p in all_params], float(args.grad_clip))
-                scaler.step(opt)
-                scaler.update()
+                scaler.scale(scaled_loss).backward()
+                if is_accum_end:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_([p for _, p in all_params], float(args.grad_clip))
+                    scaler.step(opt)
+                    scaler.update()
             else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_([p for _, p in all_params], float(args.grad_clip))
-                opt.step()
-            sched.step(step)
-            step += 1
-            # Log metrics outside backward/step
-            last_losses = {k: float(v.detach().cpu()) for k, v in diag.items()}
+                scaled_loss.backward()
+                if is_accum_end:
+                    torch.nn.utils.clip_grad_norm_([p for _, p in all_params], float(args.grad_clip))
+                    opt.step()
+            if is_accum_end:
+                sched.step(step)
+                step += 1
+            return diag
 
         if lab_ds is not None:
-            for ep in range(int(args.epochs)):
+            out_dir = Path(args.output_dir)
+            n_workers = int(args.num_workers)
+            if sampler is not None and ssl_ds is not None:
+                mixed_ds = _MixedLabelSSLDataset(lab_ds, ssl_ds)
+                loader: DataLoader = DataLoader(
+                    mixed_ds,
+                    batch_sampler=sampler,
+                    num_workers=n_workers,
+                    pin_memory=(dev.type == "cuda"),
+                    persistent_workers=(n_workers > 0),
+                    prefetch_factor=(2 if n_workers > 0 else None),
+                    collate_fn=_collate_mixed_ssl_tagged,
+                )
+            else:
+                loader = DataLoader(
+                    lab_ds,
+                    batch_size=int(args.batch_size),
+                    shuffle=True,
+                    num_workers=n_workers,
+                    pin_memory=(dev.type == "cuda"),
+                    persistent_workers=(n_workers > 0),
+                    prefetch_factor=(2 if n_workers > 0 else None),
+                    collate_fn=_collate_phase0c_varlen,
+                )
+
+            win_t0 = time.perf_counter()
+            win_events = 0
+            for ep in range(start_epoch, n_epochs):
                 if args.max_steps is not None and step >= int(args.max_steps):
                     break
-                if sampler is not None and ssl_ds is not None:
+                if sampler is not None:
                     sampler.set_epoch(ep)
-                    for idx_list in sampler:
-                        if args.max_steps is not None and step >= int(args.max_steps):
-                            break
-                        lab_items = [lab_ds[i] for src, i in idx_list if src == 0]
-                        ssl_items = [ssl_ds[i] for src, i in idx_list if src == 1]
-                        obs_b, meta_b = collate_pure_ssl_mixed_batch(lab_items, ssl_items, scatter_cal_grid=True)
-                        _run_one_step(obs_b, meta_b)
-                else:
-                    loader = DataLoader(
-                        lab_ds,
-                        batch_size=int(args.batch_size),
-                        shuffle=True,
-                        num_workers=int(args.num_workers),
-                        collate_fn=lambda batch: collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True),
+                ep_hit_max_steps = False
+                ep_last_diag: dict[str, torch.Tensor] | None = None
+                n_micro_ep = len(loader)
+                cur_accum_window = grad_accum
+                for mb_idx, (obs_b, meta_b) in enumerate(loader):
+                    if args.max_steps is not None and step >= int(args.max_steps):
+                        ep_hit_max_steps = True
+                        break
+                    is_accum_start = (mb_idx % grad_accum) == 0
+                    is_last_mb = (mb_idx + 1) == n_micro_ep
+                    is_accum_end = ((mb_idx + 1) % grad_accum == 0) or is_last_mb
+                    if is_accum_start:
+                        cur_accum_window = min(grad_accum, n_micro_ep - mb_idx)
+
+                    bsz_cur = int(obs_b["o_route"].shape[0])
+                    diag = _run_one_step(
+                        obs_b,
+                        meta_b,
+                        accum_steps=cur_accum_window,
+                        is_accum_start=is_accum_start,
+                        is_accum_end=is_accum_end,
                     )
-                    for obs_b, meta_b in loader:
-                        if args.max_steps is not None and step >= int(args.max_steps):
-                            break
-                        _run_one_step(obs_b, meta_b)
+                    last_diag = diag
+                    ep_last_diag = diag
+                    win_events += bsz_cur
+                    if is_accum_end and log_every > 0 and (step % log_every == 0):
+                        last_losses = _materialize_phase0c_losses(diag)
+                        dt = max(time.perf_counter() - win_t0, 1e-6)
+                        _log_phase0c_progress(
+                            tag="step",
+                            epoch=ep,
+                            n_epochs=n_epochs,
+                            step=step,
+                            total_steps=total_steps,
+                            lr=float(opt.param_groups[0]["lr"]),
+                            evt_per_s=float(win_events) / dt,
+                            losses=last_losses,
+                            dev=dev,
+                        )
+                        logged_step = step
+                        win_t0 = time.perf_counter()
+                        win_events = 0
+
+                if ep_last_diag is not None and step != logged_step:
+                    last_losses = _materialize_phase0c_losses(ep_last_diag)
+                    dt = max(time.perf_counter() - win_t0, 1e-6)
+                    _log_phase0c_progress(
+                        tag="epoch_end" if not ep_hit_max_steps else "max_steps",
+                        epoch=ep,
+                        n_epochs=n_epochs,
+                        step=step,
+                        total_steps=total_steps,
+                        lr=float(opt.param_groups[0]["lr"]),
+                        evt_per_s=float(win_events) / dt,
+                        losses=last_losses,
+                        dev=dev,
+                    )
+                    logged_step = step
+                    win_t0 = time.perf_counter()
+                    win_events = 0
+
+                if not ep_hit_max_steps:
+                    last_completed_epoch = ep
+                    latest_ckpt_path = _save_phase0c_checkpoint(
+                        out_dir / "latest.pt",
+                        epoch=ep,
+                        step=step,
+                        cfg=cfg,
+                        model=model,
+                        wrapper=wrapper,
+                        opt=opt,
+                        sched=sched,
+                        scaler=scaler,
+                        last_losses=last_losses,
+                    )
+            del loader
         elif args.smoke_test_only:
             n_smoke = int(args.max_steps) if args.max_steps is not None else 2
             bsz_s = min(int(args.batch_size), 4)
-            for s_i in range(n_smoke):
+            win_t0 = time.perf_counter()
+            win_events = 0
+            n_micro_smoke = n_smoke * grad_accum
+            for s_i in range(n_micro_smoke):
+                is_accum_start = (s_i % grad_accum) == 0
+                is_accum_end = ((s_i + 1) % grad_accum) == 0
                 obs_b = make_synthetic_gen6_batch(
                     batch_size=bsz_s,
                     clusters_per_event=24,
@@ -766,41 +1056,90 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     "is_labeled_mc": torch.ones((bsz_s,), dtype=torch.bool, device=dev),
                     "sig44_label": torch.arange(bsz_s, dtype=torch.int64, device=dev) % 44,
                 }
-                _run_one_step(obs_b, meta_b)
+                diag = _run_one_step(
+                    obs_b,
+                    meta_b,
+                    accum_steps=grad_accum,
+                    is_accum_start=is_accum_start,
+                    is_accum_end=is_accum_end,
+                )
+                last_diag = diag
+                win_events += bsz_s
+                if is_accum_end and log_every > 0 and (step % log_every == 0):
+                    last_losses = _materialize_phase0c_losses(diag)
+                    dt = max(time.perf_counter() - win_t0, 1e-6)
+                    _log_phase0c_progress(
+                        tag="smoke",
+                        epoch=0,
+                        n_epochs=1,
+                        step=step,
+                        total_steps=total_steps,
+                        lr=float(opt.param_groups[0]["lr"]),
+                        evt_per_s=float(win_events) / dt,
+                        losses=last_losses,
+                        dev=dev,
+                    )
+                    logged_step = step
+                    win_t0 = time.perf_counter()
+                    win_events = 0
+            if last_diag is not None and step != logged_step:
+                last_losses = _materialize_phase0c_losses(last_diag)
+                dt = max(time.perf_counter() - win_t0, 1e-6)
+                _log_phase0c_progress(
+                    tag="smoke_final",
+                    epoch=0,
+                    n_epochs=1,
+                    step=step,
+                    total_steps=total_steps,
+                    lr=float(opt.param_groups[0]["lr"]),
+                    evt_per_s=float(win_events) / dt,
+                    losses=last_losses,
+                    dev=dev,
+                )
 
         ckpt_path: str | None = None
-        if args.train_shards or args.output_dir:
-            if args.train_shards:
-                out_dir = Path(args.output_dir)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                ckpt_file = out_dir / "phase0c_final.pt"
-                torch.save(
+        if args.train_shards:
+            out_dir = Path(args.output_dir)
+            ckpt_path = _save_phase0c_checkpoint(
+                out_dir / "phase0c_final.pt",
+                epoch=last_completed_epoch,
+                step=step,
+                cfg=cfg,
+                model=model,
+                wrapper=wrapper,
+                opt=opt,
+                sched=sched,
+                scaler=scaler,
+                last_losses=last_losses,
+            )
+            (out_dir / "phase0c_summary.json").write_text(
+                json.dumps(
                     {
+                        "epoch": last_completed_epoch,
                         "step": step,
-                        "config_sha256": cfg.config_sha256(),
-                        "model_state_dict": model.state_dict(),
-                        "wrapper_state_dict": wrapper.state_dict(),
-                        "optimizer_state_dict": opt.state_dict(),
-                        "scheduler_state_dict": sched.state_dict(),
+                        "grad_accum": grad_accum,
                         "last_losses": last_losses,
+                        "config_sha256": cfg.config_sha256(),
+                        "latest_checkpoint": latest_ckpt_path,
                     },
-                    ckpt_file,
-                )
-                ckpt_path = str(ckpt_file)
-                (out_dir / "phase0c_summary.json").write_text(
-                    json.dumps({"step": step, "last_losses": last_losses, "config_sha256": cfg.config_sha256()}, indent=2),
-                    encoding="utf-8",
-                )
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
 
         return {
             "status": "completed_smoke" if args.smoke_test_only else "completed",
+            "start_epoch": start_epoch,
+            "last_completed_epoch": last_completed_epoch,
             "steps_executed": step,
+            "grad_accum": grad_accum,
             "config_sha256": cfg.config_sha256(),
             "signoff": signoff_info,
             "amp_dtype": str(amp_dtype),
             "n_params": sum(p.numel() for p in model.parameters()),
             "lr_last": sched.lr_multiplier(max(0, step - 1)),
             "last_losses": last_losses,
+            "latest_checkpoint": latest_ckpt_path,
             "checkpoint": ckpt_path,
             "yaml_keys": sorted(raw_yaml.keys()),
         }

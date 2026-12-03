@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import random
+import time
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -195,6 +199,58 @@ class Phase2TailTrainer:
         }
 
 
+def _seed_everything(seed: int) -> None:
+    s = int(seed)
+    random.seed(s)
+    np.random.seed(s)
+    torch.manual_seed(s)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(s)
+
+
+def _collate_phase2_varlen(
+    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+) -> tuple[Any, dict[str, torch.Tensor]]:
+    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True)
+
+
+def _materialize_phase2_metrics(step_out: Mapping[str, torch.Tensor]) -> dict[str, float]:
+    return {k: float(v.detach().cpu()) for k, v in step_out.items()}
+
+
+def _gpu_peak_mb(dev: torch.device) -> float:
+    if dev.type == "cuda" and torch.cuda.is_available():
+        return float(torch.cuda.max_memory_allocated(dev)) / (1024.0 ** 2)
+    return 0.0
+
+
+def _log_phase2_progress(
+    *,
+    tag: str,
+    epoch: int,
+    n_epochs: int,
+    step: int,
+    total_steps: int,
+    lr: float,
+    evt_per_s: float,
+    metrics: Mapping[str, float],
+    dev: torch.device,
+) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(
+        f"[{ts}] [Phase2/{tag}] ep={epoch + 1}/{max(1, n_epochs)} "
+        f"step={step}/{total_steps} lr={lr:.3e} evt/s={evt_per_s:.1f} "
+        f"total={float(metrics.get('total_loss', 0.0)):.4f} "
+        f"sopa={float(metrics.get('loss_sopa', 0.0)):.4f} "
+        f"inf={float(metrics.get('loss_inferno', 0.0)):.4f} "
+        f"mart={float(metrics.get('loss_mart', 0.0)):.4f} "
+        f"kl={float(metrics.get('loss_kl', 0.0)):.4f} "
+        f"z0_prof={float(metrics.get('z0_prof', 0.0)):.3f} "
+        f"gpu_peak_mb={_gpu_peak_mb(dev):.1f}",
+        flush=True,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pinpoint-Gen6 Phase-2 Zero-Drift Tail-HydraLoRA + INFERNO-v2 CLI")
     p.add_argument("--config", type=str, required=True, help="Path to Gen6 YAML config.")
@@ -211,6 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-clip", type=float, default=None, help="Override optimizer.grad_clip_norm.")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--log-every", type=int, default=200, help="Sync & print progress every N steps (and at epoch end).")
     p.add_argument("--seed", type=int, default=101)
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--epochs", type=int, default=8)
@@ -243,9 +300,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     )
     with guard:
         cfg, raw_yaml = load_gen6_yaml_bundle(args.config)
-        torch.manual_seed(int(args.seed))
+        _seed_everything(int(args.seed))
         dev = torch.device(args.device if torch.cuda.is_available() else "cpu")
         amp_dtype = select_gen6_amp_dtype(dev)
+        log_every = max(0, int(args.log_every))
 
         # Wire YAML stage2_tail & optimizer sections (CLI overrides ONLY when explicitly supplied!)
         opt_cfg = raw_yaml.get("optimizer", {}) if isinstance(raw_yaml.get("optimizer"), Mapping) else {}
@@ -300,16 +358,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         digitizer = DifferentiablePinpointDigitizer().to(dev)
         nu_det_shifts = torch.eye(6, dtype=torch.float32)
 
+        ds: Gen6MmapR3Dataset | None = None
         pair_stream: Iterable[tuple[Mapping[str, Any], Mapping[str, Any]]] | None = None
         if args.train_shards:
             ds = Gen6MmapR3Dataset(args.train_shards, include_truth=True)
             if len(ds) > 0:
+                n_workers = int(args.num_workers)
                 pair_stream = DataLoader(
                     ds,
                     batch_size=int(args.batch_size),
                     shuffle=False,
-                    num_workers=int(args.num_workers),
-                    collate_fn=lambda batch: collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True),
+                    num_workers=n_workers,
+                    pin_memory=(dev.type == "cuda"),
+                    persistent_workers=False,
+                    prefetch_factor=(2 if n_workers > 0 else None),
+                    collate_fn=_collate_phase2_varlen,
                 )
         elif args.smoke_test_only:
             bsz_s = min(int(args.batch_size), 8)
@@ -334,20 +397,34 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         edges_refreshed_epochs = 0
         if pair_stream is not None:
             # 1. Single streaming pass into frozen trunk caching (ZERO raw obs_batches buffered in RAM!)
+            t_cache0 = time.perf_counter()
             meta_list: list[dict[str, torch.Tensor]] = []
             cache = trainer.wrapper.precompute_frozen_trunk_cache(
                 _stream_obs_and_collect_meta(pair_stream, meta_list),
                 digitizer=digitizer,
                 nu_det_shifts=nu_det_shifts,
                 device=dev,
+                amp_dtype=amp_dtype,
+                cache_dtype=torch.float16,
+                n_total_hint=(len(ds) if ds is not None else None),
+                log_every=log_every,
             )
+            del pair_stream
             cat_meta: dict[str, torch.Tensor] = {}
             if meta_list:
                 for k in meta_list[0].keys():
                     if all(k in m for m in meta_list):
                         cat_meta[k] = torch.cat([m[k] for m in meta_list], dim=0)
+            del meta_list
 
             n_tot = int(cache["h_l0_nominal"].shape[0])
+            dt_cache = max(time.perf_counter() - t_cache0, 1e-6)
+            print(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Phase2/cache] "
+                f"cached_events={n_tot} elapsed_s={dt_cache:.2f} evt/s={float(n_tot) / dt_cache:.1f} "
+                f"gpu_peak_mb={_gpu_peak_mb(dev):.1f}",
+                flush=True,
+            )
             # Assign persistent dataset-level positive IDs when pos_idx is absent or negative (-1)
             n_pos_max = int(trainer.sopa_loss.n_pos_max)
             y4_cat = cat_meta.get("label_4", cat_meta.get("y4"))
@@ -374,53 +451,98 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             )
             bsz_c = min(int(args.batch_size), max(1, n_tot))
             n_steps_ep = max(1, (n_tot + bsz_c - 1) // bsz_c)
-            total_steps = max(1, int(args.epochs) * n_steps_ep)
+            n_epochs = int(args.epochs)
+            total_steps = max(1, n_epochs * n_steps_ep)
             if args.max_steps is not None:
                 total_steps = min(total_steps, int(args.max_steps))
             trainer.scheduler = WSDScheduler(trainer.optimizer, total_steps=total_steps)
 
             # 2. Fast top-4 HydraLoRA cached training loop (frozen Stage-1 W0 never re-executed!)
-            for ep in range(int(args.epochs)):
+            logged_step = -1
+            win_t0 = time.perf_counter()
+            win_events = 0
+            for ep in range(n_epochs):
                 if args.max_steps is not None and trainer.step_count >= int(args.max_steps):
                     break
                 perm = torch.randperm(n_tot)
+                ep_hit_max_steps = False
+                ep_last_step_out: dict[str, torch.Tensor] | None = None
                 for start in range(0, n_tot, bsz_c):
                     if args.max_steps is not None and trainer.step_count >= int(args.max_steps):
+                        ep_hit_max_steps = True
                         break
                     idx = perm[start : start + bsz_c]
-                    mb_meta = {k: v[idx].to(dev) for k, v in cat_meta.items()}
+                    mb_meta = {k: v[idx].to(dev, non_blocking=True) for k, v in cat_meta.items()}
                     step_out = trainer.train_step_from_cache(
-                        cache["h_l0_nominal"][idx].to(dev),
-                        cache["s_tau_frozen"][idx].to(dev),
-                        cache["regime_obs_id"][idx].to(dev),
+                        cache["h_l0_nominal"][idx].to(dev, non_blocking=True),
+                        cache["s_tau_frozen"][idx].to(dev, non_blocking=True),
+                        cache["regime_obs_id"][idx].to(dev, non_blocking=True),
                         mb_meta,
-                        h_l0_nuis_pm=cache["h_l0_nuis_pm"][idx].to(dev) if "h_l0_nuis_pm" in cache else None,
-                        s_tau_nuis_pm=cache["s_tau_nuis_pm"][idx].to(dev) if "s_tau_nuis_pm" in cache else None,
+                        h_l0_nuis_pm=cache["h_l0_nuis_pm"][idx].to(dev, non_blocking=True) if "h_l0_nuis_pm" in cache else None,
+                        s_tau_nuis_pm=cache["s_tau_nuis_pm"][idx].to(dev, non_blocking=True) if "s_tau_nuis_pm" in cache else None,
                     )
-                    last_metrics = {k: float(v.detach().cpu()) for k, v in step_out.items()}
+                    ep_last_step_out = step_out
+                    win_events += int(idx.shape[0])
+                    if log_every > 0 and (trainer.step_count % log_every == 0):
+                        last_metrics = _materialize_phase2_metrics(step_out)
+                        dt = max(time.perf_counter() - win_t0, 1e-6)
+                        _log_phase2_progress(
+                            tag="step",
+                            epoch=ep,
+                            n_epochs=n_epochs,
+                            step=trainer.step_count,
+                            total_steps=total_steps,
+                            lr=float(trainer.optimizer.param_groups[0]["lr"]),
+                            evt_per_s=float(win_events) / dt,
+                            metrics=last_metrics,
+                            dev=dev,
+                        )
+                        logged_step = trainer.step_count
+                        win_t0 = time.perf_counter()
+                        win_events = 0
+
+                if ep_last_step_out is not None and trainer.step_count != logged_step:
+                    last_metrics = _materialize_phase2_metrics(ep_last_step_out)
+                    dt = max(time.perf_counter() - win_t0, 1e-6)
+                    _log_phase2_progress(
+                        tag="epoch_end" if not ep_hit_max_steps else "max_steps",
+                        epoch=ep,
+                        n_epochs=n_epochs,
+                        step=trainer.step_count,
+                        total_steps=total_steps,
+                        lr=float(trainer.optimizer.param_groups[0]["lr"]),
+                        evt_per_s=float(win_events) / dt,
+                        metrics=last_metrics,
+                        dev=dev,
+                    )
+                    logged_step = trainer.step_count
+                    win_t0 = time.perf_counter()
+                    win_events = 0
 
                 # Refresh INFERNO soft-quantile bin edges once per epoch on current s_np to track score drift
-                with torch.no_grad():
-                    trainer.wrapper.eval()
-                    s_cur_chunks: list[torch.Tensor] = []
-                    for st_e in range(0, n_tot, bsz_c):
-                        sl = slice(st_e, min(n_tot, st_e + bsz_c))
-                        out_e = trainer.wrapper.forward_from_cached_trunk(
-                            cache["h_l0_nominal"][sl].to(dev),
-                            cache["s_tau_frozen"][sl].to(dev),
-                            cache["regime_obs_id"][sl].to(dev),
+                if not ep_hit_max_steps:
+                    with torch.no_grad():
+                        trainer.wrapper.eval()
+                        s_cur_chunks: list[torch.Tensor] = []
+                        for st_e in range(0, n_tot, bsz_c):
+                            sl = slice(st_e, min(n_tot, st_e + bsz_c))
+                            out_e = trainer.wrapper.forward_from_cached_trunk(
+                                cache["h_l0_nominal"][sl].to(dev),
+                                cache["s_tau_frozen"][sl].to(dev),
+                                cache["regime_obs_id"][sl].to(dev),
+                            )
+                            s_cur_chunks.append(out_e["s_np"].detach())
+                        trainer.inferno_loss.update_edges_from_scores(
+                            torch.cat(s_cur_chunks, dim=0),
+                            cache["regime_obs_id"].to(dev),
                         )
-                        s_cur_chunks.append(out_e["s_np"].detach())
-                    trainer.inferno_loss.update_edges_from_scores(
-                        torch.cat(s_cur_chunks, dim=0),
-                        cache["regime_obs_id"].to(dev),
-                    )
-                    edges_refreshed_epochs += 1
+                        edges_refreshed_epochs += 1
 
             if args.train_shards:
                 out_dir = Path(args.output_dir)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 ckpt_file = out_dir / "phase2_hydralora_final.pt"
+                tmp_ckpt = ckpt_file.with_suffix(ckpt_file.suffix + ".tmp")
                 # Save only trainable HydraLoRA + tail head weights (Stage-1 W0 is immutable!)
                 lora_sd = {
                     k: v for k, v in trainer.wrapper.state_dict().items()
@@ -435,8 +557,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         "scheduler_state_dict": trainer.scheduler.state_dict(),
                         "last_metrics": last_metrics,
                     },
-                    ckpt_file,
+                    tmp_ckpt,
                 )
+                os.replace(tmp_ckpt, ckpt_file)
                 ckpt_path = str(ckpt_file)
                 (out_dir / "phase2_summary.json").write_text(
                     json.dumps({"step": trainer.step_count, "last_metrics": last_metrics, "config_sha256": cfg.config_sha256()}, indent=2),

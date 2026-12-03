@@ -17,6 +17,7 @@ Zero BatchNorm, zero `.item()`/`.any()` host syncs, strictly single-event i.i.d.
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, Iterable, Mapping
 
 import torch
@@ -242,7 +243,7 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         """Run ONLY the top-4 HydraLoRA blocks + residual tail head."""
         dev = h_l0.device
         reg_w = self._regime_simplex(regime_obs_id.to(dev))
-        h = h_l0
+        h = h_l0.float()
         for blk in self.top_tail_blocks:
             h = blk(h, reg_w)
 
@@ -302,6 +303,10 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         digitizer: nn.Module | None = None,
         nu_det_shifts: torch.Tensor | None = None,
         device: torch.device | str | None = None,
+        amp_dtype: torch.dtype | None = None,
+        cache_dtype: torch.dtype = torch.float16,
+        n_total_hint: int | None = None,
+        log_every: int = 0,
     ) -> dict[str, torch.Tensor]:
         """Run frozen lower 80% Stage-1 model ONCE before Phase-2 to cache nominal & +-nu_k H^(L0).
 
@@ -310,17 +315,32 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             digitizer: Optional Layer-0 `DifferentiablePinpointDigitizer` for +-1sigma nuisance shifts.
             nu_det_shifts: Optional `(P_det, 6)` nuisance shift vectors (each row applied as +shift and -shift).
             device: Target device for running frozen forward pass.
+            amp_dtype: Optional autocast dtype (e.g., `torch.bfloat16` or `torch.float16`) for frozen Stage-1 passes.
+            cache_dtype: CPU storage dtype for `h_l0_nominal` and `h_l0_nuis_pm` (default `torch.float16`, 2x smaller).
+            n_total_hint: Optional total event count to preallocate CPU output buffers and eliminate 2x `torch.cat` RAM spike.
+            log_every: Print periodic `[Phase2/cache]` progress every N batches when `> 0`.
 
         Returns:
-            Dictionary with concatenated CPU tensors:
-              - `h_l0_nominal`: (N_tot, d_trunk) float32
+            Dictionary with CPU tensors:
+              - `h_l0_nominal`: (N_tot, ..., d_trunk) `cache_dtype`
               - `s_tau_frozen`: (N_tot,) float32
               - `regime_obs_id`: (N_tot,) int64
-              - `h_l0_nuis_pm`: (N_tot, P_det, 2, d_trunk) float32 (if `nu_det_shifts` provided)
+              - `h_l0_nuis_pm`: (N_tot, P_det, 2, ..., d_trunk) `cache_dtype` (if `nu_det_shifts` provided)
               - `s_tau_nuis_pm`: (N_tot, P_det, 2) float32 (if `nu_det_shifts` provided)
         """
         self.frozen_stage1_model.eval()
         dev = torch.device(device) if device is not None else next(self.parameters()).device
+        use_amp = (amp_dtype in (torch.float16, torch.bfloat16)) and (dev.type == "cuda")
+        n_hint = int(n_total_hint) if (n_total_hint is not None and int(n_total_hint) > 0) else 0
+        use_prealloc = n_hint > 0
+        n_log = max(0, int(log_every))
+
+        pre_h_nom: torch.Tensor | None = None
+        pre_s_tau: torch.Tensor | None = None
+        pre_reg: torch.Tensor | None = None
+        pre_h_nuis: torch.Tensor | None = None
+        pre_s_nuis: torch.Tensor | None = None
+        offset = 0
 
         h_nom_list: list[torch.Tensor] = []
         s_tau_list: list[torch.Tensor] = []
@@ -328,27 +348,31 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         h_nuis_list: list[torch.Tensor] = []
         s_nuis_list: list[torch.Tensor] = []
 
+        shifts_dev = nu_det_shifts.to(dev, dtype=torch.float32) if nu_det_shifts is not None else None
+        p_det = int(shifts_dev.shape[0]) if shifts_dev is not None else 0
+        t0 = time.perf_counter()
+        batches_done = 0
+
         for raw_batch in batches:
             batch = {
-                k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in raw_batch.items()
+                k: (v.to(dev, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                for k, v in raw_batch.items()
             }
             nom_in = digitizer(batch, nu_det=None, eval_canonical=True) if digitizer is not None else batch
-            nom_out = self.frozen_stage1_model(nom_in)
-            h_nom = self._extract_trunk_repr(nom_out, self.d_trunk).float()
-            s_tau = nom_out["s_tau"].float()
-            bsz = s_tau.shape[0]
-            reg = (
-                batch["regime_obs_id"].long().to(dev)
+            with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                nom_out = self.frozen_stage1_model(nom_in)
+            h_nom_cpu = self._extract_trunk_repr(nom_out, self.d_trunk).to(dtype=cache_dtype).cpu()
+            s_tau_cpu = nom_out["s_tau"].float().cpu()
+            bsz = int(s_tau_cpu.shape[0])
+            reg_cpu = (
+                batch["regime_obs_id"].long().cpu()
                 if "regime_obs_id" in batch
-                else torch.full((bsz,), 2, dtype=torch.long, device=dev)
+                else torch.full((bsz,), 2, dtype=torch.int64)
             )
-            h_nom_list.append(h_nom.cpu())
-            s_tau_list.append(s_tau.cpu())
-            reg_list.append(reg.cpu())
 
-            if nu_det_shifts is not None:
-                p_det = nu_det_shifts.shape[0]
-                shifts_dev = nu_det_shifts.to(dev, dtype=torch.float32)
+            h_nuis_cpu: torch.Tensor | None = None
+            s_nuis_cpu: torch.Tensor | None = None
+            if shifts_dev is not None:
                 pm_h_pairs = []
                 pm_s_pairs = []
                 for k_idx in range(p_det):
@@ -359,25 +383,100 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                     else:
                         b_plus = batch
                         b_minus = batch
-                    out_p = self.frozen_stage1_model(b_plus)
-                    out_m = self.frozen_stage1_model(b_minus)
-                    h_p = self._extract_trunk_repr(out_p, self.d_trunk).float()
-                    h_m = self._extract_trunk_repr(out_m, self.d_trunk).float()
+                    with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                        out_p = self.frozen_stage1_model(b_plus)
+                        out_m = self.frozen_stage1_model(b_minus)
+                    h_p = self._extract_trunk_repr(out_p, self.d_trunk).to(dtype=cache_dtype)
+                    h_m = self._extract_trunk_repr(out_m, self.d_trunk).to(dtype=cache_dtype)
                     s_p = out_p["s_tau"].float()
                     s_m = out_m["s_tau"].float()
-                    pm_h_pairs.append(torch.stack([h_p, h_m], dim=1))  # (B, 2, D)
+                    pm_h_pairs.append(torch.stack([h_p, h_m], dim=1))  # (B, 2, ..., D)
                     pm_s_pairs.append(torch.stack([s_p, s_m], dim=1))  # (B, 2)
-                h_nuis_list.append(torch.stack(pm_h_pairs, dim=1).cpu())  # (B, P_det, 2, D)
-                s_nuis_list.append(torch.stack(pm_s_pairs, dim=1).cpu())  # (B, P_det, 2)
+                h_nuis_cpu = torch.stack(pm_h_pairs, dim=1).to(dtype=cache_dtype).cpu()  # (B, P_det, 2, ..., D)
+                s_nuis_cpu = torch.stack(pm_s_pairs, dim=1).float().cpu()  # (B, P_det, 2)
 
-        cache: dict[str, torch.Tensor] = {
-            "h_l0_nominal": torch.cat(h_nom_list, dim=0),
-            "s_tau_frozen": torch.cat(s_tau_list, dim=0),
-            "regime_obs_id": torch.cat(reg_list, dim=0),
+            if use_prealloc:
+                if pre_h_nom is None:
+                    pre_h_nom = torch.empty((n_hint, *h_nom_cpu.shape[1:]), dtype=cache_dtype)
+                    pre_s_tau = torch.empty((n_hint, *s_tau_cpu.shape[1:]), dtype=torch.float32)
+                    pre_reg = torch.empty((n_hint, *reg_cpu.shape[1:]), dtype=torch.int64)
+                    if h_nuis_cpu is not None and s_nuis_cpu is not None:
+                        pre_h_nuis = torch.empty((n_hint, *h_nuis_cpu.shape[1:]), dtype=cache_dtype)
+                        pre_s_nuis = torch.empty((n_hint, *s_nuis_cpu.shape[1:]), dtype=torch.float32)
+                if offset + bsz <= n_hint:
+                    pre_h_nom[offset : offset + bsz].copy_(h_nom_cpu)
+                    assert pre_s_tau is not None and pre_reg is not None
+                    pre_s_tau[offset : offset + bsz].copy_(s_tau_cpu)
+                    pre_reg[offset : offset + bsz].copy_(reg_cpu)
+                    if pre_h_nuis is not None and pre_s_nuis is not None and h_nuis_cpu is not None and s_nuis_cpu is not None:
+                        pre_h_nuis[offset : offset + bsz].copy_(h_nuis_cpu)
+                        pre_s_nuis[offset : offset + bsz].copy_(s_nuis_cpu)
+                else:
+                    # Clean fallback when actual event count exceeds n_total_hint
+                    if offset > 0:
+                        assert pre_s_tau is not None and pre_reg is not None
+                        h_nom_list.append(pre_h_nom[:offset].clone())
+                        s_tau_list.append(pre_s_tau[:offset].clone())
+                        reg_list.append(pre_reg[:offset].clone())
+                        if pre_h_nuis is not None and pre_s_nuis is not None:
+                            h_nuis_list.append(pre_h_nuis[:offset].clone())
+                            s_nuis_list.append(pre_s_nuis[:offset].clone())
+                    pre_h_nom = pre_s_tau = pre_reg = pre_h_nuis = pre_s_nuis = None
+                    use_prealloc = False
+                    h_nom_list.append(h_nom_cpu)
+                    s_tau_list.append(s_tau_cpu)
+                    reg_list.append(reg_cpu)
+                    if h_nuis_cpu is not None and s_nuis_cpu is not None:
+                        h_nuis_list.append(h_nuis_cpu)
+                        s_nuis_list.append(s_nuis_cpu)
+            else:
+                h_nom_list.append(h_nom_cpu)
+                s_tau_list.append(s_tau_cpu)
+                reg_list.append(reg_cpu)
+                if h_nuis_cpu is not None and s_nuis_cpu is not None:
+                    h_nuis_list.append(h_nuis_cpu)
+                    s_nuis_list.append(s_nuis_cpu)
+
+            offset += bsz
+            batches_done += 1
+            if n_log > 0 and (batches_done % n_log == 0):
+                dt = max(time.perf_counter() - t0, 1e-6)
+                tot_str = f"/{n_hint}" if n_hint > 0 else ""
+                print(
+                    f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Phase2/cache] "
+                    f"batches={batches_done} events={offset}{tot_str} "
+                    f"evt/s={float(offset) / dt:.1f} dtype={cache_dtype}",
+                    flush=True,
+                )
+
+        if use_prealloc and pre_h_nom is not None:
+            assert pre_s_tau is not None and pre_reg is not None
+            cache: dict[str, torch.Tensor] = {
+                "h_l0_nominal": pre_h_nom if offset == n_hint else pre_h_nom[:offset].clone(),
+                "s_tau_frozen": pre_s_tau if offset == n_hint else pre_s_tau[:offset].clone(),
+                "regime_obs_id": pre_reg if offset == n_hint else pre_reg[:offset].clone(),
+            }
+            if pre_h_nuis is not None and pre_s_nuis is not None:
+                cache["h_l0_nuis_pm"] = pre_h_nuis if offset == n_hint else pre_h_nuis[:offset].clone()
+                cache["s_tau_nuis_pm"] = pre_s_nuis if offset == n_hint else pre_s_nuis[:offset].clone()
+            return cache
+
+        h_nom_cat = torch.cat(h_nom_list, dim=0)
+        h_nom_list.clear()
+        s_tau_cat = torch.cat(s_tau_list, dim=0)
+        s_tau_list.clear()
+        reg_cat = torch.cat(reg_list, dim=0)
+        reg_list.clear()
+        cache = {
+            "h_l0_nominal": h_nom_cat,
+            "s_tau_frozen": s_tau_cat,
+            "regime_obs_id": reg_cat,
         }
         if h_nuis_list:
             cache["h_l0_nuis_pm"] = torch.cat(h_nuis_list, dim=0)
+            h_nuis_list.clear()
             cache["s_tau_nuis_pm"] = torch.cat(s_nuis_list, dim=0)
+            s_nuis_list.clear()
         return cache
 
     def forward_from_cached_trunk(
@@ -391,7 +490,7 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         """Fast Phase-2 training entry executing ONLY top-4 HydraLoRA blocks + tail head.
 
         Args:
-            h_l0_nominal: (B, ..., d_trunk) cached nominal trunk output.
+            h_l0_nominal: (B, ..., d_trunk) cached nominal trunk output (fp16/bf16/fp32; cast to fp32 internally).
             s_tau_frozen: (B,) detached Stage-1 base logit.
             regime_obs_id: (B,) int64 observable regime index in [0..3].
             h_l0_nuis_pm: Optional (B, P_det, 2, ..., d_trunk) cached (+nu_k, -nu_k) trunk outputs.
@@ -401,7 +500,7 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             Dictionary with `s_np (B,)`, `delta_phi (B,)`, and (if `h_l0_nuis_pm` is provided)
             exact paired nuisance score shifts `delta_g_nuis (B, P_det) = 0.5 * (g(x^(+k)) - g(x^(-k)))`.
         """
-        s_np, delta_phi = self._run_tail_blocks(h_l0_nominal, s_tau_frozen, regime_obs_id)
+        s_np, delta_phi = self._run_tail_blocks(h_l0_nominal.float(), s_tau_frozen.float(), regime_obs_id)
         res: dict[str, torch.Tensor] = {
             "s_np": s_np,
             "delta_phi": delta_phi,
@@ -410,10 +509,10 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             p_det = h_l0_nuis_pm.shape[1]
             deltas = []
             for k_idx in range(p_det):
-                h_plus = h_l0_nuis_pm[:, k_idx, 0]
-                h_minus = h_l0_nuis_pm[:, k_idx, 1]
-                s_plus = s_tau_nuis_pm[:, k_idx, 0] if s_tau_nuis_pm is not None else s_tau_frozen
-                s_minus = s_tau_nuis_pm[:, k_idx, 1] if s_tau_nuis_pm is not None else s_tau_frozen
+                h_plus = h_l0_nuis_pm[:, k_idx, 0].float()
+                h_minus = h_l0_nuis_pm[:, k_idx, 1].float()
+                s_plus = s_tau_nuis_pm[:, k_idx, 0].float() if s_tau_nuis_pm is not None else s_tau_frozen.float()
+                s_minus = s_tau_nuis_pm[:, k_idx, 1].float() if s_tau_nuis_pm is not None else s_tau_frozen.float()
                 g_plus, _ = self._run_tail_blocks(h_plus, s_plus, regime_obs_id)
                 g_minus, _ = self._run_tail_blocks(h_minus, s_minus, regime_obs_id)
                 deltas.append(0.5 * (g_plus - g_minus))
