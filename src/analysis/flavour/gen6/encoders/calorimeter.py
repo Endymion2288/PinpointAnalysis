@@ -392,6 +392,17 @@ class CleanDAMPEDesat(nn.Module):
         nn.init.zeros_(self.pt_cov_head[-1].weight)
         nn.init.zeros_(self.pt_cov_head[-1].bias)
 
+        # Direct physical visible kinematics head:
+        # [log1p(E_vis_gev), log1p(E_had_gev), log1p(E_lep_gev), pt_vis_x_gev/10, pt_vis_y_gev/10]
+        self.kin_vec_head = nn.Sequential(
+            nn.Linear(14, 64),
+            _RMSNorm(64),
+            nn.SiLU(),
+            nn.Linear(64, 5),
+        )
+        nn.init.zeros_(self.kin_vec_head[-1].weight)
+        nn.init.zeros_(self.kin_vec_head[-1].bias)
+
     def forward(
         self,
         scint_pe_grid: torch.Tensor,       # (B, 2, 54, 40) float32 [PE]
@@ -605,9 +616,36 @@ class CleanDAMPEDesat(nn.Module):
             # Front + Interm 12 PinpointBlock X-bar energies for TripletKinkGNN (B, 12, 40)
             cal_front_bar_e = e_hat_grid[:, 0, self.pinpoint_stations, :]  # (B, 12, 40) [MeV]
 
+            # Total desaturated visible energy [MeV] & 5D physical kinematics prediction
+            # [log1p(E_vis_gev), log1p(E_had_gev), log1p(E_lep_gev), pt_vis_x_gev/10, pt_vis_y_gev/10]
+            e_vis_base_gev = (e_tot_gev - e_mip_mu + pmu_mag * has_mu).clamp_min(0.0)
+            e_had_base_gev = torch.where(
+                has_mu > 0.5,
+                (e_tot_gev - e_mip_mu).clamp_min(0.0),
+                (had_frac * st_e_shower_gev).sum(dim=-1).clamp_min(0.0),
+            )
+            e_lep_base_gev = (
+                pmu_mag * has_mu + ((1.0 - had_frac) * st_e_shower_gev).sum(dim=-1) * (1.0 - has_mu)
+            ).clamp_min(0.0)
+            e_hat_sum_mev = e_vis_base_gev * 1000.0  # (B,) float32 [MeV]
+
+            kin_delta = self.kin_vec_head(pt_ctx)
+            cal_kin_vec_pred = torch.stack(
+                [
+                    (torch.log1p(e_vis_base_gev) + 2.0 * torch.tanh(kin_delta[:, 0])).clamp_min(0.0),
+                    (torch.log1p(e_had_base_gev) + 2.0 * torch.tanh(kin_delta[:, 1])).clamp_min(0.0),
+                    (torch.log1p(e_lep_base_gev) + 2.0 * torch.tanh(kin_delta[:, 2])).clamp_min(0.0),
+                    cal_pt_tot_gev[:, 0] / 10.0 + 2.0 * torch.tanh(kin_delta[:, 3]),
+                    cal_pt_tot_gev[:, 1] / 10.0 + 2.0 * torch.tanh(kin_delta[:, 4]),
+                ],
+                dim=-1,
+            )  # (B, 5) float32
+
         return {
             "e_hat_grid": e_hat_grid,
             "e_floor_grid": e_floor,
+            "e_hat_sum_mev": e_hat_sum_mev,
+            "cal_kin_vec_pred": cal_kin_vec_pred,
             "sat_mask_grid": sat_mask,
             "valid_clean_grid": valid_clean,
             "st_e_mev": st_e_mev,
@@ -737,11 +775,71 @@ class _SubShowerSlotExtractor(nn.Module):
         }
 
 
+class _StereoStationNexusBridge(nn.Module):
+    """Strictly-masked 2D<->1D cross-view stereo station nexus bridge.
+
+    Pools valid XZ and YZ feature maps per station `0..53`, fuses both views via a cross-view
+    station MLP + 1D longitudinal residual conv, and broadcasts station context back into XZ
+    and YZ 2D convs while keeping empty/masked air bars strictly `0.0`.
+    """
+
+    def __init__(self, d_2d: int) -> None:
+        super().__init__()
+        self.d_2d = int(d_2d)
+        self.fuse_mlp = nn.Sequential(
+            _RMSNorm(d_2d * 2),
+            nn.Linear(d_2d * 2, d_2d),
+            _RMSNorm(d_2d),
+            nn.SiLU(),
+            nn.Linear(d_2d, d_2d),
+        )
+        self.st_conv = nn.Conv1d(d_2d, d_2d, kernel_size=3, padding=1, bias=False)
+        self.st_norm = _RMSNorm(d_2d)
+        self.to_x = nn.Sequential(nn.Linear(d_2d, d_2d, bias=False), _RMSNorm(d_2d))
+        self.to_y = nn.Sequential(nn.Linear(d_2d, d_2d, bias=False), _RMSNorm(d_2d))
+        self.res_scale_x = nn.Parameter(torch.full((1, d_2d, 1, 1), 0.1))
+        self.res_scale_y = nn.Parameter(torch.full((1, d_2d, 1, 1), 0.1))
+
+    def forward(
+        self,
+        hx: torch.Tensor,  # (B, d_2d, 54, 40)
+        hy: torch.Tensor,  # (B, d_2d, 54, 40)
+        mx: torch.Tensor,  # (B, 1, 54, 40) float
+        my: torch.Tensor,  # (B, 1, 54, 40) float
+        ex: torch.Tensor,  # (B, 1, 54, 40) float
+        ey: torch.Tensor,  # (B, 1, 54, 40) float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dtype = hx.dtype
+        mxf = mx.to(dtype)
+        myf = my.to(dtype)
+
+        wx = (ex + 1e-4 * mx).to(torch.float32)
+        hx_st = ((hx.float() * wx).sum(dim=-1) / wx.sum(dim=-1).clamp_min(1e-6)).to(dtype)  # (B, d_2d, 54)
+        wy = (ey + 1e-4 * my).to(torch.float32)
+        hy_st = ((hy.float() * wy).sum(dim=-1) / wy.sum(dim=-1).clamp_min(1e-6)).to(dtype)  # (B, d_2d, 54)
+
+        st_valid = ((mx.sum(dim=-1).squeeze(1) > 0.5) | (my.sum(dim=-1).squeeze(1) > 0.5)).to(dtype)  # (B, 54)
+        st_m = st_valid.unsqueeze(-1)  # (B, 54, 1)
+
+        st_in = torch.cat([hx_st.transpose(1, 2), hy_st.transpose(1, 2)], dim=-1) * st_m  # (B, 54, 2*d_2d)
+        st_f = self.fuse_mlp(st_in) * st_m  # (B, 54, d_2d)
+        st_c = F.silu(self.st_norm(self.st_conv(st_f.transpose(1, 2)).transpose(1, 2))) * st_m
+        st_ctx = (st_f + 0.5 * st_c) * st_m  # (B, 54, d_2d)
+
+        ctx_x = self.to_x(st_ctx).transpose(1, 2).unsqueeze(-1)  # (B, d_2d, 54, 1)
+        ctx_y = self.to_y(st_ctx).transpose(1, 2).unsqueeze(-1)  # (B, d_2d, 54, 1)
+
+        hx_out = (hx + self.res_scale_x.to(dtype) * ctx_x) * mxf
+        hy_out = (hy + self.res_scale_y.to(dtype) * ctx_y) * myf
+        return hx_out, hy_out
+
+
 class MaskedRMSNormStereoNexus(nn.Module):
     """All-54-station stereo calorimeter backbone using MaskedRMSNorm2D (zero empty-voxel bias).
 
     Covers ALL 54 stations (`0..53`, including all 6 Front + 6 Intermediate PinpointBlocks and
-    all 42 Fortune XY doublets — completely eliminating Gen5 `e2_interm [:18]` blindness).
+    all 42 Fortune XY doublets — completely eliminating Gen5 `e2_interm [:18]` blindness) with
+    2-round strictly-masked 2D<->1D cross-view stereo station nexus and Sandwich-RMSNorm.
     """
 
     def __init__(
@@ -760,17 +858,28 @@ class MaskedRMSNormStereoNexus(nn.Module):
         # 2D stereo residual trunk over (B, C, 54, 40) with MaskedRMSNorm2D
         self.x_in = nn.Conv2d(5, d_2d, kernel_size=1, bias=False)
         self.y_in = nn.Conv2d(5, d_2d, kernel_size=1, bias=False)
+        n_2d = max(2, n_layers)
         self.x_blocks = nn.ModuleList(
             [
                 _MaskedResBlock2D(d_2d, kernel_size=(3, 5), dilation=(1, 1 if i < 2 else 2))
-                for i in range(max(2, n_layers))
+                for i in range(n_2d)
             ]
         )
         self.y_blocks = nn.ModuleList(
             [
                 _MaskedResBlock2D(d_2d, kernel_size=(3, 5), dilation=(1, 1 if i < 2 else 2))
-                for i in range(max(2, n_layers))
+                for i in range(n_2d)
             ]
+        )
+        # 2-round 2D<->1D Cross-View Stereo Station Nexus
+        # For n_2d >= 3, x_blocks[2:]/y_blocks[2:] already process round-2 station context;
+        # for n_2d == 2, add a compact masked 3x3 post-nexus residual conv in both views.
+        self.nexus_bridges = nn.ModuleList([_StereoStationNexusBridge(d_2d), _StereoStationNexusBridge(d_2d)])
+        self.x_post_block: nn.Module | None = (
+            _MaskedResBlock2D(d_2d, kernel_size=(3, 3), dilation=(1, 1)) if n_2d <= 2 else None
+        )
+        self.y_post_block: nn.Module | None = (
+            _MaskedResBlock2D(d_2d, kernel_size=(3, 3), dilation=(1, 1)) if n_2d <= 2 else None
         )
         self.x_out_norm = MaskedRMSNorm2D(d_2d)
         self.y_out_norm = MaskedRMSNorm2D(d_2d)
@@ -784,7 +893,7 @@ class MaskedRMSNormStereoNexus(nn.Module):
             _RMSNorm(d_cal),
         )
 
-        # All-54-station longitudinal transformer encoder (Pre-RMSNorm, zero BatchNorm)
+        # All-54-station longitudinal transformer encoder (Sandwich-RMSNorm + small-init res_scale)
         self.st_layers = nn.ModuleList()
         eff_heads = n_heads if d_cal % n_heads == 0 else 4
         for _ in range(max(2, n_layers)):
@@ -795,6 +904,7 @@ class MaskedRMSNormStereoNexus(nn.Module):
                         "attn": nn.MultiheadAttention(
                             d_cal, eff_heads, dropout=dropout, batch_first=True
                         ),
+                        "attn_post_norm": _RMSNorm(d_cal),
                         "norm2": _RMSNorm(d_cal),
                         "ffn": nn.Sequential(
                             nn.Linear(d_cal, d_cal * 3),
@@ -802,9 +912,16 @@ class MaskedRMSNormStereoNexus(nn.Module):
                             nn.Dropout(dropout),
                             nn.Linear(d_cal * 3, d_cal),
                         ),
+                        "ffn_post_norm": _RMSNorm(d_cal),
                     }
                 )
             )
+        self.st_res_attn = nn.ParameterList(
+            [nn.Parameter(torch.full((d_cal,), 0.2)) for _ in range(max(2, n_layers))]
+        )
+        self.st_res_ffn = nn.ParameterList(
+            [nn.Parameter(torch.full((d_cal,), 0.2)) for _ in range(max(2, n_layers))]
+        )
         self.st_final_norm = _RMSNorm(d_cal)
 
         self.sub_extractor = _SubShowerSlotExtractor(
@@ -850,9 +967,14 @@ class MaskedRMSNormStereoNexus(nn.Module):
 
         hx = self.x_in(x_in) * mx
         hy = self.y_in(y_in) * my
-        for blk_x, blk_y in zip(self.x_blocks, self.y_blocks):
+        for b_idx, (blk_x, blk_y) in enumerate(zip(self.x_blocks, self.y_blocks)):
             hx = blk_x(hx, mx)
             hy = blk_y(hy, my)
+            if b_idx < len(self.nexus_bridges):
+                hx, hy = self.nexus_bridges[b_idx](hx, hy, mx, my, ex, ey)
+        if self.x_post_block is not None and self.y_post_block is not None:
+            hx = self.x_post_block(hx, mx)
+            hy = self.y_post_block(hy, my)
         hx = self.x_out_norm(hx, mx)  # (B, d_2d, 54, 40)
         hy = self.y_out_norm(hy, my)
 
@@ -912,11 +1034,13 @@ class MaskedRMSNormStereoNexus(nn.Module):
         st_valid_safe[:, 0] = st_valid_safe[:, 0] | (~any_valid.squeeze(-1))
         kpm = ~st_valid_safe
 
-        for layer in self.st_layers:
+        for l_idx, layer in enumerate(self.st_layers):
             q_in = layer["norm1"](st_h)
             attn_out, _ = layer["attn"](q_in, q_in, q_in, key_padding_mask=kpm, need_weights=False)
-            st_h = st_h + attn_out
-            st_h = st_h + layer["ffn"](layer["norm2"](st_h))
+            st_h = st_h + self.st_res_attn[l_idx].to(st_h.dtype) * layer["attn_post_norm"](attn_out)
+            st_h = st_h + self.st_res_ffn[l_idx].to(st_h.dtype) * layer["ffn_post_norm"](
+                layer["ffn"](layer["norm2"](st_h))
+            )
             st_h = st_h * st_valid.to(st_h.dtype).unsqueeze(-1)
         st_h = self.st_final_norm(st_h) * st_valid.to(st_h.dtype).unsqueeze(-1)
 
@@ -1236,6 +1360,18 @@ class MaskedStereoCalEncoder(nn.Module):
             raise ValueError(f"Unknown cal_backbone={cal_backbone!r}")
 
         self.micro_topo_predictor = CalMicroTopologyPredictor(d_cal=d_cal, d_hidden=96, out_dim=5)
+        # 5-vector Multi-Zone Calorimeter Readout:
+        # 2 independent learned attention-gated station pools + Front30 (0..5) + Interm (6..47) + Rear (48..53)
+        self.st_gate_attn = nn.Sequential(
+            _RMSNorm(d_cal),
+            nn.Linear(d_cal, 2),
+        )
+        self.zone_readout = nn.Sequential(
+            _RMSNorm(d_cal * 5),
+            nn.Linear(d_cal * 5, d_cal),
+            nn.SiLU(),
+            _RMSNorm(d_cal),
+        )
         self.shared_proj = nn.Sequential(
             nn.Linear(d_cal * 2, d_cal),
             _RMSNorm(d_cal),
@@ -1243,6 +1379,11 @@ class MaskedStereoCalEncoder(nn.Module):
         self.unique_proj = nn.Sequential(
             nn.Linear(d_cal * 2, d_cal),
             _RMSNorm(d_cal),
+        )
+        # Direct unimodal calorimeter 7-class flavour aux head (Wang 2020)
+        self.cal_aux_head = nn.Sequential(
+            _RMSNorm(d_cal * 2),
+            nn.Linear(d_cal * 2, 7),
         )
 
     def forward(
@@ -1284,18 +1425,42 @@ class MaskedStereoCalEncoder(nn.Module):
         # Pure-calorimeter LUPI micro-topology prediction (ZERO silicon input)
         cal_distilled_micro_feat = self.micro_topo_predictor(st_h, st_valid)
 
-        # Global PID [Shared || Unique] calorimeter embeddings
-        st_denom = st_valid.float().sum(dim=1, keepdim=True).clamp_min(1.0)
-        st_pool = ((st_h.float() * st_valid.float().unsqueeze(-1)).sum(dim=1) / st_denom).to(st_h.dtype)
+        # 5-vector Multi-Zone Calorimeter Readout -> Global PID [Shared || Unique]
+        st_f = st_h.float()
+        st_vf = st_valid.float()
+        has_any_st = (st_vf.sum(dim=1, keepdim=True) > 0.5).float()  # (B, 1)
+
+        # 2 independent learned attention-gated station pools
+        gate_logits = self.st_gate_attn(st_h).float()  # (B, 54, 2)
+        gate_logits = gate_logits.masked_fill(~st_valid.unsqueeze(-1), -1e4)
+        gate_w = F.softmax(gate_logits, dim=1) * has_any_st.unsqueeze(-1)  # (B, 54, 2)
+        pool_g0 = torch.einsum("bs,bsd->bd", gate_w[:, :, 0], st_f)
+        pool_g1 = torch.einsum("bs,bsd->bd", gate_w[:, :, 1], st_f)
+
+        # Longitudinal zone masked means: Front30 (0..5), Interm (6..47), Rear (48..53)
+        m_front = st_vf[:, 0:6]
+        pool_front = (st_f[:, 0:6, :] * m_front.unsqueeze(-1)).sum(dim=1) / m_front.sum(dim=1, keepdim=True).clamp_min(1.0)
+        m_interm = st_vf[:, 6:48]
+        pool_interm = (st_f[:, 6:48, :] * m_interm.unsqueeze(-1)).sum(dim=1) / m_interm.sum(dim=1, keepdim=True).clamp_min(1.0)
+        m_rear = st_vf[:, 48:54]
+        pool_rear = (st_f[:, 48:54, :] * m_rear.unsqueeze(-1)).sum(dim=1) / m_rear.sum(dim=1, keepdim=True).clamp_min(1.0)
+
+        zone_cat = torch.cat([pool_g0, pool_g1, pool_front, pool_interm, pool_rear], dim=-1).to(st_h.dtype)
+        st_pool = self.zone_readout(zone_cat)
+
         sub_denom = cal_sub_mask.float().sum(dim=1, keepdim=True).clamp_min(1.0)
         sub_pool = ((cal_sub_feat.float() * cal_sub_mask.float().unsqueeze(-1)).sum(dim=1) / sub_denom).to(st_h.dtype)
         g_cat = torch.cat([st_pool, sub_pool], dim=-1)
         z_cal_s = self.shared_proj(g_cat)
         z_cal_u = self.unique_proj(g_cat)
+        cal_logits7 = self.cal_aux_head(torch.cat([z_cal_s, z_cal_u], dim=-1)).float()
 
         out: dict[str, torch.Tensor] = {
             "e_hat_grid": desat_out["e_hat_grid"],
             "e_floor_grid": desat_out["e_floor_grid"],
+            "e_hat_sum_mev": desat_out["e_hat_sum_mev"],
+            "cal_kin_vec_pred": desat_out["cal_kin_vec_pred"],
+            "cal_logits7": cal_logits7,
             "st_h": st_h,
             "st_valid": st_valid,
             "st_xyz_mm": bb_out["st_xyz_mm"],

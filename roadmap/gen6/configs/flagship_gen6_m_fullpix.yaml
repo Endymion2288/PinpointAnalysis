@@ -45,23 +45,23 @@ optimizer:
   muon_group:
     # Apply Newton-Schulz orthogonalization ONLY to internal 2D hidden matrices
     filter: "ndim == 2 and min(shape) >= 64 and not any(k in name for k in ('embed','stem','logits7','proc5','charm','pv_head','sv_head','tail_head','lora'))"
-    lr: 2.0e-3                # Moonlight RMS-consistent scale 0.2 * sqrt(max(m, n)) aligns LR to AdamW scale (~1.5e-3-3.0e-3)
+    lr: 1.5e-3                # Moonlight RMS-consistent scale 0.2 * sqrt(max(m, n)) aligns LR to AdamW scale (~1.5e-3-3.0e-3)
     momentum: 0.95
     ns_steps: 5
-    weight_decay: 3.0e-4
+    weight_decay: 1.0e-2
   adamw_group:
-    lr: 1.5e-3
+    lr: 1.0e-3
     betas: [0.9, 0.98]
-    weight_decay: 2.0e-4
+    weight_decay: 1.0e-2
     llrd_decay: 0.85          # gentle LLRD (never 0.78 which starved S328 sensors)
-    cal_desat_lr_mult: 0.25   # warm-started DAMPEDesat co-adaptation
-  grad_clip_norm: 5.0
+    cal_desat_lr_mult: 0.50   # warm-started DAMPEDesat co-adaptation
+  grad_clip_norm: 2.0
 
 schedule_wsd:
   phase1a_stable:
     dataset: "gen6_train_full_2p55m"   # w_HT == 1.0, rn_log_u7 == 0.0
     epochs: 5                          # 12.74M exposures, Kish N_eff = 2.55M
-    warmup_frac: 0.05
+    warmup_frac: 0.08
     lr_mode: "constant_after_warmup"
     save_stable_ckpt: true             # reusable branch-off checkpoint
   phase1b_cooldown:

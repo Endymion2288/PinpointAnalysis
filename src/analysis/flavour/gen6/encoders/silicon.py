@@ -730,6 +730,7 @@ class MaskFormerTrackVtxDecoder(nn.Module):
             nn.SiLU(),
             nn.Linear(d_si // 2, 2),
         )
+        self.trk_out_norm = _RMSNorm(d_si)
         self.trk_exist_head = nn.Linear(d_si, 1)
 
         self.kalman_net: BremMoliereKalmanNet | None = (
@@ -794,6 +795,7 @@ class MaskFormerTrackVtxDecoder(nn.Module):
         spec_out: Mapping[str, torch.Tensor] | None = None,
         w_phys: torch.Tensor | None = None,
         clean_cl_mask: torch.Tensor | None = None,
+        v_anchor_mm: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         n_sub = int(subhit_xyz_mm.shape[0])
         n_act = max(int(batch_sub_ptr.shape[0]) - 1, 1)
@@ -822,7 +824,13 @@ class MaskFormerTrackVtxDecoder(nn.Module):
             step_mode_probs = emp["step_mode_probs"]
             brem_jump_pred = emp["brem_jump_pred"]
             ndive_out = self.ndive_v2(
-                trk_state_0, trk_logE, trk_hit1_cov, trk_mask, trk_z12_mm=trk_z12_mm, trk_feat=trk_feat_out
+                trk_state_0,
+                trk_logE,
+                trk_hit1_cov,
+                trk_mask,
+                trk_z12_mm=trk_z12_mm,
+                trk_feat=trk_feat_out,
+                v_anchor_mm=v_anchor_mm,
             )
         else:
             ev_id = _derive_ev_idx_from_ptr(batch_sub_ptr, n_sub)
@@ -833,7 +841,10 @@ class MaskFormerTrackVtxDecoder(nn.Module):
             else:
                 hit_gate = torch.ones((n_sub,), dtype=torch.float32, device=dev)
             if clean_cl_mask is not None:
-                hit_gate = hit_gate * clean_cl_mask.float()
+                is_clean_hit = clean_cl_mask.bool()
+                hit_gate = hit_gate * is_clean_hit.float()
+            else:
+                is_clean_hit = hit_gate > 0.05
 
             hk = self.hit_proj(subhit_emb)
             tq = self.trk_proj(q)
@@ -926,8 +937,26 @@ class MaskFormerTrackVtxDecoder(nn.Module):
                 mu_e = math.log(0.5) + (math.log(2500.0) - math.log(0.5)) * torch.sigmoid(raw_le[..., 0])
                 s_e = 0.05 + 1.45 * torch.sigmoid(raw_le[..., 1])
                 trk_logE = torch.stack([mu_e, s_e], dim=-1)
-                exist_prob = torch.sigmoid(self.trk_exist_head(trk_feat.float()).squeeze(-1))
-                trk_mask = (sw > 0.25) & (exist_prob > 0.1)
+                trk_feat_norm = self.trk_out_norm(trk_feat)
+                exist_prob = torch.sigmoid(self.trk_exist_head(trk_feat_norm.float()).squeeze(-1))
+                # Conditional soft top-K guard (Li 2022 DN-DETR / Cheng 2022 Mask2Former): count ONLY clean
+                # clusters (exclude dark noise!) and activate fallback ONLY when primary_mask collapses.
+                clean_ev_cnt = torch.zeros((n_act,), dtype=torch.long, device=dev)
+                clean_ev_cnt.scatter_add_(0, ev_id, is_clean_hit.long())
+                ev_has_2clean = clean_ev_cnt >= 2
+                slot_has_clusters = sw > 0.1
+                primary_mask = (sw > 0.25) & (exist_prob > 0.1) & ev_has_2clean.unsqueeze(-1)
+                need_fallback = (primary_mask.sum(dim=1, keepdim=True) == 0) & ev_has_2clean.unsqueeze(-1)
+                k_guard = min(m_trk, 8)
+                topk_score = torch.where(slot_has_clusters, exist_prob, torch.full_like(exist_prob, -1.0))
+                topk_idx = torch.topk(topk_score, k=k_guard, dim=1, largest=True).indices
+                rank = torch.arange(k_guard, device=dev).unsqueeze(0)
+                k_cap_ev = (clean_ev_cnt // 2).clamp(1, k_guard).unsqueeze(-1)
+                keep_topk = rank < k_cap_ev
+                topk_valid_mask = torch.zeros_like(slot_has_clusters)
+                topk_valid_mask.scatter_(1, topk_idx, keep_topk)
+                topk_valid_mask = topk_valid_mask & need_fallback & slot_has_clusters
+                trk_mask = primary_mask | topk_valid_mask
 
                 # Optional Beyond-1 Brem-Moliere-KalmanNet per-plane refinement with r < 3 mm c_tang (fixes M6a/c!)
                 if self.kalman_net is not None:
@@ -1020,7 +1049,8 @@ class MaskFormerTrackVtxDecoder(nn.Module):
                 ev2 = ev_has_hits.view(n_act, 1, 1)
                 ev3 = ev_has_hits.view(n_act, 1, 1, 1)
 
-                trk_feat_out = trk_feat * (trk_mask.float() * exist_prob).to(trk_feat.dtype).unsqueeze(-1)
+                soft_exist_w = (0.05 + 0.95 * exist_prob) * trk_mask.float()
+                trk_feat_out = trk_feat_norm * soft_exist_w.to(trk_feat_norm.dtype).unsqueeze(-1)
                 trk_feat_out = torch.where(ev2, trk_feat_out, emp["trk_feat"])
                 exist_prob = torch.where(ev1, exist_prob, emp["trk_exist_prob"])
                 trk_state_0 = torch.where(ev2, trk_state_0, emp["trk_state_0"])
@@ -1036,7 +1066,13 @@ class MaskFormerTrackVtxDecoder(nn.Module):
                 brem_jump_pred = torch.where(ev2, brem_jump_pred, emp["brem_jump_pred"])
 
             ndive_out = self.ndive_v2(
-                trk_state_0, trk_logE, trk_hit1_cov, trk_mask, trk_z12_mm=trk_z12_mm, trk_feat=trk_feat_out
+                trk_state_0,
+                trk_logE,
+                trk_hit1_cov,
+                trk_mask,
+                trk_z12_mm=trk_z12_mm,
+                trk_feat=trk_feat_out,
+                v_anchor_mm=v_anchor_mm,
             )
 
         if spec_out is not None:
@@ -1125,8 +1161,11 @@ class CleanDualSiEncoder(nn.Module):
             kalman_mode=kalman_mode,
             dropout=dropout,
         )
+        self.cl_origin_head = nn.Sequential(_RMSNorm(d_si), nn.Linear(d_si, 5))
+        self.cl_trk_emb_head = nn.Sequential(_RMSNorm(d_si), nn.Linear(d_si, 32))
         self.shared_proj = nn.Sequential(nn.Linear(d_si, d_si), _RMSNorm(d_si))
         self.unique_proj = nn.Sequential(nn.Linear(d_si, d_si), _RMSNorm(d_si))
+        self.f30_si_aux_head = nn.Sequential(_RMSNorm(d_si * 2), nn.Linear(d_si * 2, 7))
 
     @classmethod
     def from_config(cls, cfg: Any) -> CleanDualSiEncoder:
@@ -1191,16 +1230,27 @@ class CleanDualSiEncoder(nn.Module):
             spec_out=spec_out,
             w_phys=enc_out["w_phys"],
             clean_cl_mask=enc_out["clean_cl_mask"],
+            v_anchor_mm=v_anchor,
         )
 
-        trk_m_f = dec_out["trk_mask"].float().unsqueeze(-1)
+        # Soft exist_prob weighted track pooling (never collapses to 0 on Front30)
+        trk_w = dec_out["trk_mask"].float() * (0.05 + 0.95 * dec_out["trk_exist_prob"].float())
         trk_pool = (
-            (dec_out["trk_feat"].float() * trk_m_f).sum(dim=1) / trk_m_f.sum(dim=1).clamp_min(1.0)
+            (dec_out["trk_feat"].float() * trk_w.unsqueeze(-1)).sum(dim=1)
+            / trk_w.sum(dim=1, keepdim=True).clamp_min(1e-4)
         ).to(dec_out["trk_feat"].dtype)
         z_si_s = self.shared_proj(trk_pool)
         z_si_u = self.unique_proj(trk_pool)
+        f30_si_logits7 = self.f30_si_aux_head(torch.cat([z_si_s, z_si_u], dim=-1)).float()
 
         n_sub = int(enc_out["subhit_xyz_mm"].shape[0])
+        if n_sub > 0:
+            cl_origin_logits = self.cl_origin_head(enc_out["subhit_emb"]).float()
+            cl_trk_emb = F.normalize(self.cl_trk_emb_head(enc_out["subhit_emb"]).float(), dim=-1, eps=1e-6)
+        else:
+            cl_origin_logits = torch.empty((0, 5), dtype=torch.float32, device=dev)
+            cl_trk_emb = torch.empty((0, 32), dtype=torch.float32, device=dev)
+
         out: dict[str, torch.Tensor] = {
             **enc_out,
             **dec_out,
@@ -1210,6 +1260,9 @@ class CleanDualSiEncoder(nn.Module):
             else torch.empty((0,), dtype=torch.float32, device=dev),
             "foveal_tokens": torch.zeros((n_act, 4, self.d_si), dtype=dec_out["trk_feat"].dtype, device=dev),
             "cl_kink_surprise": torch.zeros((n_sub, 6), dtype=torch.float32, device=dev),
+            "cl_origin_logits": cl_origin_logits,
+            "cl_trk_emb": cl_trk_emb,
+            "f30_si_logits7": f30_si_logits7,
             "z_si_s": z_si_s,
             "z_si_u": z_si_u,
         }

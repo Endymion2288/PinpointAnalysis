@@ -17,13 +17,17 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from analysis.flavour.gen5.geometry_p0 import SIPM_SAT_FLAG_PE
 from analysis.flavour.gen6 import eval_and_profile, pretrain_phase0c, train_phase1_wsd, train_phase2_tail
-from analysis.flavour.gen6.config import load_gen6_yaml_bundle
+from analysis.flavour.gen6.config import Gen6Config, load_gen6_yaml_bundle
 from analysis.flavour.gen6.data_pipeline import (
     Gen6MmapR3Dataset,
     PureSSLMixedBatchSampler,
+    RegimeObservableOversampler,
     make_synthetic_gen6_batch,
 )
+from analysis.flavour.gen6.heads.ple_film_heads import CleanMoE54StHeads, ObservableFiLMTaskPLEHeads
+from analysis.flavour.gen6.losses_and_opt import PrimaryFlooredEMAFAMO, student_t_vtx_nll_positive
 from analysis.flavour.gen6.models.unified_gen6 import PinpointGen6UnifiedNet
 
 
@@ -837,6 +841,381 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
             step_out = trainer.train_step(obs_b, meta_b, amp_dtype=amp_dt)
             self.assertTrue(torch.isfinite(step_out["total_loss"]).item())
             self.assertTrue(torch.isfinite(step_out["losses_4"]).all().item())
+
+    def test_moe_and_taskple_heads_100x_h0_stress_all_experts_active_and_finite_zloss(self) -> None:
+        """Stage 342(e): CleanMoE54StHeads & ObservableFiLMTaskPLEHeads keep all 4 experts active + finite router_z_loss under 100x h0 stress."""
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(3423)
+        bsz, in_dim, d_fuse, d_cal = 16, 128, 128, 64
+        # Balanced 4-regime batch (4 events per regime 0..3)
+        o_route = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
+        for i in range(bsz):
+            o_route[i, i % 4] = 1.0
+        event_feat = torch.randn((bsz, in_dim), dtype=torch.float32, device=dev) * 100.0
+        st_h = torch.randn((bsz, 54, d_cal), dtype=torch.float32, device=dev) * 100.0
+        v_anchor = torch.tensor([[0.0, -12.0, -2600.0]], dtype=torch.float32, device=dev).expand(bsz, 3)
+        has_si_obs = o_route[:, 0] > 0.5
+        fastmtt = torch.randn((bsz, 8), dtype=torch.float32, device=dev)
+
+        for name, head in (
+            ("CleanMoE54StHeads", CleanMoE54StHeads(in_dim, d_fuse, d_cal=d_cal, dropout=0.0).to(dev)),
+            ("ObservableFiLMTaskPLEHeads", ObservableFiLMTaskPLEHeads(in_dim, d_fuse, d_cal=d_cal, dropout=0.0).to(dev)),
+        ):
+            # Also amplify in_norm (and in_film.norm on ObservableFiLMTaskPLEHeads) by 100x
+            # so the router layer truly sees 100x scaled activations!
+            with torch.no_grad():
+                head.in_norm.weight.mul_(100.0)
+                if hasattr(head, "in_film") and hasattr(head.in_film, "norm"):
+                    head.in_film.norm.weight.mul_(100.0)
+            out = head(event_feat, st_h, o_route, v_anchor, has_si_obs, fastmtt)
+            self.assertTrue(torch.isfinite(out["router_z_loss"]).item(), f"{name}: non-finite router_z_loss")
+            self.assertTrue(torch.isfinite(out["logits7"]).all().item(), f"{name}: non-finite logits7")
+            mg = out["moe_gate_mean"].detach().cpu()
+            self.assertEqual(tuple(mg.shape), (4,), f"{name}: wrong moe_gate_mean shape")
+            self.assertAlmostEqual(float(mg.sum()), 1.0, places=4, msg=f"{name}: moe_gate_mean does not sum to 1")
+            self.assertGreater(
+                float(mg.min()),
+                0.05,
+                f"{name}: collapsed expert under 100x h0 stress: moe_gate_mean={mg.tolist()}",
+            )
+            loss = out["logits7"].pow(2).mean() + 0.01 * out["router_z_loss"]
+            loss.backward()
+            self.assertTrue(torch.isfinite(loss).item())
+
+    def test_clean_moe_front30_pv_reaches_beyond_45mm_not_clamped_15mm(self) -> None:
+        """Stage 342(f): CleanMoE54StHeads Front30 PV reaches |dZ| > 45 mm (no legacy +-15 mm clamp)."""
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(3424)
+        bsz, in_dim, d_fuse, d_cal = 4, 128, 128, 64
+        head = CleanMoE54StHeads(in_dim, d_fuse, d_cal=d_cal, dropout=0.0).to(dev)
+        o_route = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
+        o_route[:, 0] = 1.0
+        event_feat = torch.randn((bsz, in_dim), dtype=torch.float32, device=dev)
+        st_h = torch.randn((bsz, 54, d_cal), dtype=torch.float32, device=dev)
+        v_anchor = torch.tensor([[0.0, -12.0, -2950.0]], dtype=torch.float32, device=dev).expand(bsz, 3)
+        has_si_obs = torch.ones((bsz,), dtype=torch.bool, device=dev)
+        fastmtt = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
+
+        # Drive pv_head_si z-output strongly positive and negative (both with and without vtx_dict)
+        vtx_dict = {
+            "vtx_xyz_mm": v_anchor.unsqueeze(1).expand(bsz, 9, 3).clone(),
+            "vtx_cov_mm2": torch.eye(3, device=dev).view(1, 1, 3, 3).expand(bsz, 9, 3, 3).clone() * 0.01,
+            "trk_mask": torch.ones((bsz, 16), dtype=torch.bool, device=dev),
+        }
+        with torch.no_grad():
+            head.pv_head_si[-1].weight.zero_()
+            head.pv_head_si[-1].bias.zero_()
+            head.pv_head_si[-1].bias[2] = 6.0  # 120 * tanh(1.0) ~= +91.4 mm
+            out_pos = head(event_feat, st_h, o_route, v_anchor, has_si_obs, fastmtt, vtx_dict=vtx_dict)
+            dz_pos = (out_pos["v_pv_mm"][:, 2] - v_anchor[:, 2]).abs()
+            self.assertTrue(bool((dz_pos > 45.0).all().cpu()), f"Front30 PV +dZ clamped: {dz_pos.tolist()}")
+
+            head.pv_head_si[-1].bias[2] = -6.0  # ~= -91.4 mm
+            out_neg = head(event_feat, st_h, o_route, v_anchor, has_si_obs, fastmtt, vtx_dict=vtx_dict)
+            dz_neg = (out_neg["v_pv_mm"][:, 2] - v_anchor[:, 2]).abs()
+            self.assertTrue(bool((dz_neg > 45.0).all().cpu()), f"Front30 PV -dZ clamped: {dz_neg.tolist()}")
+
+    def test_primary_floored_ema_famo_survives_nan_inf_injection(self) -> None:
+        """Stage 342(g): PrimaryFlooredEMAFAMO survives injected NaN/Inf loss with 100% finite ema_loss & xi buffers."""
+        dev = torch.device(self._test_device_str())
+        famo = PrimaryFlooredEMAFAMO(n_tasks=4, primary_floor=0.45).to(dev)
+        # Warm up 3 normal finite steps
+        for step_vals in (
+            [1.5, 2.5, 1.2, 0.8],
+            [1.3, 2.2, 1.1, 0.7],
+            [1.2, 2.0, 1.0, 0.6],
+        ):
+            losses = [torch.tensor(v, dtype=torch.float32, device=dev, requires_grad=True) for v in step_vals]
+            tot, _ = famo(losses)
+            self.assertTrue(torch.isfinite(tot).item())
+
+        # Partial NaN/Inf injection on tasks 1 & 2
+        bad_losses = [
+            torch.tensor(1.1, dtype=torch.float32, device=dev, requires_grad=True),
+            torch.tensor(float("nan"), dtype=torch.float32, device=dev, requires_grad=True),
+            torch.tensor(float("inf"), dtype=torch.float32, device=dev, requires_grad=True),
+            torch.tensor(0.55, dtype=torch.float32, device=dev, requires_grad=True),
+        ]
+        tot_bad, diag_bad = famo(bad_losses)
+        self.assertTrue(torch.isfinite(tot_bad).item(), f"Non-finite FAMO total_loss: {tot_bad}")
+        self.assertTrue(torch.isfinite(famo.ema_loss).all().item(), f"Non-finite ema_loss: {famo.ema_loss}")
+        self.assertTrue(torch.isfinite(famo.ema_log_ratio).all().item(), f"Non-finite ema_log_ratio: {famo.ema_log_ratio}")
+        self.assertTrue(torch.isfinite(famo.xi).all().item(), f"Non-finite xi: {famo.xi}")
+        self.assertGreaterEqual(float(diag_bad["famo_weights"][0].cpu()), 0.45 - 1e-6)
+        # Verify .backward() under NaN/Inf injection keeps finite live grads on valid tasks & exact 0 on masked tasks
+        tot_bad.backward()
+        for idx_ok in (0, 3):
+            g_ok = bad_losses[idx_ok].grad
+            self.assertIsNotNone(g_ok)
+            assert g_ok is not None
+            self.assertTrue(torch.isfinite(g_ok).item(), f"Non-finite grad on valid task {idx_ok}: {g_ok}")
+            self.assertGreater(float(g_ok.cpu()), 0.0)
+        for idx_bad in (1, 2):
+            g_bad = bad_losses[idx_bad].grad
+            self.assertIsNotNone(g_bad)
+            assert g_bad is not None
+            self.assertTrue(torch.isfinite(g_bad).item(), f"Non-finite grad on NaN/Inf task {idx_bad}: {g_bad}")
+            self.assertEqual(float(g_bad.cpu()), 0.0)
+
+        # Full NaN/Inf injection across all 4 tasks
+        all_bad = [
+            torch.tensor(float("nan"), dtype=torch.float32, device=dev, requires_grad=True),
+            torch.tensor(float("inf"), dtype=torch.float32, device=dev, requires_grad=True),
+            torch.tensor(float("-inf"), dtype=torch.float32, device=dev, requires_grad=True),
+            torch.tensor(float("nan"), dtype=torch.float32, device=dev, requires_grad=True),
+        ]
+        tot_all_bad, _ = famo(all_bad)
+        self.assertTrue(torch.isfinite(tot_all_bad).item())
+        tot_all_bad.backward()
+        for idx_b, t_b in enumerate(all_bad):
+            self.assertIsNotNone(t_b.grad)
+            assert t_b.grad is not None
+            self.assertTrue(torch.isfinite(t_b.grad).item(), f"Non-finite grad on all-bad task {idx_b}")
+            self.assertEqual(float(t_b.grad.cpu()), 0.0)
+        self.assertTrue(torch.isfinite(famo.ema_loss).all().item())
+        self.assertTrue(torch.isfinite(famo.xi).all().item())
+
+    def test_student_t_vtx_nll_positive_live_grad_all_regimes_unclipped(self) -> None:
+        """Audit v2 (#299 M1): student_t_vtx_nll_positive has live non-zero grad_s at s=0.0025 (reg=0,1,None) & s=0.10 (reg=2,3)."""
+        dev = torch.device(self._test_device_str())
+        target = torch.zeros((4, 3), dtype=torch.float32, device=dev)
+
+        # Silicon regimes reg=0, reg=1, and regime_obs_id=None at exact s=0.0025 mm & r=0 (worst-case minimum NLL)
+        for reg_val in (0, 1, None):
+            pred = torch.zeros((4, 3), dtype=torch.float32, device=dev, requires_grad=True)
+            scale = torch.full((4, 3), 0.0025, dtype=torch.float32, device=dev, requires_grad=True)
+            reg_t = None if reg_val is None else torch.full((4,), reg_val, dtype=torch.long, device=dev)
+            nll = student_t_vtx_nll_positive(pred, scale, target, regime_obs_id=reg_t)
+            self.assertTrue(torch.isfinite(nll).all().item())
+            # log(0.0025/0.05) + 3.10 ~= 0.1043 > 0.05 (strictly unclipped!)
+            self.assertTrue(bool((nll > 0.08).all().cpu()), f"reg={reg_val} clipped at s=2.5um: {nll.tolist()}")
+            nll.mean().backward()
+            self.assertIsNotNone(scale.grad)
+            assert scale.grad is not None
+            self.assertTrue(torch.isfinite(scale.grad).all().item())
+            self.assertGreater(
+                float(scale.grad.abs().min().cpu()),
+                10.0,
+                f"reg={reg_val}: dead grad_s at s=2.5um: {scale.grad}",
+            )
+
+        # Scintillator regimes reg=2, reg=3 at exact s=0.10 mm & r=0
+        for reg_val in (2, 3):
+            pred = torch.zeros((4, 3), dtype=torch.float32, device=dev, requires_grad=True)
+            scale = torch.full((4, 3), 0.10, dtype=torch.float32, device=dev, requires_grad=True)
+            reg_t = torch.full((4,), reg_val, dtype=torch.long, device=dev)
+            nll = student_t_vtx_nll_positive(pred, scale, target, regime_obs_id=reg_t)
+            self.assertTrue(torch.isfinite(nll).all().item())
+            # log(0.10/2.0) + 3.10 ~= 0.1043 > 0.05 (strictly unclipped!)
+            self.assertTrue(bool((nll > 0.08).all().cpu()), f"reg={reg_val} clipped at s=0.10mm: {nll.tolist()}")
+            nll.mean().backward()
+            self.assertIsNotNone(scale.grad)
+            assert scale.grad is not None
+            self.assertTrue(torch.isfinite(scale.grad).all().item())
+            self.assertGreater(
+                float(scale.grad.abs().min().cpu()),
+                0.5,
+                f"reg={reg_val}: dead grad_s at s=0.10mm: {scale.grad}",
+            )
+
+    def test_cl_trk_emb_contiguous_slice_live_attraction_and_zero_pos_gate(self) -> None:
+        """Audit v2 (#299 M2): contiguous cl_trk_emb slice gives live pos attraction on multi-event batch & 0 repulsion when pos_cnt==0."""
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(3432)
+        cfg = Gen6Config(
+            tier="small_8m_centroid",
+            d_si=32,
+            d_cal=32,
+            d_fuse=64,
+            n_trk_slots=8,
+            n_cal_subclusters=8,
+            n_particle_slots=8,
+            fullpix_encoder_mode="centroid_only",
+            silicon_mode="clean_dual_si",
+            cal_backbone="masked_stereo_nexus",
+            fusion_mode="clean_global_gated",
+            mtl_head_mode="clean_moe_54st",
+            decay_mode="topodecay_mipart",
+            enable_taushell_fmpe=False,
+            enable_varsurprise_lupi=False,
+            enable_diffsensor_fullpix_bridge=False,
+        )
+        model = PinpointGen6UnifiedNet(cfg).to(dev)
+        trainer = train_phase1_wsd.Phase1WSDTrainer(
+            model, cfg, total_steps=10, enable_late_sam=False, amp_dtype=torch.float32
+        )
+
+        # Multi-event batch with 8 events x 320 clusters = 2560 clusters >> 256 slice cap
+        bsz, cl_per_ev = 8, 320
+        obs_b = make_synthetic_gen6_batch(
+            batch_size=bsz,
+            clusters_per_event=cl_per_ev,
+            bars_per_event=16,
+            device=dev,
+            seed=3432,
+            scatter_cal_grid=False,
+        )
+        obs_b["has_si_obs"] = torch.ones((bsz,), dtype=torch.bool, device=dev)
+        n_cl = int(obs_b["cl_plane"].shape[0])
+        base_meta: dict[str, torch.Tensor] = {
+            "label_4": torch.zeros((bsz,), dtype=torch.long, device=dev),
+            "label_7": torch.zeros((bsz,), dtype=torch.long, device=dev),
+            "bg_proc_id": torch.zeros((bsz,), dtype=torch.long, device=dev),
+            "charm_flag": torch.zeros((bsz,), dtype=torch.float32, device=dev),
+            "rn_log_u7": torch.zeros((bsz, 7), dtype=torch.float32, device=dev),
+            "vertex_xyz_mm": obs_b["v_anchor_mm"].clone(),
+        }
+
+        # Case 1: Repeated same-track dom_tid per event (each event has 16 tracks x 20 hits) -> live positive attraction
+        tid_pos = torch.arange(n_cl, dtype=torch.long, device=dev) % 16 + 1
+        meta_pos = {**base_meta, "pix_dom_tid": tid_pos}
+        model.zero_grad(set_to_none=True)
+        out_pos = model(obs_b)
+        losses_pos, _, _ = trainer.compute_four_losses(out_pos, obs_b, meta_pos, amp_dtype=torch.float32)
+        losses_pos[3].backward()
+        grad_pos = model.si_encoder.cl_trk_emb_head[-1].weight.grad
+        self.assertIsNotNone(grad_pos)
+        assert grad_pos is not None
+        self.assertTrue(torch.isfinite(grad_pos).all().item())
+        self.assertGreater(
+            float(grad_pos.abs().max().cpu()),
+            1e-6,
+            "Contiguous cl_trk_emb slice failed to produce live positive-pair gradient!",
+        )
+
+        # Case 2: Zero positive pairs (every cluster has unique dom_tid) -> ZERO pure repulsion & ZERO grad!
+        tid_unique = torch.arange(1, n_cl + 1, dtype=torch.long, device=dev)
+        meta_zero_pos = {**base_meta, "pix_dom_tid": tid_unique}
+        model.zero_grad(set_to_none=True)
+        out_zp = model(obs_b)
+        losses_zp, _, _ = trainer.compute_four_losses(out_zp, obs_b, meta_zero_pos, amp_dtype=torch.float32)
+        with torch.no_grad():
+            losses_no_tid, _, _ = trainer.compute_four_losses(out_zp, obs_b, base_meta, amp_dtype=torch.float32)
+        losses_zp[3].backward()
+        grad_zp = model.si_encoder.cl_trk_emb_head[-1].weight.grad
+        if grad_zp is not None:
+            self.assertEqual(
+                float(grad_zp.abs().max().cpu()),
+                0.0,
+                f"Zero-positive batch applied non-zero repulsion grad: {grad_zp.abs().max()}",
+            )
+        # Also verify l3_topo matches baseline without pix_dom_tid (exact zero repulsion contribution!)
+        self.assertAlmostEqual(float(losses_zp[3].detach().cpu()), float(losses_no_tid[3].detach().cpu()), places=5)
+
+    def test_bar_true_edep_mev_sat_unsat_balanced_and_ple_ndive_sc_ok(self) -> None:
+        """Audit v2 (#299 m1/m2): sat/unsat bar_true_edep_mev 50/50 weighting & ple_film_heads ndive_sc_ok fallback."""
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(3433)
+
+        # 1. ple_film_heads.py:308: finite ndive_pv + non-finite ndive_cov -> exact scale_pv_neural (no ~0.86x shrink!)
+        bsz, in_dim, d_fuse, d_cal = 2, 64, 64, 32
+        head = CleanMoE54StHeads(in_dim, d_fuse, d_cal=d_cal, dropout=0.0).to(dev)
+        o_route = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
+        o_route[:, 0] = 1.0
+        event_feat = torch.randn((bsz, in_dim), dtype=torch.float32, device=dev)
+        st_h = torch.randn((bsz, 54, d_cal), dtype=torch.float32, device=dev)
+        v_anchor = torch.tensor([[0.0, -12.0, -2950.0]], dtype=torch.float32, device=dev).expand(bsz, 3)
+        has_si_obs = torch.ones((bsz,), dtype=torch.bool, device=dev)
+        fastmtt = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
+        with torch.no_grad():
+            out_no_ndive = head(event_feat, st_h, o_route, v_anchor, has_si_obs, fastmtt, vtx_dict=None)
+            cov_nan = torch.full((bsz, 9, 3, 3), float("nan"), dtype=torch.float32, device=dev)
+            vtx_dict_nan_cov = {
+                "vtx_xyz_mm": v_anchor.unsqueeze(1).expand(bsz, 9, 3).clone(),
+                "vtx_cov_mm2": cov_nan,
+                "trk_mask": torch.ones((bsz, 8), dtype=torch.bool, device=dev),
+            }
+            out_nan_cov = head(event_feat, st_h, o_route, v_anchor, has_si_obs, fastmtt, vtx_dict=vtx_dict_nan_cov)
+        diff_sc = float((out_nan_cov["scale_pv_mm"] - out_no_ndive["scale_pv_mm"]).abs().max().cpu())
+        self.assertLess(diff_sc, 1e-6, f"Non-finite NDIVE cov shrank scale_pv_mm: diff={diff_sc}")
+
+        # 2. bar_true_edep_mev sat/unsat weighting: 1 saturated bar out of 64 still drives l2_kin strongly
+        cfg = Gen6Config(
+            tier="small_8m_centroid",
+            d_si=32,
+            d_cal=32,
+            d_fuse=64,
+            n_trk_slots=8,
+            n_cal_subclusters=8,
+            n_particle_slots=8,
+            fullpix_encoder_mode="centroid_only",
+            silicon_mode="clean_dual_si",
+            cal_backbone="masked_stereo_nexus",
+            fusion_mode="clean_global_gated",
+            mtl_head_mode="clean_moe_54st",
+            decay_mode="topodecay_mipart",
+            enable_taushell_fmpe=False,
+            enable_varsurprise_lupi=False,
+            enable_diffsensor_fullpix_bridge=False,
+        )
+        model = PinpointGen6UnifiedNet(cfg).to(dev)
+        model.eval()
+        trainer = train_phase1_wsd.Phase1WSDTrainer(
+            model, cfg, total_steps=10, enable_late_sam=False, amp_dtype=torch.float32
+        )
+        obs_b = make_synthetic_gen6_batch(
+            batch_size=2, clusters_per_event=8, bars_per_event=32, device=dev, seed=3433, scatter_cal_grid=False
+        )
+        n_bars = int(obs_b["bar_station"].shape[0])
+        obs_b["bar_pe_sat"] = torch.full((n_bars,), 500.0, dtype=torch.float32, device=dev)
+        obs_b["bar_pe_sat"][0] = float(SIPM_SAT_FLAG_PE) + 200.0  # exactly 1 saturated bar out of 64!
+        bar_true_base = torch.full((n_bars,), 1.5, dtype=torch.float32, device=dev)
+        bar_true_base[0] = 140.0  # near the ~136 MeV SiPM desat floor of a 14,000 PE saturated bar
+        bar_true_big_sat = bar_true_base.clone()
+        bar_true_big_sat[0] = 50000.0  # huge true edep on the single saturated bar
+        meta_base = {
+            "label_4": torch.zeros((2,), dtype=torch.long, device=dev),
+            "label_7": torch.zeros((2,), dtype=torch.long, device=dev),
+            "bg_proc_id": torch.zeros((2,), dtype=torch.long, device=dev),
+            "charm_flag": torch.zeros((2,), dtype=torch.float32, device=dev),
+            "rn_log_u7": torch.zeros((2, 7), dtype=torch.float32, device=dev),
+            "vertex_xyz_mm": obs_b["v_anchor_mm"].clone(),
+            "bar_true_edep_mev": bar_true_base,
+        }
+        meta_sat = {**meta_base, "bar_true_edep_mev": bar_true_big_sat}
+        with torch.no_grad():
+            out = model(obs_b)
+            l_base, _, _ = trainer.compute_four_losses(out, obs_b, meta_base, amp_dtype=torch.float32)
+            l_sat, _, _ = trainer.compute_four_losses(out, obs_b, meta_sat, amp_dtype=torch.float32)
+        # Under 1/64 dilution, delta l2_kin would be < 0.03; with 50/50 weighting it is > 0.25!
+        delta_l2 = float((l_sat[2] - l_base[2]).cpu())
+        self.assertGreater(delta_l2, 0.25, f"Saturated bar was diluted in bar_true_edep_mev loss: delta={delta_l2}")
+
+    def test_regime_observable_oversampler_multipliers_zero_truth_and_distinct_epochs(self) -> None:
+        """Stage 342(h): RegimeObservableOversampler oversamples Front30 3x / InBore 1.5x with zero truth reads & distinct epochs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_dir = _write_tiny_r3_shard(Path(tmp) / "r14_pure_ssl", n_events=40, is_pure_ssl=True, seed=3425)
+            # Confirm zero truth files exist on disk (proves zero truth reads!)
+            for forbidden in ("label_4.npy", "label_7.npy", "vertex_xyz_mm.npy", "init_e_gev.npy"):
+                self.assertFalse((shard_dir / forbidden).exists())
+            # Overwrite pure-observable regime_obs_id with exact 10 events per regime [0, 1, 2, 3]
+            reg_arr = np.repeat(np.array([0, 1, 2, 3], dtype=np.int64), 10)
+            np.save(shard_dir / "regime_obs_id.npy", reg_arr)
+
+            ds = Gen6MmapR3Dataset([shard_dir], is_pure_ssl=True)
+            sampler = RegimeObservableOversampler(ds, seed=3425)
+            # Picklability check for multi-worker DataLoader
+            sampler_rt = pickle.loads(pickle.dumps(sampler))
+            self.assertEqual(len(sampler_rt), 65)  # 10*3 + 10*1 + 10*1 + 10*1.5 = 65
+
+            sampler.set_epoch(0)
+            ep0 = list(sampler)
+            self.assertEqual(len(ep0), 65)
+            reg_ep0 = reg_arr[np.asarray(ep0, dtype=np.int64)]
+            self.assertEqual(int((reg_ep0 == 0).sum()), 30)  # Front30 3.0x
+            self.assertEqual(int((reg_ep0 == 1).sum()), 10)  # Interm 1.0x
+            self.assertEqual(int((reg_ep0 == 2).sum()), 10)  # ScintOnly 1.0x
+            self.assertEqual(int((reg_ep0 == 3).sum()), 15)  # InBore 1.5x
+
+            sampler.set_epoch(1)
+            ep1 = list(sampler)
+            self.assertEqual(len(ep1), 65)
+            reg_ep1 = reg_arr[np.asarray(ep1, dtype=np.int64)]
+            self.assertEqual(int((reg_ep1 == 0).sum()), 30)
+            self.assertEqual(int((reg_ep1 == 1).sum()), 10)
+            self.assertEqual(int((reg_ep1 == 2).sum()), 10)
+            self.assertEqual(int((reg_ep1 == 3).sum()), 15)
+            self.assertNotEqual(ep0, ep1, "RegimeObservableOversampler repeated identical shuffle across epochs!")
 
 
 if __name__ == "__main__":

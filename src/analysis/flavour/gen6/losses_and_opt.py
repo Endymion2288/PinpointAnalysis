@@ -94,13 +94,14 @@ class PrimaryFlooredEMAFAMO(nn.Module):
         else:
             loss_vec = torch.stack([l.float() for l in losses], dim=0)
         dev = loss_vec.device
+        finite_mask = torch.isfinite(loss_vec.detach())
         if n_valid is None:
-            valid_mask = torch.ones((self.n_tasks,), dtype=torch.bool, device=dev)
+            valid_mask = finite_mask
         else:
-            valid_mask = n_valid.to(device=dev, dtype=torch.float32) >= self.min_valid_count
+            valid_mask = (n_valid.to(device=dev, dtype=torch.float32) >= self.min_valid_count) & finite_mask
 
         with torch.no_grad():
-            cur_det = loss_vec.detach().clamp_min(1e-4)
+            cur_det = torch.where(finite_mask, loss_vec.detach(), self.ema_loss.clamp_min(1e-4)).clamp_min(1e-4)
             prev_ema = self.ema_loss.clone()
             # Initialize on first valid step, then EMA update
             new_ema = torch.where(
@@ -119,7 +120,7 @@ class PrimaryFlooredEMAFAMO(nn.Module):
             p = F.softmax(self.xi, dim=-1)
             mean_d = (p * upd_delta).sum()
             grad_xi = (1.0 - self.primary_floor) * p * (upd_delta - mean_d) + self.gamma_xi * self.xi
-            # Update xi only on tasks that had valid samples
+            # Update xi only on tasks that had valid finite samples
             new_xi = (self.xi - self.lr_xi * grad_xi).clamp(-4.0, 4.0)
             self.xi.copy_(torch.where(valid_mask, new_xi, self.xi))
             self.ema_loss.copy_(upd_ema)
@@ -129,12 +130,54 @@ class PrimaryFlooredEMAFAMO(nn.Module):
         w = self.weights().detach()
         scale = self.ema_loss.detach().clamp_min(1e-4)
         active = valid_mask.float()
-        total_loss = ((w / scale) * loss_vec * active).sum()
+        safe_loss_vec = torch.where(valid_mask, loss_vec, torch.zeros_like(loss_vec))
+        total_loss = ((w / scale) * safe_loss_vec * active).sum()
         return total_loss, {
             "famo_weights": w,
             "famo_ema_loss": self.ema_loss.detach(),
             "famo_xi": self.xi.detach(),
         }
+
+
+def student_t_vtx_nll_positive(
+    pred_mm: torch.Tensor,
+    scale_mm: torch.Tensor,
+    target_mm: torch.Tensor,
+    *,
+    df: float = 3.0,
+    min_scale_mm: float = 0.0025,
+    regime_obs_id: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Strictly positive floorless Student-t(nu=3) vertex NLL with regime-referenced scale offset.
+
+    Preserves exact undistorted Student-t NLL gradients everywhere (from `2.5 um` on silicon and
+    `100 um` on scintillator up to `500 mm`) while stripping the artificial `+7.6` offset that
+    downweighted `L1_vtx`. Uses regime-dependent reference scale `ref_s` & physical scale floor:
+      - `Front30 (reg == 0)` & `Interm150 (reg == 1)`: `ref_s = 0.05 mm`, `s_min = min_scale_mm` (`2.5 um`)
+      - `ScintOnly / InBore (reg in {2, 3})`: `ref_s = 2.0 mm`, `s_min = max(min_scale_mm, 0.10 mm)`
+      - Fallback (`regime_obs_id is None`): `ref_s = 0.05 mm`, `s_min = min_scale_mm`
+    With `+3.10` shift: `log(0.0025 / 0.05) + 3.10 = +0.1043 > 0.05` and
+    `log(0.10 / 2.0) + 3.10 = +0.1043 > 0.05` (zero gradient clipping across all 4 regimes!).
+    """
+    dev = scale_mm.device
+    if regime_obs_id is not None:
+        reg = regime_obs_id.long().to(device=dev).clamp(0, 3)
+        scint_min = max(float(min_scale_mm), 0.10)
+        s_min_table = torch.tensor(
+            [float(min_scale_mm), float(min_scale_mm), scint_min, scint_min],
+            dtype=torch.float32,
+            device=dev,
+        )
+        s_min = s_min_table[reg].unsqueeze(-1)
+        s = torch.clamp(scale_mm.float(), min=s_min, max=torch.full_like(s_min, 500.0))
+        ref_table = torch.tensor([0.05, 0.05, 2.0, 2.0], dtype=torch.float32, device=dev)
+        log_ref: torch.Tensor | float = torch.log(ref_table[reg])
+    else:
+        s = scale_mm.float().clamp(min_scale_mm, 500.0)
+        log_ref = math.log(0.05)
+    z = (pred_mm.float() - target_mm.float()) / s
+    nll_raw = (0.5 * (df + 1.0) * torch.log1p((z * z) / df) + torch.log(s)).mean(dim=-1)
+    return (nll_raw - log_ref + 3.10).clamp_min(0.05)
 
 
 # ---------------------------------------------------------------------------

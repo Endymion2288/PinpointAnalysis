@@ -30,6 +30,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from analysis.flavour.gen5.geometry_p0 import SIPM_SAT_FLAG_PE
 from analysis.flavour.gen6.config import (
     Gen6Config,
     assert_pure_observable_batch,
@@ -38,7 +39,9 @@ from analysis.flavour.gen6.config import (
 )
 from analysis.flavour.gen6.data_pipeline import (
     Gen6MmapR3Dataset,
+    RegimeObservableOversampler,
     collate_gen6_r3_varlen,
+    decode_bar_view_idx,
     make_synthetic_gen6_batch,
 )
 from analysis.flavour.gen6.digitizer_and_stress import DiffCMOSSensorAugmentor
@@ -49,28 +52,10 @@ from analysis.flavour.gen6.losses_and_opt import (
     PhysicsSAM,
     PrimaryFlooredEMAFAMO,
     WSDScheduler,
+    student_t_vtx_nll_positive,
 )
 from analysis.flavour.gen6.models.unified_gen6 import PinpointGen6UnifiedNet
 from analysis.flavour.gen6.pretrain_phase0c import enforce_startup_governance
-
-
-def student_t_vtx_nll_positive(
-    pred_mm: torch.Tensor,
-    scale_mm: torch.Tensor,
-    target_mm: torch.Tensor,
-    *,
-    df: float = 3.0,
-    min_scale_mm: float = 0.0025,
-) -> torch.Tensor:
-    """Strictly positive floorless Student-t(nu=3) vertex NLL (zero ep<3 jump & live sub-7 um grads!).
-
-    Offsets log-scale by `log(s / min_scale_mm) >= 0` rather than a clamp after `+5.0` so sub-micron
-    / single-digit-micron vertices (`2.5 .. 6.7 um`) preserve full non-zero gradients!
-    """
-    s = scale_mm.float().clamp(min_scale_mm, 500.0)
-    z = (pred_mm.float() - target_mm.float()) / s
-    nll = 0.5 * (df + 1.0) * torch.log1p((z * z) / df) + torch.log(s / float(min_scale_mm))
-    return nll.mean(dim=-1) + 1e-4
 
 
 class Phase1WSDTrainer:
@@ -173,10 +158,49 @@ class Phase1WSDTrainer:
             else torch.zeros((bsz,), dtype=torch.float32, device=dev)
         )
 
-        # L0: Exact Theorem 3.1 Dynamic RN-LA primary loss
+        # L0: Exact Theorem 3.1 Dynamic RN-LA primary loss + Unimodal Aux Losses (Wang 2020)
         l0_rnla, rnla_diag = self.rnla_loss(out, train_meta)
+        y7 = (
+            train_meta["label_7"].long().to(dev)
+            if "label_7" in train_meta
+            else torch.where(
+                y4 == 0,
+                torch.zeros_like(y4),
+                torch.where(
+                    y4 == 1,
+                    torch.ones_like(y4),
+                    torch.where(y4 == 2, torch.full_like(y4, 3), torch.full_like(y4, 6)),
+                ),
+            )
+        )
+        valid7 = (y7 >= 0) & (y7 < 7)
+        y7_safe = y7.clamp(0, 6)
+        rn_log_u7 = (
+            train_meta["rn_log_u7"].float().to(dev)
+            if "rn_log_u7" in train_meta
+            else torch.zeros((bsz, 7), dtype=torch.float32, device=dev)
+        )
+        if "has_front30_obs" in train_meta:
+            has_f30 = train_meta["has_front30_obs"].bool().to(dev)
+        elif "o_route" in obs_batch:
+            has_f30 = obs_batch["o_route"][:, 0].to(dev) > 0.5
+        elif "regime_obs_id" in obs_batch:
+            has_f30 = obs_batch["regime_obs_id"].long().to(dev) == 0
+        else:
+            has_f30 = torch.zeros((bsz,), dtype=torch.bool, device=dev)
 
-        # L1: Floorless Student-t PV + SV presence/flight + Kink supervision
+        if "f30_si_logits7" in out and int(out["f30_si_logits7"].shape[0]) == bsz:
+            f30_m = (has_f30 & valid7).float()
+            f30_has = (f30_m.sum() > 0.5).float()
+            ce_f30 = F.cross_entropy(out["f30_si_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
+            l0_rnla = l0_rnla + 0.30 * f30_has * (ce_f30 * f30_m).sum() / f30_m.sum().clamp_min(1.0)
+        if "cal_logits7" in out and int(out["cal_logits7"].shape[0]) == bsz:
+            v7_m = valid7.float()
+            v7_has = (v7_m.sum() > 0.5).float()
+            ce_cal = F.cross_entropy(out["cal_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
+            l0_rnla = l0_rnla + 0.15 * v7_has * (ce_cal * v7_m).sum() / v7_m.sum().clamp_min(1.0)
+
+        # L1: Floorless Student-t PV (regime-referenced scale) + SV presence/flight + Kink supervision
         pv_key = "vertex_xyz_mm" if "vertex_xyz_mm" in train_meta else ("true_pv_xyz_mm" if "true_pv_xyz_mm" in train_meta else None)
         if pv_key is not None:
             pv_tgt = train_meta[pv_key].float().to(dev)
@@ -185,6 +209,7 @@ class Phase1WSDTrainer:
                 out["scale_pv_mm"],
                 pv_tgt,
                 min_scale_mm=float(self.cfg.ndive_sigma_reg_min_mm),
+                regime_obs_id=obs_batch.get("regime_obs_id"),
             ).mean()
             n_v1 = float(bsz)
         else:
@@ -226,6 +251,97 @@ class Phase1WSDTrainer:
             l2_kin = l2_kin + 0.50 * F.smooth_l1_loss(out["energy_pred"][:, 1].float(), torch.log1p(e_init_tgt))
             n_v2 = float(bsz)
 
+        # Direct Physical Calorimeter Desat (bar_true_edep_mev & e_hat_sum_mev) + NOMAD Kinematics
+        if (
+            "e_hat_grid" in out
+            and "bar_true_edep_mev" in train_meta
+            and "bar_cu_seqlens" in obs_batch
+            and "bar_station" in obs_batch
+            and "bar_view_idx" in obs_batch
+        ):
+            bar_true = train_meta["bar_true_edep_mev"].float().to(dev)
+            n_bars = int(bar_true.shape[0])
+            if n_bars > 0 and n_bars == int(obs_batch["bar_station"].shape[0]):
+                cu_b = obs_batch["bar_cu_seqlens"].to(device=dev, dtype=torch.int64)
+                counts_b = (cu_b[1:] - cu_b[:-1]).clamp_min(0)
+                ev_b = torch.repeat_interleave(
+                    torch.arange(bsz, device=dev, dtype=torch.int64), counts_b, output_size=n_bars
+                )
+                st_b = obs_batch["bar_station"].to(device=dev, dtype=torch.int64).clamp(0, 53)
+                enc_b = obs_batch.get("bar_view_idx_encoding", "linear40")
+                if not isinstance(enc_b, str):
+                    enc_b = "linear40"
+                vw_b, bi_b = decode_bar_view_idx(obs_batch["bar_view_idx"].to(dev), encoding=enc_b)  # type: ignore[arg-type]
+                e_hat_gath = out["e_hat_grid"].float()[ev_b, vw_b, st_b, bi_b].clamp_min(0.0)
+                bar_valid = (bar_true >= 0.0) & torch.isfinite(bar_true)
+                l_bar_per = F.smooth_l1_loss(
+                    torch.log1p(e_hat_gath),
+                    torch.log1p(bar_true.clamp_min(0.0)),
+                    reduction="none",
+                )
+                if "bar_pe_sat" in obs_batch and int(obs_batch["bar_pe_sat"].shape[0]) == n_bars:
+                    bar_sat_b = obs_batch["bar_pe_sat"].float().to(dev) >= float(SIPM_SAT_FLAG_PE)
+                    sat_m = (bar_valid & bar_sat_b).float()
+                    unsat_m = (bar_valid & (~bar_sat_b)).float()
+                    sat_cnt = sat_m.sum()
+                    unsat_cnt = unsat_m.sum()
+                    has_sat = (sat_cnt > 0.5).float()
+                    has_unsat = (unsat_cnt > 0.5).float()
+                    sat_mean = (l_bar_per * sat_m).sum() / sat_cnt.clamp_min(1.0)
+                    unsat_mean = (l_bar_per * unsat_m).sum() / unsat_cnt.clamp_min(1.0)
+                    # 0.5*unsat + 0.5*sat when both exist; falls back to unsat_mean (or sat_mean) cleanly
+                    l_bar = (has_unsat * unsat_mean + has_sat * sat_mean) / (has_unsat + has_sat).clamp_min(1.0)
+                else:
+                    bar_m = bar_valid.float()
+                    bar_has = (bar_m.sum() > 0.5).float()
+                    l_bar = bar_has * (l_bar_per * bar_m).sum() / bar_m.sum().clamp_min(1.0)
+                l2_kin = l2_kin + 0.30 * l_bar
+                n_v2 = max(n_v2, float(bsz))
+
+        if "e_hat_sum_mev" in out and e_vis_tgt is not None:
+            e_hat_gev = (out["e_hat_sum_mev"].float() / 1000.0).clamp_min(0.0)
+            l2_kin = l2_kin + 0.25 * F.smooth_l1_loss(torch.log1p(e_hat_gev), torch.log1p(e_vis_tgt))
+            n_v2 = max(n_v2, float(bsz))
+
+        if "cal_kin_vec_pred" in out and int(out["cal_kin_vec_pred"].shape[-1]) == 5:
+            pred_k5 = out["cal_kin_vec_pred"].float()
+            tgt_cols: list[torch.Tensor] = []
+            col_valid: list[float] = []
+            if e_vis_tgt is not None:
+                tgt_cols.append(torch.log1p(e_vis_tgt))
+                col_valid.append(1.0)
+            else:
+                tgt_cols.append(torch.zeros((bsz,), dtype=torch.float32, device=dev))
+                col_valid.append(0.0)
+            if "true_e_had_gev" in train_meta:
+                tgt_cols.append(torch.log1p(train_meta["true_e_had_gev"].float().to(dev).clamp_min(0.0)))
+                col_valid.append(1.0)
+            else:
+                tgt_cols.append(torch.zeros((bsz,), dtype=torch.float32, device=dev))
+                col_valid.append(0.0)
+            if "true_e_lep_gev" in train_meta:
+                tgt_cols.append(torch.log1p(train_meta["true_e_lep_gev"].float().to(dev).clamp_min(0.0)))
+                col_valid.append(1.0)
+            else:
+                tgt_cols.append(torch.zeros((bsz,), dtype=torch.float32, device=dev))
+                col_valid.append(0.0)
+            if "true_p_vis_gev" in train_meta:
+                pv3 = train_meta["true_p_vis_gev"].float().to(dev)
+                tgt_cols.append(pv3[:, 0] / 10.0)
+                tgt_cols.append(pv3[:, 1] / 10.0)
+                col_valid.extend([1.0, 1.0])
+            else:
+                tgt_cols.append(torch.zeros((bsz,), dtype=torch.float32, device=dev))
+                tgt_cols.append(torch.zeros((bsz,), dtype=torch.float32, device=dev))
+                col_valid.extend([0.0, 0.0])
+            n_col_v = sum(col_valid)
+            if n_col_v > 0.0:
+                tgt_k5 = torch.stack(tgt_cols, dim=-1)
+                cm = torch.tensor(col_valid, dtype=torch.float32, device=dev).unsqueeze(0)
+                per_k5 = F.smooth_l1_loss(pred_k5, tgt_k5, reduction="none") * cm
+                l2_kin = l2_kin + 0.25 * (per_k5.sum() / (float(bsz) * n_col_v))
+                n_v2 = max(n_v2, float(bsz))
+
         # Beyond-2: TauShell-FMPE simulation-free OT-CFM supervision when enabled
         if (
             self.model.taushell_fmpe is not None
@@ -258,12 +374,69 @@ class Phase1WSDTrainer:
             n_v2 = max(n_v2, float(bsz))
 
         # L3: True-LCAG + Ultrametric + Anti-Drowning orthogonality + M3-VarJEPA + LUPI + Sophon-44 + DINOv3 Gram
+        #     + Direct Physical Silicon Supervision (Cheng 2022) + ST-MoE Router Z-Loss (Zoph 2022)
         l3_topo = (
             out.get("ultrametric_penalty", torch.zeros((), device=dev)).float()
             + 0.10 * out.get("orth_penalty", torch.zeros((), device=dev)).float()
             + 0.05 * out.get("pid_orth_loss", torch.zeros((), device=dev)).float()
             + 1e-4
         )
+        if "router_z_loss" in out:
+            l3_topo = l3_topo + 0.01 * out["router_z_loss"].float()
+
+        # Direct Silicon Origin Supervision (5-class CE on valid 0..4 clusters)
+        if "cl_origin_logits" in out and "pix_origin" in train_meta:
+            ori_lg = out["cl_origin_logits"].float()
+            ori_tgt = train_meta["pix_origin"].long().to(dev)
+            n_cl_ori = int(ori_lg.shape[0])
+            if n_cl_ori > 0 and n_cl_ori == int(ori_tgt.shape[0]):
+                ori_m = ((ori_tgt >= 0) & (ori_tgt < 5)).float()
+                ori_has = (ori_m.sum() > 0.5).float()
+                ce_ori = F.cross_entropy(ori_lg, ori_tgt.clamp(0, 4), reduction="none")
+                l3_topo = l3_topo + 0.25 * ori_has * (ce_ori * ori_m).sum() / ori_m.sum().clamp_min(1.0)
+
+        # Direct Silicon Track-Embedding Cosine Supervision (vectorized, <=256 contiguous slice, zero sync!)
+        if "cl_trk_emb" in out and "pix_dom_tid" in train_meta and "batch_cl_ptr" in obs_batch:
+            trk_emb = out["cl_trk_emb"].float()
+            dom_tid = train_meta["pix_dom_tid"].long().to(dev)
+            n_cl_emb = int(trk_emb.shape[0])
+            if n_cl_emb >= 2 and n_cl_emb == int(dom_tid.shape[0]):
+                cl_ptr = obs_batch["batch_cl_ptr"].long().to(dev)
+                n_ev_ptr = int(cl_ptr.shape[0]) - 1
+                if n_ev_ptr > 0:
+                    counts_cl = (cl_ptr[1:] - cl_ptr[:-1]).clamp_min(0)
+                    cl_ev = torch.repeat_interleave(
+                        torch.arange(n_ev_ptr, dtype=torch.long, device=dev),
+                        counts_cl,
+                        output_size=n_cl_emb,
+                    )
+                    cap = 256
+                    if n_cl_emb > cap:
+                        start = random.randint(0, n_cl_emb - cap)
+                        sl = slice(start, start + cap)
+                    else:
+                        sl = slice(0, n_cl_emb)
+                    emb_s = F.normalize(trk_emb[sl], dim=-1, eps=1e-6)
+                    tid_s = dom_tid[sl]
+                    ev_s = cl_ev[sl]
+                    m_len = int(emb_s.shape[0])
+                    cos_mat = torch.matmul(emb_s, emb_s.transpose(0, 1))
+                    not_diag = ~torch.eye(m_len, dtype=torch.bool, device=dev)
+                    same_ev_valid = (
+                        (ev_s[:, None] == ev_s[None, :])
+                        & not_diag
+                        & (tid_s[:, None] > 0)
+                        & (tid_s[None, :] > 0)
+                    )
+                    pos_m = (same_ev_valid & (tid_s[:, None] == tid_s[None, :])).float()
+                    neg_m = (same_ev_valid & (tid_s[:, None] != tid_s[None, :])).float()
+                    pos_cnt = pos_m.sum()
+                    neg_cnt = neg_m.sum()
+                    pos_loss = ((1.0 - cos_mat) * pos_m).sum() / pos_cnt.clamp_min(1.0)
+                    neg_loss = (F.relu(cos_mat - 0.1) * neg_m).sum() / neg_cnt.clamp_min(1.0)
+                    has_pos = (pos_cnt > 0.5).float()
+                    has_neg = (neg_cnt > 0.5).float()
+                    l3_topo = l3_topo + 0.25 * has_pos * (pos_loss + has_neg * neg_loss)
         if "varpred_all_per_evt" in out:
             l3_topo = l3_topo + 0.05 * out["varpred_all_per_evt"].float().mean()
         if "varpred_null_per_evt" in out:
@@ -392,11 +565,14 @@ class Phase1WSDTrainer:
         if is_accum_end:
             self.scheduler.step(self.step_count)
             self.step_count += 1
-        return {
+        ret: dict[str, torch.Tensor] = {
             "total_loss": total_loss.detach(),
             "losses_4": losses_4.detach(),
             "famo_weights": famo_diag["famo_weights"],
         }
+        if "moe_gate_mean" in out:
+            ret["moe_gate_mean"] = out["moe_gate_mean"].detach()
+        return ret
 
 
 @torch.no_grad()
@@ -484,11 +660,14 @@ def _to_device_dict(d: Mapping[str, Any], dev: torch.device) -> dict[str, Any]:
 
 
 def _materialize_phase1_metrics(step_out: Mapping[str, torch.Tensor]) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "total_loss": float(step_out["total_loss"].detach().cpu()),
         "losses_4": [float(x) for x in step_out["losses_4"].detach().cpu().tolist()],
         "famo_weights": [float(x) for x in step_out["famo_weights"].detach().cpu().tolist()],
     }
+    if "moe_gate_mean" in step_out:
+        out["moe_gate_mean"] = [float(x) for x in step_out["moe_gate_mean"].detach().cpu().tolist()]
+    return out
 
 
 def _gpu_peak_mb(dev: torch.device) -> float:
@@ -512,13 +691,15 @@ def _log_phase1_progress(
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     l4 = metrics.get("losses_4", [])
     fw = metrics.get("famo_weights", [])
+    mg = metrics.get("moe_gate_mean", [])
     l4_s = ",".join(f"{float(x):.4f}" for x in l4)
     fw_s = ",".join(f"{float(x):.3f}" for x in fw)
+    mg_part = f" moe=[{','.join(f'{float(x):.3f}' for x in mg)}]" if mg else ""
     print(
         f"[{ts}] [Phase1/{tag}] ep={epoch + 1}/{max(1, n_epochs)} "
         f"step={step}/{total_steps} lr={lr:.3e} evt/s={evt_per_s:.1f} "
         f"total={float(metrics.get('total_loss', 0.0)):.4f} "
-        f"l4=[{l4_s}] famo=[{fw_s}] gpu_peak_mb={_gpu_peak_mb(dev):.1f}",
+        f"l4=[{l4_s}] famo=[{fw_s}]{mg_part} gpu_peak_mb={_gpu_peak_mb(dev):.1f}",
         flush=True,
     )
 
@@ -547,6 +728,11 @@ def build_parser() -> argparse.ArgumentParser:
     sam_grp.add_argument("--disable-late-sam", dest="enable_late_sam", action="store_false", help="Force-disable late PhysicsSAM (overrides YAML).")
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--enable-lupi-step", action="store_true")
+    p.add_argument(
+        "--regime-oversample",
+        action="store_true",
+        help="Enable pure-observable RegimeObservableOversampler (Front30 3x, InBore 1.5x; preserves exact Bayes posterior).",
+    )
     p.add_argument("--allow-config-mismatch", action="store_true", help="Allow --resume even if checkpoint config_sha256 differs.")
     return p
 
@@ -647,6 +833,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         n_epochs = max(0, epochs_stable) + max(0, epochs_cooldown)
         ds_stable: Gen6MmapR3Dataset | None = None
         ds_cooldown: Gen6MmapR3Dataset | None = None
+        sampler_stable: RegimeObservableOversampler | None = None
+        sampler_cooldown: RegimeObservableOversampler | None = None
         if args.train_shards:
             ds_stable = Gen6MmapR3Dataset(args.train_shards, include_truth=True)
             ds_cooldown = (
@@ -654,8 +842,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 if args.cooldown_shards
                 else ds_stable
             )
-            n_micro_stable = max(1, (len(ds_stable) + int(args.batch_size) - 1) // int(args.batch_size))
-            n_micro_cool = max(1, (len(ds_cooldown) + int(args.batch_size) - 1) // int(args.batch_size))
+            if bool(args.regime_oversample):
+                sampler_stable = RegimeObservableOversampler(ds_stable, seed=int(args.seed))
+                sampler_cooldown = (
+                    RegimeObservableOversampler(ds_cooldown, seed=int(args.seed) + 17)
+                    if ds_cooldown is not ds_stable
+                    else sampler_stable
+                )
+                len_stable = len(sampler_stable)
+                len_cool = len(sampler_cooldown)
+            else:
+                len_stable = len(ds_stable)
+                len_cool = len(ds_cooldown)
+            n_micro_stable = max(1, (len_stable + int(args.batch_size) - 1) // int(args.batch_size))
+            n_micro_cool = max(1, (len_cool + int(args.batch_size) - 1) // int(args.batch_size))
             steps_ep_stable = max(1, (n_micro_stable + grad_accum - 1) // grad_accum)
             steps_ep_cool = max(1, (n_micro_cool + grad_accum - 1) // grad_accum)
             stable_steps = max(0, epochs_stable) * steps_ep_stable
@@ -761,7 +961,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             n_workers = int(args.num_workers)
             loader_common: dict[str, Any] = {
                 "batch_size": int(args.batch_size),
-                "shuffle": True,
                 "num_workers": n_workers,
                 "pin_memory": (dev.type == "cuda"),
                 "persistent_workers": (n_workers > 0),
@@ -780,14 +979,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 if args.max_steps is not None and trainer.step_count >= int(args.max_steps):
                     break
                 if ep < epochs_stable or ds_cooldown is None or ds_cooldown is ds_stable:
+                    if sampler_stable is not None:
+                        sampler_stable.set_epoch(ep)
                     if loader_stable is None:
-                        loader_stable = DataLoader(ds_stable, **loader_common)
+                        if sampler_stable is not None:
+                            loader_stable = DataLoader(ds_stable, sampler=sampler_stable, shuffle=False, **loader_common)
+                        else:
+                            loader_stable = DataLoader(ds_stable, shuffle=True, **loader_common)
                     cur_loader = loader_stable
                 else:
                     if loader_stable is not None:
                         loader_stable = None
+                    if sampler_cooldown is not None:
+                        sampler_cooldown.set_epoch(ep)
                     if loader_cooldown is None:
-                        loader_cooldown = DataLoader(ds_cooldown, **loader_common)
+                        if sampler_cooldown is not None:
+                            loader_cooldown = DataLoader(ds_cooldown, sampler=sampler_cooldown, shuffle=False, **loader_common)
+                        else:
+                            loader_cooldown = DataLoader(ds_cooldown, shuffle=True, **loader_common)
                     cur_loader = loader_cooldown
 
                 ep_hit_max_steps = False
@@ -1006,6 +1215,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         "last_metrics": last_metrics,
                         "config_sha256": cfg.config_sha256(),
                         "enable_late_sam": trainer.enable_late_sam,
+                        "regime_oversample": bool(args.regime_oversample),
                         "grad_accum": grad_accum,
                         "ema_updates": ema_updates,
                         "stable_checkpoint": stable_ckpt_path,
@@ -1027,6 +1237,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "n_params": sum(p.numel() for p in model.parameters()),
             "optimizer_groups": len(trainer.optimizer.param_groups),
             "enable_late_sam": trainer.enable_late_sam,
+            "regime_oversample": bool(args.regime_oversample),
             "grad_clip_norm": trainer.grad_clip_norm,
             "grad_accum": grad_accum,
             "epochs_stable": epochs_stable,

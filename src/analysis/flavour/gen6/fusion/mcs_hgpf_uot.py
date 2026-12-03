@@ -259,6 +259,8 @@ class PhysicsBiasedQKAttentionBlock(nn.Module):
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
         self.proj = nn.Linear(self.inner_dim, dim, bias=False)
+        self.attn_post_norm = RMSNorm(dim)
+        self.res_scale_attn = nn.Parameter(torch.full((dim,), 0.2))
         self.drop = nn.Dropout(dropout)
 
         # Positive learnable Highland cone damping slope per head
@@ -267,6 +269,8 @@ class PhysicsBiasedQKAttentionBlock(nn.Module):
         self.norm2 = RMSNorm(dim)
         ffn_h = 512 if dim <= 256 else (256 if dim <= 384 else 128)
         self.ffn = SwiGLUFFN(dim, hidden_dim=ffn_h, dropout=dropout)
+        self.ffn_post_norm = RMSNorm(dim)
+        self.res_scale_ffn = nn.Parameter(torch.full((dim,), 0.2))
 
     def forward(
         self,
@@ -282,27 +286,27 @@ class PhysicsBiasedQKAttentionBlock(nn.Module):
         bsz, seq_len, _ = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        q = self.q_norm(q).transpose(1, 2)  # (B, H, N, Dh)
-        k = self.k_norm(k).transpose(1, 2)
-        v = v.transpose(1, 2)
+        v = qkv[:, :, 2].transpose(1, 2)
 
-        attn_scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        if log_dist_bias is not None:
-            gamma = F.softplus(self.log_gamma).view(1, self.n_heads, 1, 1)
-            attn_scores = attn_scores - gamma * log_dist_bias.to(attn_scores.dtype).unsqueeze(1)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            q = self.q_norm(qkv[:, :, 0].float()).transpose(1, 2)  # (B, H, N, Dh)
+            k = self.k_norm(qkv[:, :, 1].float()).transpose(1, 2)
+            attn_scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            if log_dist_bias is not None:
+                gamma = F.softplus(self.log_gamma.float()).view(1, self.n_heads, 1, 1)
+                attn_scores = attn_scores - gamma * log_dist_bias.float().unsqueeze(1)
 
-        # Mask invalid keys safely; keep diagonal unmasked for padded queries to avoid all-inf softmax
-        key_valid = token_mask[:, None, None, :]  # (B, 1, 1, N)
-        eye = torch.eye(seq_len, dtype=torch.bool, device=x.device)[None, None, :, :]
-        allow = key_valid | eye
-        attn_scores = attn_scores.masked_fill(~allow, -1e4)
+            # Mask invalid keys safely; keep diagonal unmasked for padded queries to avoid all-inf softmax
+            key_valid = token_mask[:, None, None, :]  # (B, 1, 1, N)
+            eye = torch.eye(seq_len, dtype=torch.bool, device=x.device)[None, None, :, :]
+            allow = key_valid | eye
+            attn_scores = attn_scores.masked_fill(~allow, -1e4)
+            attn = F.softmax(attn_scores, dim=-1).to(v.dtype)
 
-        attn = F.softmax(attn_scores.float(), dim=-1).to(v.dtype)
         attn = self.drop(attn)
         out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, seq_len, self.inner_dim)
-        x = x + self.drop(self.proj(out))
-        x = x + self.drop(self.ffn(self.norm2(x)))
+        x = x + self.res_scale_attn.to(x.dtype) * self.drop(self.attn_post_norm(self.proj(out)))
+        x = x + self.res_scale_ffn.to(x.dtype) * self.drop(self.ffn_post_norm(self.ffn(self.norm2(x))))
         x = x * token_mask.to(x.dtype).unsqueeze(-1)
         return x
 
@@ -364,11 +368,14 @@ class SplitMCSHGPFUOT(nn.Module):
         self.spec_proj_s = nn.Linear(d_spec, d_half)
         self.spec_proj_u = nn.Linear(d_spec, d_half)
 
-        # Modality type embeddings (0: Si, 1: Cal, 2: Spec)
+        # Modality type embeddings (0: Si, 1: Cal, 2: Spec) & per-modality RMSNorm
         self.mod_emb = nn.Parameter(torch.randn(3, d_fuse) * 0.02)
         self.si_geom_proj = nn.Linear(10, d_fuse)
         self.cal_geom_proj = nn.Linear(8, d_fuse)
         self.spec_geom_proj = nn.Linear(8, d_fuse)
+        self.part_proj_trk_norm = RMSNorm(d_fuse)
+        self.part_proj_cal_norm = RMSNorm(d_fuse)
+        self.part_proj_spec_norm = RMSNorm(d_fuse)
 
         # Physics-biased QK-Norm interaction blocks over all source tokens
         self.blocks = nn.ModuleList(
@@ -387,6 +394,7 @@ class SplitMCSHGPFUOT(nn.Module):
         self.part_norm = RMSNorm(d_fuse)
         part_ffn_h = 512 if d_fuse <= 256 else (256 if d_fuse <= 384 else 128)
         self.part_ffn = SwiGLUFFN(d_fuse, hidden_dim=part_ffn_h, dropout=dropout)
+        self.part_out_norm = RMSNorm(d_fuse)
         self.part_pid_head = nn.Linear(d_fuse, 6)  # [e, mu, pi+-, pi0/gamma, had_neu, other]
         self.part_charge_head = nn.Linear(d_fuse, 1)
         self.part_exist_head = nn.Linear(d_fuse, 1)
@@ -653,9 +661,18 @@ class SplitMCSHGPFUOT(nn.Module):
             dim=-1,
         ).to(dtype)
 
-        h_si = torch.cat([si_s, si_u], dim=-1) + self.si_geom_proj(si_g) + self.mod_emb[0]
-        h_cal = torch.cat([cal_s, cal_u], dim=-1) + self.cal_geom_proj(cal_g) + self.mod_emb[1]
-        h_spec = torch.cat([spec_s, spec_u], dim=-1) + self.spec_geom_proj(spec_g) + self.mod_emb[2]
+        h_si = (
+            self.part_proj_trk_norm(torch.cat([si_s, si_u], dim=-1) + self.si_geom_proj(si_g) + self.mod_emb[0])
+            * si_mask.to(dtype).unsqueeze(-1)
+        )
+        h_cal = (
+            self.part_proj_cal_norm(torch.cat([cal_s, cal_u], dim=-1) + self.cal_geom_proj(cal_g) + self.mod_emb[1])
+            * cal_mask.to(dtype).unsqueeze(-1)
+        )
+        h_spec = (
+            self.part_proj_spec_norm(torch.cat([spec_s, spec_u], dim=-1) + self.spec_geom_proj(spec_g) + self.mod_emb[2])
+            * spec_mask.to(dtype).unsqueeze(-1)
+        )
 
         # 2. Energy-adaptive Highland MCS & magnetic bending distances in FP32
         d2_si_cal, _ = compute_highland_mcs_distance_fp32(
@@ -696,14 +713,22 @@ class SplitMCSHGPFUOT(nn.Module):
             slot_v = F.normalize(self.uot_slot_proj(q_slots).float(), dim=-1, eps=1e-6)
             sem_affinity = torch.matmul(src_u, slot_v.transpose(1, 2)) * 4.0  # (B, N_tot, 64)
 
-            # Anchor particle slots to physical Highland cones ONLY for valid silicon tracks:
-            # Mask columns by `si_mask[:, :n_diag]` so ScintOnly/InBore cal tokens never get penalized
-            # against dummy si_xyz=(0,0,0)!
+            # Anchor particle slots to physical Highland cones ONLY for confident valid silicon tracks:
+            # Weight by si_conf (trk_exist_prob) so low-confidence silicon tracks NEVER penalize or
+            # overwrite calorimeter particles!
+            if "trk_exist_prob" in si_out:
+                si_conf = si_out["trk_exist_prob"].float().to(dev)[:, :n_si]
+                if si_conf.shape[1] < n_si:
+                    si_conf = F.pad(si_conf, (0, n_si - si_conf.shape[1]), value=0.0)
+                si_conf = si_conf.clamp(0.0, 1.0) * si_mask.float()
+            else:
+                si_conf = si_mask.float()
+
             phys_bias = torch.zeros((bsz, n_tot, self.n_particle_slots), dtype=torch.float32, device=dev)
             n_diag = min(n_si, self.n_particle_slots)
             if n_diag > 0:
                 diag_idx = torch.arange(n_diag, device=dev)
-                si_valid_diag = si_mask[:, :n_diag].float()  # (B, n_diag)
+                si_valid_diag = si_conf[:, :n_diag]  # (B, n_diag)
                 phys_bias[:, diag_idx, diag_idx] = 2.0 * si_valid_diag
                 phys_bias[:, n_si : n_si + n_cal, :n_diag] = (
                     -0.35 * log_si_cal[:, :n_diag, :].transpose(1, 2) * si_valid_diag[:, None, :]
@@ -798,9 +823,9 @@ class SplitMCSHGPFUOT(nn.Module):
             part_p3_gev = part_e_gev.unsqueeze(-1) * part_dir
             part_p4_gev = torch.cat([part_e_gev.unsqueeze(-1), part_p3_gev], dim=-1)  # (B, 64, 4)
 
-        # 5. Particle slot feature aggregation & refinement
+        # 5. Particle slot feature aggregation & refinement (Sandwich-RMSNorm bounded)
         part_feat = torch.matmul(w_col_norm.to(h_src.dtype).transpose(1, 2), h_src) + self.slot_queries.to(h_src.dtype)
-        part_feat = part_feat + self.part_ffn(self.part_norm(part_feat))
+        part_feat = self.part_out_norm(part_feat + self.part_ffn(self.part_norm(part_feat)))
         part_mask = slot_mass > 0.02
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -896,19 +921,34 @@ class CleanGlobalGatedFusion(nn.Module):
         self.si_proj = nn.Linear(d_si, d_fuse)
         self.cal_proj = nn.Linear(d_cal, d_fuse)
         self.spec_proj = nn.Linear(d_spec, d_fuse)
+        self.si_norm = RMSNorm(d_fuse)
+        self.cal_norm = RMSNorm(d_fuse)
+        self.spec_norm = RMSNorm(d_fuse)
 
-        self.gate_net = nn.Sequential(
-            RMSNorm(3 * d_fuse),
+        # Non-competitive Pre-RMSNorm Concatenation + Per-Modality Gated Residual Fusion (Huang 2022 / Wang 2020)
+        # Eliminates competitive convex softmax collapse where z_si=0 stole 96.5% weight from z_cal!
+        self.mod_gate = nn.Linear(3 * d_fuse, 3)
+        nn.init.zeros_(self.mod_gate.bias)
+        self.concat_fuse = nn.Sequential(
             nn.Linear(3 * d_fuse, d_fuse),
+            RMSNorm(d_fuse),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(d_fuse, 3),
+            nn.Linear(d_fuse, d_fuse),
+            RMSNorm(d_fuse),
         )
+        self.cal_skip = nn.Linear(d_fuse, d_fuse, bias=False)
+        self.spec_skip = nn.Linear(d_fuse, d_fuse, bias=False)
+        self.fuse_res_scale = nn.Parameter(torch.full((d_fuse,), 0.2))
+        self.fuse_pre_norm = RMSNorm(d_fuse)
         self.fuse_ffn = SwiGLUFFN(d_fuse, dropout=dropout)
         self.fuse_norm = RMSNorm(d_fuse)
 
         self.part_proj_cal = nn.Linear(d_cal, d_fuse)
         self.part_proj_si = nn.Linear(d_si, d_fuse)
+        self.part_cal_norm = RMSNorm(d_fuse)
+        self.part_si_norm = RMSNorm(d_fuse)
+        self.part_out_norm = RMSNorm(d_fuse)
         self.part_pid_head = nn.Linear(d_fuse, 6)
         self.part_charge_head = nn.Linear(d_fuse, 1)
 
@@ -950,21 +990,68 @@ class CleanGlobalGatedFusion(nn.Module):
         else:
             spec_mask = spec_out["spec_valid"].to(device=dev, dtype=torch.bool)[:, : spec_feat.shape[1]]
 
-        # Global masked means
-        z_si = (self.si_proj(si_feat) * si_mask.to(dtype).unsqueeze(-1)).sum(dim=1) / si_mask.to(dtype).sum(dim=1, keepdim=True).clamp_min(1.0)
-        z_cal = (self.cal_proj(cal_feat) * cal_mask.to(dtype).unsqueeze(-1)).sum(dim=1) / cal_mask.to(dtype).sum(dim=1, keepdim=True).clamp_min(1.0)
-        z_spec = (self.spec_proj(spec_feat) * spec_mask.to(dtype).unsqueeze(-1)).sum(dim=1) / spec_mask.to(dtype).sum(dim=1, keepdim=True).clamp_min(1.0)
+        # Global masked means -> Independent Pre-RMSNorm per modality
+        si_cnt = si_mask.to(dtype).sum(dim=1, keepdim=True)
+        cal_cnt = cal_mask.to(dtype).sum(dim=1, keepdim=True)
+        spec_cnt = spec_mask.to(dtype).sum(dim=1, keepdim=True)
+        has_si_m = ((si_cnt > 0.5) & has_si_b.unsqueeze(-1)).to(dtype)
+        has_cal_m = (cal_cnt > 0.5).to(dtype)
+        has_spec_m = (spec_cnt > 0.5).to(dtype)
 
-        gates = F.softmax(self.gate_net(torch.cat([z_si, z_cal, z_spec], dim=-1)).float(), dim=-1).to(dtype)
-        z_joint = gates[:, 0:1] * z_si + gates[:, 1:2] * z_cal + gates[:, 2:3] * z_spec
-        z_joint = self.fuse_norm(z_joint + self.fuse_ffn(z_joint))
+        z_si = (self.si_proj(si_feat) * si_mask.to(dtype).unsqueeze(-1)).sum(dim=1) / si_cnt.clamp_min(1.0)
+        z_cal = (self.cal_proj(cal_feat) * cal_mask.to(dtype).unsqueeze(-1)).sum(dim=1) / cal_cnt.clamp_min(1.0)
+        z_spec = (self.spec_proj(spec_feat) * spec_mask.to(dtype).unsqueeze(-1)).sum(dim=1) / spec_cnt.clamp_min(1.0)
 
-        # Construct 64 unified particle tokens from top-available Si / Cal slots without UOT
-        p_si = self.part_proj_si(si_feat[:, :n_p, :])
-        p_cal = self.part_proj_cal(cal_feat[:, :n_p, :])
-        use_si_slot = si_mask[:, :n_p]
-        part_feat = torch.where(use_si_slot.unsqueeze(-1), p_si, p_cal)
-        part_mask = use_si_slot | cal_mask[:, :n_p]
+        z_cal_n = self.cal_norm(z_cal) * has_cal_m
+        z_si_n = self.si_norm(z_si) * has_si_m
+        z_spec_n = self.spec_norm(z_spec) * has_spec_m
+
+        # Non-competitive per-modality sigmoid gates + gated residual MLP + direct Cal/Spec skip
+        # Even when z_si == 0, z_cal_n retains 100% live gradient & signal!
+        cat_norm = torch.cat([z_cal_n, z_si_n, z_spec_n], dim=-1)
+        g_cal, g_si, g_spec = torch.sigmoid(self.mod_gate(cat_norm).float()).to(dtype).chunk(3, dim=-1)
+        cat_gated = torch.cat([z_cal_n * g_cal, z_si_n * g_si * has_si_m, z_spec_n * g_spec], dim=-1)
+        z_joint = (
+            self.cal_skip(z_cal_n)
+            + self.spec_skip(z_spec_n)
+            + self.fuse_res_scale.to(dtype) * self.concat_fuse(cat_gated)
+        )
+        z_joint = self.fuse_norm(z_joint + 0.2 * self.fuse_ffn(self.fuse_pre_norm(z_joint)))
+
+        # Construct 64 unified particle tokens: RMSNormed, NEVER letting low-confidence Si tracks
+        # blindly overwrite valid calorimeter particles! Safely pad cal tensors if n_cal < n_p.
+        cal_feat_p = cal_feat[:, :n_p, :]
+        cal_mask_p = cal_mask[:, :n_p]
+        cal_xyz_p = cal_xyz[:, :n_p, :]
+        cal_e_p = cal_e_gev[:, :n_p]
+        if n_cal < n_p:
+            pad_c = n_p - n_cal
+            cal_feat_p = F.pad(cal_feat_p, (0, 0, 0, pad_c), value=0.0)
+            cal_mask_p = F.pad(cal_mask_p, (0, pad_c), value=False)
+            cal_xyz_p = F.pad(cal_xyz_p, (0, 0, 0, pad_c), value=0.0)
+            cal_e_p = F.pad(cal_e_p, (0, pad_c), value=0.0)
+
+        p_si = self.part_si_norm(self.part_proj_si(si_feat[:, :n_p, :])) * si_mask[:, :n_p].to(dtype).unsqueeze(-1)
+        p_cal = self.part_cal_norm(self.part_proj_cal(cal_feat_p)) * cal_mask_p.to(dtype).unsqueeze(-1)
+        if "trk_exist_prob" in si_out:
+            si_conf = si_out["trk_exist_prob"].float().to(dev)[:, :n_p]
+            if si_conf.shape[1] < n_p:
+                si_conf = F.pad(si_conf, (0, n_p - si_conf.shape[1]), value=0.0)
+            si_conf = si_conf.clamp(0.0, 1.0) * si_mask[:, :n_p].float()
+        else:
+            si_conf = si_mask[:, :n_p].float()
+
+        cal_valid_p = cal_mask_p
+        si_valid_p = si_mask[:, :n_p]
+        # Silicon fills empty Cal slots directly; on overlapping Cal slots it adds softly without erasing p_cal!
+        use_si_kin = si_valid_p & ((~cal_valid_p) | ((si_conf > 0.5) & (cal_e_p < 0.05)))
+        part_feat_raw = torch.where(
+            cal_valid_p.unsqueeze(-1),
+            p_cal + (0.5 * si_conf).to(dtype).unsqueeze(-1) * p_si,
+            p_si,
+        )
+        part_mask = si_valid_p | cal_valid_p
+        part_feat = self.part_out_norm(part_feat_raw) * part_mask.to(dtype).unsqueeze(-1)
 
         si_dir = F.normalize(
             torch.cat([si_txty[:, :n_p], torch.ones((bsz, n_p, 1), dtype=torch.float32, device=dev)], dim=-1),
@@ -977,29 +1064,29 @@ class CleanGlobalGatedFusion(nn.Module):
             anc = cal_out["cal_coarse_axis"].float()[:, :3].to(dev)
         else:
             anc = torch.tensor([[0.0, -12.0, -2400.0]], dtype=torch.float32, device=dev).expand(bsz, 3)
-        dv_cal = cal_xyz[:, :n_p] - anc[:, None, :]
+        dv_cal = cal_xyz_p - anc[:, None, :]
         dv_cal_z = torch.where(dv_cal[..., 2].abs() < 10.0, torch.full_like(dv_cal[..., 2], 50.0), dv_cal[..., 2])
         cal_dir = F.normalize(
             torch.stack([dv_cal[..., 0], dv_cal[..., 1], dv_cal_z], dim=-1),
             dim=-1,
             eps=1e-6,
         )
-        part_xyz = torch.where(use_si_slot.unsqueeze(-1), si_xyz[:, :n_p], cal_xyz[:, :n_p])
-        part_dir = torch.where(use_si_slot.unsqueeze(-1), si_dir, cal_dir)
-        part_e = torch.where(use_si_slot, si_p_gev[:, :n_p], cal_e_gev[:, :n_p]).clamp(0.0, 3000.0)
+        part_xyz = torch.where(use_si_kin.unsqueeze(-1), si_xyz[:, :n_p], cal_xyz_p)
+        part_dir = torch.where(use_si_kin.unsqueeze(-1), si_dir, cal_dir)
+        part_e = torch.where(use_si_kin, si_p_gev[:, :n_p], cal_e_p).clamp(0.0, 3000.0)
         part_p4 = torch.cat([part_e.unsqueeze(-1), part_e.unsqueeze(-1) * part_dir], dim=-1)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             pf_f = part_feat.float()
             part_pid_logits = self.part_pid_head(pf_f)
-            part_charge = torch.tanh(self.part_charge_head(pf_f).squeeze(-1)) * use_si_slot.float()
+            part_charge = torch.tanh(self.part_charge_head(pf_f).squeeze(-1)) * si_conf
             # Identity-like row-stochastic incidence matrix for interface parity
             n_src = self.n_trk_slots + n_cal + spec_feat.shape[1]
             uot_inc = torch.zeros((bsz, n_src, n_p + 1), dtype=torch.float32, device=dev)
             uot_inc[:, :, -1] = 1.0
 
         return {
-            "part_feat": part_feat * part_mask.to(dtype).unsqueeze(-1),
+            "part_feat": part_feat,
             "part_p4_gev": part_p4,
             "part_xyz_mm": part_xyz,
             "part_dir": part_dir,
@@ -1008,7 +1095,7 @@ class CleanGlobalGatedFusion(nn.Module):
             "part_pid_logits": part_pid_logits,
             "part_exist_logit": part_mask.float() * 4.0 - 2.0,
             "uot_incidence": uot_inc,
-            "cal_neutral_frac": (~use_si_slot).float() * cal_mask[:, :n_p].float(),
+            "cal_neutral_frac": (1.0 - si_conf) * cal_valid_p.float(),
             "conv_pi0_score": torch.zeros((bsz, self.n_trk_slots), dtype=torch.float32, device=dev),
             "trk_e_over_p": torch.zeros((bsz, self.n_trk_slots), dtype=torch.float32, device=dev),
             "z_joint_shared": z_joint,

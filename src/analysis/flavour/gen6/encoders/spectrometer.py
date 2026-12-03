@@ -107,9 +107,9 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
             _RMSNorm(d_hidden),
         )
 
-        # Clean 10D summary encoder + derived 3D pmu summary (14 dims, zero dead-zero columns!)
+        # Clean 10D summary + 4D SCT-smeared multi-track observables + 4D 3D pmu summary (18 dims, zero dead-zero columns!)
         self.feat_proj = nn.Sequential(
-            nn.Linear(14, d_hidden),
+            nn.Linear(18, d_hidden),
             _RMSNorm(d_hidden),
             nn.SiLU(),
             nn.Linear(d_hidden, d_hidden),
@@ -158,12 +158,14 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         self.slot_phys_head = nn.Linear(d_out, 7)
         nn.init.zeros_(self.slot_phys_head.bias)
 
-        # PID [Shared || Unique] global spectrometer embeddings
+        # PID [Shared || Unique] global spectrometer embeddings (Pre- and Post-RMSNorm)
         self.shared_proj = nn.Sequential(
+            _RMSNorm(d_out + d_hidden),
             nn.Linear(d_out + d_hidden, d_out),
             _RMSNorm(d_out),
         )
         self.unique_proj = nn.Sequential(
+            _RMSNorm(d_out + d_hidden),
             nn.Linear(d_out + d_hidden, d_out),
             _RMSNorm(d_out),
         )
@@ -276,6 +278,137 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         ty_t0 = ((-3.0 * xy0_trip[:, 1] + 4.0 * xy1_trip[:, 1] - xy2_trip[:, 1]) / (2.0 * float(z1 - z0))).clamp(-0.5, 0.5)
         return xy0[:, 0], xy0[:, 1], tx_t0, ty_t0, has_st0, has_3st
 
+    @staticmethod
+    def extract_multitrack_features_fp32(
+        xy: torch.Tensor,         # (B, 32, 2) float32 [mm]
+        st: torch.Tensor,         # (B, 32) int64 [0..2]
+        valid: torch.Tensor,      # (B, 32) bool
+    ) -> torch.Tensor:
+        """Restore the 4 pure-observable SCT-smeared multi-track spectrometer features in FP32:
+          [0] log1p(n_inbore_tracks): collinear (st0, st1, st2) tracks inside bore (r < 98 mm)
+          [1] has_os_dimuon: 1.0 if >= 2 collinear tracks with opposite sagitta signs (s_y_i * s_y_j < 0)
+          [2] log1p(dimuon_p_sum_gev): sum of |p| of top-2 collinear tracks (clamped [0.5, 2400] GeV)
+          [3] inbore_hit_frac: fraction of valid spectrometer hits inside bore (r < 95 mm)
+
+        Exact Lorentz B_x = +0.57 T sign `q_phys = -sign(s_y)`. Zero host sync, single-event i.i.d.
+        """
+        dev = xy.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            xy_f = xy.float()
+            st_l = st.long().clamp(0, 2)
+            val_b = valid.bool()
+            bsz, n_slots, _ = xy_f.shape
+
+            r_bore = torch.sqrt(
+                (xy_f[..., 0] - MAGNET_BORE_X_MM).pow(2)
+                + (xy_f[..., 1] - MAGNET_BORE_Y_MM).pow(2)
+                + 1e-8
+            )
+            in_bore = val_b & (r_bore < float(IN_BORE_R_MAX_MM))
+            n_valid_tot = val_b.float().sum(dim=1)
+            inbore_hit_frac = torch.where(
+                n_valid_tot > 0.5,
+                in_bore.float().sum(dim=1) / n_valid_tot.clamp_min(1.0),
+                torch.zeros_like(n_valid_tot),
+            )
+
+            k_cap = min(n_slots, 16)
+            big = torch.full_like(r_bore, 1e6)
+            b_ar = torch.arange(bsz, device=dev).unsqueeze(1)
+
+            st_xy: list[torch.Tensor] = []
+            st_val: list[torch.Tensor] = []
+            for s_id in (0, 1, 2):
+                m_s = in_bore & (st_l == s_id)
+                r_s = torch.where(m_s, r_bore, big)
+                _, top_idx = torch.topk(r_s, k=k_cap, dim=1, largest=False)
+                st_xy.append(xy_f[b_ar, top_idx])   # (B, K, 2)
+                st_val.append(m_s[b_ar, top_idx])   # (B, K)
+
+            xy0_k, xy1_k, xy2_k = st_xy[0], st_xy[1], st_xy[2]
+            v0_k, v1_k, v2_k = st_val[0], st_val[1], st_val[2]
+
+            z0, z1, z2 = TRACKER_Z_MM
+            alpha = float((z1 - z0) / (z2 - z0))
+            # Exact Pinpoint_G4 piecewise two-magnet sagitta constant (100.8202 GeV*mm,
+            # matching Magnet 1 [137.4, 1137.4] + Magnet 2 [1337.4, 2337.4] & digitizer_and_stress.py:243)
+            p_const_gev_mm = float(SAGITTA_CONST_GEV_MM)
+
+            x0_g = xy0_k[:, :, None, None, 0]
+            y0_g = xy0_k[:, :, None, None, 1]
+            x1_g = xy1_k[:, None, :, None, 0]
+            y1_g = xy1_k[:, None, :, None, 1]
+            x2_g = xy2_k[:, None, None, :, 0]
+            y2_g = xy2_k[:, None, None, :, 1]
+
+            x1_pred = x0_g + alpha * (x2_g - x0_g)
+            y1_pred = y0_g + alpha * (y2_g - y0_g)
+            dx_mat = (x1_g - x1_pred).abs()
+            sy_mat = y1_g - y1_pred
+
+            trip_ok = (
+                v0_k[:, :, None, None]
+                & v1_k[:, None, :, None]
+                & v2_k[:, None, None, :]
+                & (dx_mat < 5.0)
+                & (sy_mat.abs() < 35.0)
+            )
+            score_i0 = torch.where(trip_ok, dx_mat, torch.full_like(dx_mat, 1e6)).reshape(bsz, k_cap, k_cap * k_cap)
+            best_dx, best_12 = score_i0.min(dim=-1)  # (B, K)
+            has_trk_i0 = trip_ok.reshape(bsz, k_cap, k_cap * k_cap).sum(dim=-1) > 0  # (B, K)
+            best_i1 = torch.div(best_12, k_cap, rounding_mode="floor")
+            best_i2 = best_12 % k_cap
+            sy_best = torch.gather(
+                sy_mat.reshape(bsz, k_cap, k_cap * k_cap), 2, best_12.unsqueeze(-1)
+            ).squeeze(-1)  # (B, K)
+
+            # Deduplicate shared st1/st2 hits in ascending dx_best quality order (vectorized, zero sync)
+            sort_key = torch.where(has_trk_i0, best_dx, torch.full_like(best_dx, 1e6))
+            ord_idx = torch.argsort(sort_key, dim=1, stable=True)  # (B, K)
+            i1_s = torch.gather(best_i1, 1, ord_idx)
+            i2_s = torch.gather(best_i2, 1, ord_idx)
+            sy_s = torch.gather(sy_best, 1, ord_idx)
+            ok_s = torch.gather(has_trk_i0, 1, ord_idx)
+
+            # Greedy dedup in ascending dx_best quality order tracking ONLY accepted st1/st2 hits
+            # (static loop k_cap <= 16, zero host sync: rejected ghost cannot block a disjoint valid track!)
+            used_i1 = torch.zeros((bsz, k_cap), dtype=torch.bool, device=dev)
+            used_i2 = torch.zeros((bsz, k_cap), dtype=torch.bool, device=dev)
+            b_idx_1d = torch.arange(bsz, device=dev)
+            if k_cap > 0:
+                acc_list: list[torch.Tensor] = []
+                for t in range(k_cap):
+                    i1_t = i1_s[:, t]
+                    i2_t = i2_s[:, t]
+                    can_acc = ok_s[:, t] & (~used_i1[b_idx_1d, i1_t]) & (~used_i2[b_idx_1d, i2_t])
+                    acc_list.append(can_acc)
+                    used_i1[b_idx_1d, i1_t] = used_i1[b_idx_1d, i1_t] | can_acc
+                    used_i2[b_idx_1d, i2_t] = used_i2[b_idx_1d, i2_t] | can_acc
+                unique_trk = torch.stack(acc_list, dim=1)  # (B, K)
+            else:
+                unique_trk = ok_s
+
+            n_inbore_tracks = unique_trk.float().sum(dim=1)
+            os_pair = (
+                (sy_s[:, :, None] * sy_s[:, None, :] < 0.0)
+                & unique_trk[:, :, None]
+                & unique_trk[:, None, :]
+            )
+            has_os_dimuon = (os_pair.float().sum(dim=(1, 2)) > 0.5).float()
+
+            p_trk_gev = (p_const_gev_mm / sy_s.abs().clamp_min(0.042)).clamp(0.5, 2400.0) * unique_trk.float()
+            top2_p_sum = torch.topk(p_trk_gev, k=min(2, k_cap), dim=1, largest=True).values.sum(dim=1)
+
+            return torch.stack(
+                [
+                    torch.log1p(n_inbore_tracks),
+                    has_os_dimuon,
+                    torch.log1p(top2_p_sum),
+                    inbore_hit_frac,
+                ],
+                dim=-1,
+            )  # (B, 4) float32
+
     def forward(
         self,
         spec_xy_mm: torch.Tensor,
@@ -333,17 +466,21 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
 
         h_hits = self.hit_proj(hit_raw) * valid_f.unsqueeze(-1)
 
+        # 1b. Pure-observable SCT-smeared 4D multi-track features directly from hits (zero cache rebuild!)
+        spec_multitrk_feat = self.extract_multitrack_features_fp32(xy, st, valid)  # (B, 4)
+
         # Clean summary token concatenated as an always-valid anchor token (zero sync!)
         sf_aug = torch.cat(
             [
                 sf,
+                spec_multitrk_feat,
                 (pmu_xyz_gev[:, 0:1] / 100.0).clamp(-5.0, 5.0),
                 (pmu_xyz_gev[:, 1:2] / 100.0).clamp(-5.0, 5.0),
                 (pmu_xyz_gev[:, 2:3] / 500.0).clamp(0.0, 5.0),
                 has_mu.unsqueeze(-1),
             ],
             dim=-1,
-        )  # (B, 14)
+        )  # (B, 18)
         h_summary = self.feat_proj(sf_aug)  # (B, d_hidden)
 
         # Concat [summary_token, 32 hit tokens] -> length 33, token 0 always valid
@@ -485,6 +622,7 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
             "spec_mask": spec_mask,
             "pmu_xyz_gev": pmu_xyz_gev,
             "has_inbore_muon": has_mu,
+            "spec_multitrk_feat": spec_multitrk_feat,
             "z_spec_s": z_spec_s,
             "z_spec_u": z_spec_u,
             "b_field_tesla": torch.full((bsz,), B_FIELD_TESLA, dtype=torch.float32, device=dev),
@@ -492,3 +630,7 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
                 (bsz,), SAGITTA_CONST_GEV_MM, dtype=torch.float32, device=dev
             ),
         }
+
+
+# Alias for backward/brief naming consistency
+CleanSpectrometerEncoder = CleanSmearedSpectrometerEncoder

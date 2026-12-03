@@ -41,17 +41,17 @@ dropout: 0.08
 optimizer:
   type: adamw_wsd_famo
   adamw_group:
-    lr: 1.5e-3
+    lr: 1.0e-3
     betas: [0.9, 0.98]
-    weight_decay: 2.0e-4
+    weight_decay: 1.0e-2
     llrd_decay: 0.85
-    cal_desat_lr_mult: 0.25
-  grad_clip_norm: 5.0
+    cal_desat_lr_mult: 0.50
+  grad_clip_norm: 2.0
 schedule_wsd:
   phase1a_stable:
     dataset: gen6_oof_800k_k5
     epochs: 5
-    warmup_frac: 0.05
+    warmup_frac: 0.08
     lr_mode: constant_after_warmup
     save_stable_ckpt: true
   phase1b_cooldown:

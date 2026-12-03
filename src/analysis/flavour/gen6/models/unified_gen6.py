@@ -295,6 +295,9 @@ class PinpointGen6UnifiedNet(nn.Module):
             "trk_is_2xmip_prob": torch.zeros((bsz, n_t), dtype=torch.float32, device=dev),
             "kink_slots_feat": torch.zeros((bsz, 3, 10), dtype=torch.float32, device=dev),
             "ipt_spec_stitched_feat": torch.zeros((bsz, 4, 8), dtype=torch.float32, device=dev),
+            "cl_origin_logits": torch.empty((0, 5), dtype=torch.float32, device=dev),
+            "cl_trk_emb": torch.empty((0, 32), dtype=torch.float32, device=dev),
+            "f30_si_logits7": torch.zeros((bsz, 7), dtype=torch.float32, device=dev),
             "z_si_s": torch.zeros((bsz, d_si), dtype=dtype, device=dev),
             "z_si_u": torch.zeros((bsz, d_si), dtype=dtype, device=dev),
         }
@@ -362,6 +365,8 @@ class PinpointGen6UnifiedNet(nn.Module):
                 "h_global",
                 "subhit_emb",
                 "cl_kink_surprise",
+                "cl_origin_logits",
+                "cl_trk_emb",
                 "triplet_state_logits",
                 "hit_to_trk_sigmoid",
             ):
@@ -402,6 +407,8 @@ class PinpointGen6UnifiedNet(nn.Module):
             "h_global",
             "subhit_emb",
             "cl_kink_surprise",
+            "cl_origin_logits",
+            "cl_trk_emb",
             "triplet_state_logits",
             "hit_to_trk_sigmoid",
         }
@@ -562,15 +569,19 @@ class PinpointGen6UnifiedNet(nn.Module):
         fov_tok = si_out.get("foveal_tokens", torch.zeros((bsz, 4, self.cfg.d_si), dtype=trunk_dtype, device=dev))
         z_fov = self.foveal_pool_proj(fov_tok.mean(dim=1).to(trunk_dtype)) * has_si_obs.to(trunk_dtype).unsqueeze(-1)
 
-        ipt_flat = si_out.get("ipt_spec_stitched_feat", torch.zeros((bsz, 4, 8), dtype=torch.float32, device=dev)).float().reshape(bsz, 32)
-        kink_flat = si_out.get("kink_slots_feat", torch.zeros((bsz, 3, 10), dtype=torch.float32, device=dev)).float().reshape(bsz, 30)
+        has_si_m = has_si_obs.float().unsqueeze(-1)
+        ipt_raw = si_out.get("ipt_spec_stitched_feat", torch.zeros((bsz, 4, 8), dtype=torch.float32, device=dev)).float().reshape(bsz, 32)
+        kink_raw = si_out.get("kink_slots_feat", torch.zeros((bsz, 3, 10), dtype=torch.float32, device=dev)).float().reshape(bsz, 30)
+        # Mask by has_si_obs & clamp safely to [-20, 20] so NO outlier coordinate can ever shock RMSNorm(ctx_raw)
+        ipt_flat = torch.where(torch.isfinite(ipt_raw), ipt_raw, torch.zeros_like(ipt_raw)).clamp(-20.0, 20.0) * has_si_m
+        kink_flat = torch.where(torch.isfinite(kink_raw), kink_raw, torch.zeros_like(kink_raw)).clamp(-20.0, 20.0) * has_si_m
         cal_micro = cal_out.get("cal_distilled_micro_feat", torch.zeros((bsz, 5), dtype=torch.float32, device=dev)).float()
         ctx_raw = torch.cat(
             [
                 global_feat_clean[:, :23],
                 o_route[:, :8],
-                ipt_flat * has_si_obs.float().unsqueeze(-1),
-                kink_flat * has_si_obs.float().unsqueeze(-1),
+                ipt_flat,
+                kink_flat,
                 cal_micro,
             ],
             dim=-1,
@@ -723,12 +734,18 @@ class PinpointGen6UnifiedNet(nn.Module):
             "subhit_is_2xmip_prob",
             "hit_to_trk_sigmoid",
             "batch_sub_ptr",
+            "cl_origin_logits",
+            "cl_trk_emb",
+            "f30_si_logits7",
         ):
             if k_opt in si_out:
                 out[k_opt] = si_out[k_opt]
-        for k_opt in ("e_floor_grid", "st_valid", "cal_e_tot_gev"):
+        for k_opt in ("e_floor_grid", "st_valid", "cal_e_tot_gev", "cal_logits7", "e_hat_sum_mev", "cal_kin_vec_pred"):
             if k_opt in cal_out:
                 out[k_opt] = cal_out[k_opt]
+        for k_opt in ("router_z_loss", "moe_gate_mean"):
+            if k_opt in head_out:
+                out[k_opt] = head_out[k_opt]
         for k_opt in ("z_si_s", "z_si_u", "z_cal_s", "z_cal_u", "z_spec_s", "z_spec_u"):
             if k_opt in part_out:
                 out[k_opt] = part_out[k_opt]

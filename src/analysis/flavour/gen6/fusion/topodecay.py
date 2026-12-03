@@ -569,7 +569,8 @@ class BrokenCl13GATr(nn.Module):
 
 
 class _MIParTBlock(nn.Module):
-    """More-Interaction Particle Transformer block with high-dim edge co-evolution (compact width)."""
+    """More-Interaction Particle Transformer block with QK-Norm, Sandwich-RMSNorm,
+    small-init residual scales (0.1), and FP32 attention/edge-product stability."""
 
     def __init__(
         self,
@@ -588,12 +589,16 @@ class _MIParTBlock(nn.Module):
         self.qkv = nn.Linear(dim, 3 * self.inner_dim, bias=False)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
+        self.edge_in_norm = RMSNorm(edge_dim)
         self.edge_to_bias = nn.Linear(edge_dim, self.n_heads)
         self.edge_to_val = nn.Linear(edge_dim, self.head_dim)
         self.proj = nn.Linear(self.inner_dim, dim, bias=False)
+        self.attn_post_norm = RMSNorm(dim)
+        self.res_scale_attn = nn.Parameter(torch.full((dim,), 0.1))
         self.drop = nn.Dropout(dropout)
 
-        # Edge residual update from interacted node pairs
+        # Edge residual update strictly from RMSNorm(x) (never raw unnormalized x!)
+        self.edge_node_norm = RMSNorm(dim)
         self.node_to_edge_l = nn.Linear(dim, edge_dim, bias=False)
         self.node_to_edge_r = nn.Linear(dim, edge_dim, bias=False)
         self.edge_norm = RMSNorm(edge_dim)
@@ -602,10 +607,14 @@ class _MIParTBlock(nn.Module):
             nn.SiLU(),
             nn.Linear(edge_dim, edge_dim),
         )
+        self.edge_post_norm = RMSNorm(edge_dim)
+        self.res_scale_edge = nn.Parameter(torch.full((edge_dim,), 0.1))
 
         self.norm2 = RMSNorm(dim)
         ffn_h = 512 if dim <= 256 else (256 if dim <= 384 else 128)
         self.ffn = SwiGLUFFN(dim, hidden_dim=ffn_h, dropout=dropout)
+        self.ffn_post_norm = RMSNorm(dim)
+        self.res_scale_ffn = nn.Parameter(torch.full((dim,), 0.1))
 
     def forward(
         self,
@@ -616,36 +625,45 @@ class _MIParTBlock(nn.Module):
         bsz, seq_len, dim = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
-        q = self.q_norm(qkv[:, :, 0]).transpose(1, 2)  # (B, H, M, Dh)
-        k = self.k_norm(qkv[:, :, 1]).transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
+        e_in = self.edge_in_norm(e)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        e_bias = self.edge_to_bias(e).permute(0, 3, 1, 2)  # (B, H, M, M)
-        scores = scores + e_bias
+        # QK-Norm attention logits + edge bias strictly in FP32 (eliminates MI100 fp16 65,504 overflow!)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            q_f = self.q_norm(qkv[:, :, 0].float()).transpose(1, 2)  # (B, H, M, Dh)
+            k_f = self.k_norm(qkv[:, :, 1].float()).transpose(1, 2)
+            scores = torch.matmul(q_f, k_f.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            e_bias = self.edge_to_bias(e_in.float()).permute(0, 3, 1, 2).clamp(-30.0, 30.0)  # (B, H, M, M)
+            scores = scores + e_bias
 
-        eye = torch.eye(seq_len, dtype=torch.bool, device=x.device)[None, None, :, :]
-        allow = mask[:, None, None, :] | eye
-        scores = scores.masked_fill(~allow, -1e4)
-        attn = self.drop(F.softmax(scores.float(), dim=-1)).to(v.dtype)
+            eye = torch.eye(seq_len, dtype=torch.bool, device=x.device)[None, None, :, :]
+            allow = mask[:, None, None, :] | eye
+            scores = scores.masked_fill(~allow, -1e4)
+            attn = self.drop(F.softmax(scores, dim=-1)).to(v.dtype)
 
         # Standard node value aggregation + edge-weighted interaction readout
         out_node = torch.matmul(attn, v)  # (B, H, M, Dh)
-        e_val = self.edge_to_val(e)  # (B, M, M, Dh)
+        e_val = self.edge_to_val(e_in)  # (B, M, M, Dh)
         attn_mean = attn.mean(dim=1)  # (B, M, M)
         out_edge = torch.einsum("bij,bijd->bid", attn_mean, e_val)  # (B, M, Dh)
         out_node = out_node + out_edge.unsqueeze(1) / math.sqrt(self.n_heads)
 
         out = out_node.transpose(1, 2).contiguous().view(bsz, seq_len, self.inner_dim)
-        x = x + self.drop(self.proj(out))
-        x = x + self.drop(self.ffn(self.norm2(x)))
+        x = x + self.res_scale_attn.to(x.dtype) * self.drop(self.attn_post_norm(self.proj(out)))
+        x = x + self.res_scale_ffn.to(x.dtype) * self.drop(self.ffn_post_norm(self.ffn(self.norm2(x))))
         x = x * mask.to(x.dtype).unsqueeze(-1)
 
-        # Symmetric edge co-evolution
-        el = self.node_to_edge_l(x)
-        er = self.node_to_edge_r(x)
-        e_upd = 0.5 * (el[:, :, None, :] * er[:, None, :, :] + er[:, :, None, :] * el[:, None, :, :])
-        e = e + self.drop(self.edge_mlp(self.edge_norm(e + e_upd / math.sqrt(dim))))
+        # Symmetric edge co-evolution on RMSNorm(x) strictly in FP32
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x_e = self.edge_node_norm(x).float()
+            el = self.node_to_edge_l(x_e)
+            er = self.node_to_edge_r(x_e)
+            e_upd = (
+                0.5 * (el[:, :, None, :] * er[:, None, :, :] + er[:, :, None, :] * el[:, None, :, :])
+                / math.sqrt(float(dim))
+            )
+            e_delta = self.edge_post_norm(self.edge_mlp(self.edge_norm(e.float() + e_upd)))
+            e = (e.float() + self.res_scale_edge.float() * self.drop(e_delta)).to(e.dtype)
         pair_m = (mask[:, :, None] & mask[:, None, :]).to(e.dtype).unsqueeze(-1)
         e = e * pair_m
         return x, e
@@ -830,9 +848,13 @@ class TopoDecayReasoner(nn.Module):
 
         self.edge_in_mlp = nn.Sequential(
             nn.Linear(18, edge_dim),
+            RMSNorm(edge_dim),
             nn.SiLU(),
             nn.Linear(edge_dim, edge_dim),
+            RMSNorm(edge_dim),
         )
+        self.part_in_norm = RMSNorm(d_fuse)
+        self.part_out_norm = RMSNorm(d_fuse)
 
         self.use_cl13 = decay_equiv == "broken_plucker_gatr"
         if self.use_cl13:
@@ -884,7 +906,8 @@ class TopoDecayReasoner(nn.Module):
             RMSNorm(128),
         )
 
-        # Anti-Drowning Orthogonal Subspace Readout: P_iso, P_bulk with ||P_iso P_bulk^T||_F^2
+        # Anti-Drowning Orthogonal Subspace Readout: Pre-RMSNorm + P_iso, P_bulk with ||P_iso P_bulk^T||_F^2
+        self.pre_pool_norm = RMSNorm(d_fuse)
         self.iso_gate_params = nn.Linear(3, 1)
         self.iso_query = nn.Linear(d_fuse, 1, bias=False)
         self.p_iso = nn.Linear(d_fuse, d_fuse, bias=False)
@@ -966,9 +989,10 @@ class TopoDecayReasoner(nn.Module):
             )
             h_part = h_part_f32.to(dtype)
         else:
-            h_part = part_feat
+            h_part = self.part_in_norm(part_feat) * part_mask.to(dtype).unsqueeze(-1)
             for blk in self.mipart_blocks:
                 h_part, edge_h = blk(h_part, edge_h, part_mask)
+            h_part = self.part_out_norm(h_part) * part_mask.to(dtype).unsqueeze(-1)
             # Compute lab-projected spatial d0^2 from dr x p for isolation gate
             _, d0_sq_mm2 = cl13_spatial_bivector_d0_sq_fp32(
                 part_xyz - v_pv_mm.unsqueeze(1), part_p4[..., 1:4]
@@ -1019,9 +1043,11 @@ class TopoDecayReasoner(nn.Module):
             gate_in = torch.stack([torch.log1p(s_ip.clamp_max(1e3)), dtheta_had, logit_weak], dim=-1)
             rho = torch.sigmoid(self.iso_gate_params(gate_in).squeeze(-1)) * part_mask.float()  # (B, M)
 
-            h_f = h_part.float()
+            h_f = self.pre_pool_norm(h_part).float() * part_mask.float().unsqueeze(-1)
             q_score = self.iso_query(h_f).squeeze(-1).clamp(-15.0, 15.0)
-            w_iso_unnorm = rho * torch.exp(q_score - q_score.max(dim=-1, keepdim=True).values)
+            q_masked = torch.where(part_mask, q_score, torch.full_like(q_score, -1e4))
+            q_max = q_masked.max(dim=-1, keepdim=True).values
+            w_iso_unnorm = rho * torch.exp((q_masked - q_max).clamp_max(0.0))
             w_iso = w_iso_unnorm / w_iso_unnorm.sum(dim=-1, keepdim=True).clamp_min(1e-6)
             z_iso = self.iso_norm(torch.einsum("bm,bmd->bd", w_iso, self.p_iso(h_f)))
 

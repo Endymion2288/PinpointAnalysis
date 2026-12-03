@@ -1676,7 +1676,8 @@ class TripletKinkGNN(nn.Module):
         with torch.no_grad():
             self.trk_logE_head[-1].bias.copy_(torch.tensor([3.8, -0.4]))
 
-        # Track existence logit head
+        # Track existence logit head & output RMSNorm
+        self.trk_out_norm = _RMSNorm(d_si)
         self.trk_exist_head = nn.Linear(d_si, 1)
 
     def _empty_outputs(
@@ -2105,8 +2106,26 @@ class TripletKinkGNN(nn.Module):
             s_e = 0.05 + 1.45 * torch.sigmoid(raw_le[..., 1])
             trk_logE_post = torch.stack([mu_e, s_e], dim=-1)  # (N_act, 64, 2) fp64
 
-            exist_prob = torch.sigmoid(self.trk_exist_head(trk_feat.float()).squeeze(-1))
-            trk_mask = (sw > 0.25) & (exist_prob > 0.1)
+            trk_feat_norm = self.trk_out_norm(trk_feat)
+            exist_prob = torch.sigmoid(self.trk_exist_head(trk_feat_norm.float()).squeeze(-1))
+            # Conditional soft top-K guard (Li 2022 DN-DETR / Cheng 2022 Mask2Former): count ONLY clean
+            # clusters (exclude dark noise!) and activate fallback ONLY when primary_mask collapses.
+            clean_ev_cnt = torch.zeros((n_act,), dtype=torch.long, device=dev)
+            clean_ev_cnt.scatter_add_(0, ev_id, is_clean_hit.long())
+            ev_has_2clean = clean_ev_cnt >= 2
+            slot_has_clusters = sw > 0.1
+            primary_mask = (sw > 0.25) & (exist_prob > 0.1) & ev_has_2clean.unsqueeze(-1)
+            need_fallback = (primary_mask.sum(dim=1, keepdim=True) == 0) & ev_has_2clean.unsqueeze(-1)
+            k_guard = min(m_trk, 8)
+            topk_score = torch.where(slot_has_clusters, exist_prob, torch.full_like(exist_prob, -1.0))
+            topk_idx = torch.topk(topk_score, k=k_guard, dim=1, largest=True).indices
+            rank = torch.arange(k_guard, device=dev).unsqueeze(0)
+            k_cap_ev = (clean_ev_cnt // 2).clamp(1, k_guard).unsqueeze(-1)
+            keep_topk = rank < k_cap_ev
+            topk_valid_mask = torch.zeros_like(slot_has_clusters)
+            topk_valid_mask.scatter_(1, topk_idx, keep_topk)
+            topk_valid_mask = topk_valid_mask & need_fallback & slot_has_clusters
+            trk_mask = primary_mask | topk_valid_mask
 
             # Dedicated IPT (Planes 12..14, z > -1760 mm) zero-scatter WLS over ALL 64 slots -> top-16 (fixes B6e!)
             is_ipt_hit = ((pl_raw >= 12) & (xyz_d[:, 2] > -1760.0)).double().unsqueeze(-1)  # (N_sub, 1)
@@ -2159,7 +2178,8 @@ class TripletKinkGNN(nn.Module):
             ev2 = ev_has_hits.view(n_act, 1, 1)
             ev3 = ev_has_hits.view(n_act, 1, 1, 1)
 
-            trk_feat_out = trk_feat * (trk_mask.float() * exist_prob).to(trk_feat.dtype).unsqueeze(-1)
+            soft_exist_w = (0.05 + 0.95 * exist_prob) * trk_mask.float()
+            trk_feat_out = trk_feat_norm * soft_exist_w.to(trk_feat_norm.dtype).unsqueeze(-1)
             trk_feat_out = torch.where(ev2, trk_feat_out, emp["trk_feat"])
             exist_prob = torch.where(ev1, exist_prob, emp["trk_exist_prob"])
             trk_state_0 = torch.where(ev2, trk_state_0, emp["trk_state_0"])
@@ -2545,6 +2565,7 @@ class NDIVEBilloirV2(nn.Module):
         trk_hit2_cov_xy_mm2: torch.Tensor | None = None,
         trk_z12_mm: torch.Tensor | None = None,
         trk_feat: torch.Tensor | None = None,
+        v_anchor_mm: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         n_act, m_trk, _ = trk_state_0.shape
         dev = trk_state_0.device
@@ -2730,35 +2751,44 @@ class NDIVEBilloirV2(nn.Module):
             kink_cov_mm2[..., 1, 1] = (sigma_xy_typ ** 2) + (d_dca_kink * 0.5).pow(2)
             kink_cov_mm2[..., 2, 2] = sigma_z_kink.pow(2)
 
+            # Mask v_kink_xyz cleanly to v_pv whenever ~any_t (never unmasked raw -1650.0 mm!)
+            v_kink_xyz = torch.where(
+                any_t.unsqueeze(-1),
+                v_kink_xyz,
+                v_pv.unsqueeze(1).expand_as(v_kink_xyz),
+            )
+            anc_ref = v_anchor_mm.double().to(dev) if v_anchor_mm is not None else v_pv
+            any_t_f = any_t.float()  # (N_act, 1)
+            any_t_3 = any_t_f.unsqueeze(-1)  # (N_act, 1, 1)
+
+            # Relative normalized offsets: x/y by 50 mm, z by 100 mm, strictly 0.0 when ~any_t
+            rel_kink_x = (((v_kink_xyz[..., 0] - anc_ref[:, 0:1]) / 50.0).float().clamp(-10.0, 10.0)) * any_t_f
+            rel_kink_y = (((v_kink_xyz[..., 1] - anc_ref[:, 1:2]) / 50.0).float().clamp(-10.0, 10.0)) * any_t_f
+            rel_kink_z = (((v_kink_xyz[..., 2] - anc_ref[:, 2:3]) / 100.0).float().clamp(-10.0, 10.0)) * any_t_f
+
             kink_feat_9 = torch.stack(
                 [
-                    (v_kink_xyz[..., 0] / 150.0).float(),
-                    (v_kink_xyz[..., 1] / 150.0).float(),
-                    ((v_kink_xyz[..., 2] + 2350.0) / 700.0).float(),
+                    rel_kink_x,
+                    rel_kink_y,
+                    rel_kink_z,
                     torch.asinh(d_dca_kink.float() / 0.05),
                     torch.asinh(theta_kink.float() / 0.005),
                     torch.asinh(pt_kink_gev.float() / 0.5),
-                    lambda_mat_kink.float(),
+                    lambda_mat_kink.float().clamp(-10.0, 10.0),
                     torch.log1p(sigma_z_kink.float()),
                     torch.log1p(kink_chi2.float()),
                 ],
                 dim=-1,
-            )  # (N_act, 3, 9)
-            kink_prob = torch.sigmoid(self.kink_prob_head(kink_feat_9).squeeze(-1)) * any_t.float()
-            # Full 10D kink_slots_feat: [v_kink(3), d_dca, theta_kink, pT_kink, Lambda_mat, sigma_z, chi2, prob]
+            ) * any_t_3  # (N_act, 3, 9)
+            kink_prob = torch.sigmoid(self.kink_prob_head(kink_feat_9).squeeze(-1)) * any_t_f
+            # Normalized 10D kink_slots_feat (strictly 0.0 when ~any_t; zero -1650.0 mm raw Z shock!)
             kink_slots_feat = torch.cat(
                 [
-                    v_kink_xyz.float(),
-                    d_dca_kink.float().unsqueeze(-1),
-                    theta_kink.float().unsqueeze(-1),
-                    pt_kink_gev.float().unsqueeze(-1),
-                    lambda_mat_kink.float().unsqueeze(-1),
-                    sigma_z_kink.float().unsqueeze(-1),
-                    kink_chi2.float().unsqueeze(-1),
+                    kink_feat_9,
                     kink_prob.unsqueeze(-1),
                 ],
                 dim=-1,
-            )  # (N_act, 3, 10)
+            ) * any_t_3  # (N_act, 3, 10)
 
             # 5. Assemble canonical n_vtx_slots = 9: [0: PV, 1..5: SV, 6..8: Kink]
             vtx_xyz_mm = torch.cat([v_pv.unsqueeze(1), sv_slots_mm, v_kink_xyz], dim=1)  # (N_act, 9, 3) fp64
@@ -3068,6 +3098,16 @@ class PinpointFullPixFrontend(nn.Module):
             nn.Linear(48, 6),
         )
 
+        # Direct physical silicon aux heads (Cheng 2022 Mask2Former / Wang 2020)
+        self.cl_origin_head = nn.Sequential(
+            _RMSNorm(d_si),
+            nn.Linear(d_si, 5),
+        )
+        self.cl_trk_emb_head = nn.Sequential(
+            _RMSNorm(d_si),
+            nn.Linear(d_si, 32),
+        )
+
         # PID [Shared || Unique] global silicon embeddings
         self.shared_proj = nn.Sequential(
             nn.Linear(d_si * 2, d_si),
@@ -3076,6 +3116,10 @@ class PinpointFullPixFrontend(nn.Module):
         self.unique_proj = nn.Sequential(
             nn.Linear(d_si * 2, d_si),
             _RMSNorm(d_si),
+        )
+        self.f30_si_aux_head = nn.Sequential(
+            _RMSNorm(d_si * 2),
+            nn.Linear(d_si * 2, 7),
         )
 
     @classmethod
@@ -3224,12 +3268,15 @@ class PinpointFullPixFrontend(nn.Module):
             foveal_tokens = torch.zeros((n_act, 4, self.d_si), dtype=subhit_emb.dtype, device=dev)
             foveal_seg_logits = torch.zeros((n_act, 4, 6, 4, 64, 64), dtype=torch.float32, device=dev)
 
-        # Zero-truth 6D cross-plane micron kink surprise per cluster
-        cl_kink_surprise = (
-            self.kink_surprise_head(subhit_emb).float()
-            if n_sub > 0
-            else torch.empty((0, 6), dtype=torch.float32, device=dev)
-        )
+        # Zero-truth 6D cross-plane micron kink surprise & direct physical cluster aux heads
+        if n_sub > 0:
+            cl_kink_surprise = self.kink_surprise_head(subhit_emb).float()
+            cl_origin_logits = self.cl_origin_head(subhit_emb).float()
+            cl_trk_emb = F.normalize(self.cl_trk_emb_head(subhit_emb).float(), dim=-1, eps=1e-6)
+        else:
+            cl_kink_surprise = torch.empty((0, 6), dtype=torch.float32, device=dev)
+            cl_origin_logits = torch.empty((0, 5), dtype=torch.float32, device=dev)
+            cl_trk_emb = torch.empty((0, 32), dtype=torch.float32, device=dev)
 
         # 5. Stage-4 TripletKinkGNN (64 shared-hit Sigmoid slots across all 15 planes)
         tri_out = self.triplet_gnn(
@@ -3314,6 +3361,7 @@ class PinpointFullPixFrontend(nn.Module):
             trk_hit2_cov_xy_mm2=tri_out["trk_hit2_cov_xy_mm2"],
             trk_z12_mm=trk_z12_mm,
             trk_feat=tri_out["trk_feat"],
+            v_anchor_mm=v_anchor,
         )
 
         # 7. Stage-6 Zero-Scatter IPT (12..14) <-> Smeared Spectrometer Collimator
@@ -3330,15 +3378,17 @@ class PinpointFullPixFrontend(nn.Module):
                 "ipt_spec_chi2": torch.zeros((n_act, n_sp), dtype=torch.float32, device=dev),
             }
 
-        # Global PID [Shared || Unique] silicon representations
-        trk_m_f = tri_out["trk_mask"].float().unsqueeze(-1)
+        # Global PID [Shared || Unique] silicon representations with soft exist_prob weighting
+        trk_w = tri_out["trk_mask"].float() * (0.05 + 0.95 * tri_out["trk_exist_prob"].float())
         trk_pool = (
-            (tri_out["trk_feat"].float() * trk_m_f).sum(dim=1) / trk_m_f.sum(dim=1).clamp_min(1.0)
+            (tri_out["trk_feat"].float() * trk_w.unsqueeze(-1)).sum(dim=1)
+            / trk_w.sum(dim=1, keepdim=True).clamp_min(1e-4)
         ).to(tri_out["trk_feat"].dtype)
         fov_pool = foveal_tokens.mean(dim=1).to(tri_out["trk_feat"].dtype)
         si_cat = torch.cat([trk_pool, fov_pool], dim=-1)
         z_si_s = self.shared_proj(si_cat)
         z_si_u = self.unique_proj(si_cat)
+        f30_si_logits7 = self.f30_si_aux_head(torch.cat([z_si_s, z_si_u], dim=-1)).float()
 
         out: dict[str, torch.Tensor] = {
             "w_phys": w_phys,
@@ -3362,6 +3412,9 @@ class PinpointFullPixFrontend(nn.Module):
             "foveal_tokens": foveal_tokens,
             "foveal_seg_logits": foveal_seg_logits,
             "cl_kink_surprise": cl_kink_surprise,
+            "cl_origin_logits": cl_origin_logits,
+            "cl_trk_emb": cl_trk_emb,
+            "f30_si_logits7": f30_si_logits7,
             "trk_feat": tri_out["trk_feat"],
             "trk_exist_prob": tri_out["trk_exist_prob"],
             "trk_state_0": trk_state_0,

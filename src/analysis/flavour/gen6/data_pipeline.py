@@ -22,6 +22,7 @@ Implements `roadmap/gen6/07_implementation_ready_technical_design.md` §4 & `08`
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping, Sequence
 
@@ -752,13 +753,18 @@ def collate_gen6_r3_varlen(
         for (o, m) in samples:
             n_b = int(len(o["bar_pe_sat"]))
             if "bar_true_edep_mev" in m:
-                bar_parts.append(_to_writable_tensor(m["bar_true_edep_mev"], dtype=torch.float32))
+                bt = _to_writable_tensor(m["bar_true_edep_mev"], dtype=torch.float32).reshape(-1)
+                if int(bt.shape[0]) != n_b:
+                    raise ValueError(
+                        f"bar_true_edep_mev length {int(bt.shape[0])} != bar_pe_sat length {n_b}"
+                    )
+                bar_parts.append(bt)
             else:
-                bar_parts.append(torch.zeros((n_b,), dtype=torch.float32))
+                bar_parts.append(torch.full((n_b,), -1.0, dtype=torch.float32))
         meta_out["bar_true_edep_mev"] = torch.cat(bar_parts, dim=0) if bar_parts else torch.empty(0, dtype=torch.float32)
 
     for ck, dt, fill in (
-        ("pix_origin", torch.uint8, 4),
+        ("pix_origin", torch.uint8, 255),
         ("pix_dom_tid", torch.int32, 0),
         ("pix_parent_tid", torch.int32, -1),
         ("pix_dom_pdg", torch.int32, 0),
@@ -768,7 +774,12 @@ def collate_gen6_r3_varlen(
             for (o, m) in samples:
                 n_c = int(len(o["cl_plane"]))
                 if ck in m:
-                    parts.append(_to_writable_tensor(m[ck], dtype=dt))
+                    ct = _to_writable_tensor(m[ck], dtype=dt).reshape(-1)
+                    if int(ct.shape[0]) != n_c:
+                        raise ValueError(
+                            f"{ck} length {int(ct.shape[0])} != cl_plane length {n_c}"
+                        )
+                    parts.append(ct)
                 else:
                     parts.append(torch.full((n_c,), fill, dtype=dt))
             meta_out[ck] = torch.cat(parts, dim=0) if parts else torch.empty(0, dtype=dt)
@@ -825,6 +836,107 @@ class PureSSLMixedBatchSampler(Sampler[list[tuple[int, int]]]):
                 s_idx.append(int(ssl_perm[ssl_pos]))
                 ssl_pos += 1
             yield [(0, int(i)) for i in l_idx.tolist()] + [(1, j) for j in s_idx]
+
+
+class RegimeObservableOversampler(Sampler[int]):
+    """Picklable pure-observable regime oversampler preserving exact Bayes posterior P(y|x).
+
+    Reads ONLY pure-observable `regime_obs_id` (NEVER truth labels!) from `Gen6MmapR3Dataset`
+    shards (or an explicit 1D `regime_obs_id` array). Because sampling weight depends strictly
+    on observable `x` (`regime_obs_id`), the conditional class posterior `P(y|x)` is invariant
+    with `rn_log_u7 == 0`!
+
+    Default replication per epoch:
+      - `Front30_obs (reg == 0)`: `3.0x`
+      - `Interm150_obs (reg == 1)`: `1.0x`
+      - `ScintOnly_obs (reg == 2)`: `1.0x`
+      - `InBore_obs (reg == 3)`: `1.5x` (1 full pass + 0.5 epoch-seeded random draw without replacement)
+    """
+
+    def __init__(
+        self,
+        dataset_or_regime_ids: Gen6MmapR3Dataset | np.ndarray | Sequence[int],
+        *,
+        front30_mult: float = 3.0,
+        interm_mult: float = 1.0,
+        scintonly_mult: float = 1.0,
+        inbore_mult: float = 1.5,
+        seed: int = 20260601,
+    ) -> None:
+        self.front30_mult = float(front30_mult)
+        self.interm_mult = float(interm_mult)
+        self.scintonly_mult = float(scintonly_mult)
+        self.inbore_mult = float(inbore_mult)
+        self.seed = int(seed)
+        self._epoch = 0
+
+        if isinstance(dataset_or_regime_ids, Gen6MmapR3Dataset):
+            reg_parts: list[np.ndarray] = []
+            for shard in dataset_or_regime_ids._shards:
+                arrs = shard.arrays
+                if "regime_obs_id" in arrs:
+                    reg_parts.append(np.asarray(arrs["regime_obs_id"], dtype=np.int8))
+                elif "o_route" in arrs:
+                    o_r = np.asarray(arrs["o_route"], dtype=np.float32)
+                    reg_s = np.where(
+                        o_r[:, 0] > 0.5,
+                        0,
+                        np.where(o_r[:, 3] > 0.5, 3, np.where(o_r[:, 1] > 0.5, 1, 2)),
+                    ).astype(np.int8)
+                    reg_parts.append(reg_s)
+                else:
+                    reg_parts.append(np.full(shard.n_events, 2, dtype=np.int8))
+            reg_all = np.concatenate(reg_parts, axis=0) if reg_parts else np.empty(0, dtype=np.int8)
+        else:
+            reg_all = np.asarray(dataset_or_regime_ids, dtype=np.int8).reshape(-1)
+
+        reg_clamped = np.clip(reg_all, 0, 3)
+        self._idx_by_reg: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] = (
+            np.nonzero(reg_clamped == 0)[0].astype(np.int64),
+            np.nonzero(reg_clamped == 1)[0].astype(np.int64),
+            np.nonzero(reg_clamped == 2)[0].astype(np.int64),
+            np.nonzero(reg_clamped == 3)[0].astype(np.int64),
+        )
+        self._mults: tuple[float, float, float, float] = (
+            self.front30_mult,
+            self.interm_mult,
+            self.scintonly_mult,
+            self.inbore_mult,
+        )
+        total = 0
+        for idx_r, m_r in zip(self._idx_by_reg, self._mults):
+            n_r = int(len(idx_r))
+            if n_r == 0 or m_r <= 0.0:
+                continue
+            k_full = int(math.floor(m_r))
+            n_frac = min(n_r, max(0, int(round((m_r - k_full) * n_r))))
+            total += k_full * n_r + n_frac
+        self._length = int(total)
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self) -> Iterator[int]:
+        if self._length == 0:
+            return iter(())
+        rng = np.random.default_rng(self.seed + self._epoch)
+        parts: list[np.ndarray] = []
+        for idx_r, m_r in zip(self._idx_by_reg, self._mults):
+            n_r = int(len(idx_r))
+            if n_r == 0 or m_r <= 0.0:
+                continue
+            k_full = int(math.floor(m_r))
+            if k_full > 0:
+                parts.append(np.tile(idx_r, k_full))
+            n_frac = min(n_r, max(0, int(round((m_r - k_full) * n_r))))
+            if n_frac > 0:
+                parts.append(rng.choice(idx_r, size=n_frac, replace=False))
+        all_idx = np.concatenate(parts, axis=0)
+        rng.shuffle(all_idx)
+        return iter(all_idx.tolist())
 
 
 def collate_pure_ssl_mixed_batch(
