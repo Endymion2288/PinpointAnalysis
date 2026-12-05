@@ -16,7 +16,9 @@ Features:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -59,9 +61,11 @@ from analysis.flavour.gen6.digitizer_and_stress import DiffCMOSSensorAugmentor
 from analysis.flavour.gen6.losses_and_opt import (
     CrossPlaneSRDLoss,
     HybridMuonAdamW,
+    KoLeoLoss,
     PermInvariantMDNLoss,
     RegimeSIGRegLoss,
     TobitCensoredLoss,
+    VICRegStdCovLoss,
     WSDScheduler,
 )
 from analysis.flavour.gen6.models.unified_gen6 import PinpointGen6UnifiedNet, scatter_bar_csr_to_grid
@@ -426,29 +430,198 @@ def _compute_adjacent_plane_srd_consensus(
         return consensus_s[inv_order]
 
 
+FP16_MAX_GRAD_SCALE: float = 8192.0
+EMA_TAU_BASE: float = 0.996
+EMA_TAU_END: float = 0.9995
+
+
+def _ema_tau(
+    step_idx: int,
+    total_steps: int,
+    tau_base: float = EMA_TAU_BASE,
+    tau_end: float = EMA_TAU_END,
+) -> float:
+    """Cosine EMA momentum schedule from `tau_base` (0.996) to `tau_end` (0.9995)."""
+    prog = min(1.0, max(0.0, float(step_idx) / float(max(1, total_steps))))
+    return float(tau_end - (tau_end - tau_base) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+
+@torch.no_grad()
+def _update_ema_model(ema_model: nn.Module, model: nn.Module, tau: float) -> None:
+    """In-place EMA target encoder update (`ema = tau * ema + (1 - tau) * online`, zero sync)."""
+    t = float(tau)
+    one_m_t = 1.0 - t
+    for p_ema, p_src in zip(ema_model.parameters(), model.parameters()):
+        if p_ema.is_floating_point():
+            p_ema.mul_(t).add_(p_src.detach(), alpha=one_m_t)
+        else:
+            p_ema.copy_(p_src.detach())
+    for b_ema, b_src in zip(ema_model.buffers(), model.buffers()):
+        b_ema.copy_(b_src.detach())
+
+
+def _all_model_params_finite(model: nn.Module) -> bool:
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.is_floating_point() and not bool(torch.isfinite(p).all().item()):
+                return False
+    return True
+
+
+class Phase0CHealthTelemetry:
+    """Detached FP32 GPU ring buffer (`capacity x d_fuse`) for zero-overhead live collapse telemetry."""
+
+    def __init__(self, d_fuse: int, device: torch.device, capacity: int = 256) -> None:
+        self.d_fuse = int(d_fuse)
+        self.capacity = int(capacity)
+        self.ring = torch.zeros((self.capacity, self.d_fuse), dtype=torch.float32, device=device)
+        self.last_moe = torch.full((4,), 0.25, dtype=torch.float32, device=device)
+        self.count = 0
+        self.cursor = 0
+
+    @torch.no_grad()
+    def update(self, z_event_trunk: torch.Tensor, moe_gate_mean: torch.Tensor | None = None) -> None:
+        zf = z_event_trunk.detach().float()
+        bsz = int(zf.shape[0])
+        if bsz > 0:
+            if bsz >= self.capacity:
+                self.ring.copy_(zf[-self.capacity :])
+                self.cursor = 0
+                self.count = self.capacity
+            else:
+                end = self.cursor + bsz
+                if end <= self.capacity:
+                    self.ring[self.cursor : end].copy_(zf)
+                else:
+                    first = self.capacity - self.cursor
+                    self.ring[self.cursor :].copy_(zf[:first])
+                    self.ring[: bsz - first].copy_(zf[first:])
+                self.cursor = end % self.capacity
+                self.count = min(self.capacity, self.count + bsz)
+        if moe_gate_mean is not None and int(moe_gate_mean.numel()) == 4:
+            self.last_moe.copy_(moe_gate_mean.detach().float().reshape(4))
+
+    @torch.no_grad()
+    def compute_metrics(self) -> dict[str, Any]:
+        n = min(self.count, self.capacity)
+        moe_list = [float(x) for x in self.last_moe.detach().cpu().tolist()]
+        moe_max = max(moe_list) if moe_list else 0.0
+        if n < 2:
+            max_act = float(self.ring[:n].abs().max().item()) if n > 0 else 0.0
+            return {
+                "erank": 0.0,
+                "pr": 0.0,
+                "dead_dims": self.d_fuse,
+                "cos_sim": 0.0,
+                "moe_max": moe_max,
+                "moe": moe_list,
+                "max_act": max_act,
+            }
+        z = self.ring[:n]
+        finite_rows = torch.isfinite(z).all(dim=-1)
+        z = z[finite_rows]
+        n_fin = int(z.shape[0])
+        if n_fin < 2:
+            max_act = float(z.abs().max().item()) if n_fin > 0 else 0.0
+            return {
+                "erank": 0.0,
+                "pr": 0.0,
+                "dead_dims": self.d_fuse,
+                "cos_sim": 0.0,
+                "moe_max": moe_max,
+                "moe": moe_list,
+                "max_act": max_act,
+            }
+        max_act = float(z.abs().max().item())
+        std_d = z.std(dim=0, unbiased=True)
+        dead_dims = int((std_d < 1e-2).sum().item())
+        zc = z - z.mean(dim=0, keepdim=True)
+        s = torch.linalg.svdvals(zc)
+        eig = s.pow(2)
+        eig_sum = eig.sum().clamp_min(1e-12)
+        p = (eig / eig_sum).clamp_min(1e-12)
+        erank = float(torch.exp(-(p * p.log()).sum()).item())
+        pr = float((eig_sum.pow(2) / eig.pow(2).sum().clamp_min(1e-12)).item())
+        zn = F.normalize(z, dim=-1, eps=1e-6)
+        cmat = (zn @ zn.transpose(0, 1)).abs()
+        cos_sim = float(((cmat.sum() - cmat.diagonal().sum()) / float(n_fin * (n_fin - 1))).item())
+        return {
+            "erank": erank,
+            "pr": pr,
+            "dead_dims": dead_dims,
+            "cos_sim": cos_sim,
+            "moe_max": moe_max,
+            "moe": moe_list,
+            "max_act": max_act,
+        }
+
+
 class Phase0CPretrainWrapper(nn.Module):
-    """Detachable Phase-0C pretraining heads (discarded after pretraining)."""
+    """Detachable Phase-0C v3 pretraining heads (discarded after pretraining; 0 trunk params)."""
 
     def __init__(self, cfg: Gen6Config) -> None:
         super().__init__()
         self.cfg = cfg
         d_fuse = int(cfg.d_fuse)
         d_cal = int(cfg.d_cal)
+        d_si = int(cfg.d_si)
         self.jepa_predictor = nn.Sequential(
             nn.LayerNorm(d_fuse),
             nn.Linear(d_fuse, d_fuse),
             nn.SiLU(),
             nn.Linear(d_fuse, d_fuse),
         )
+        self.cal_jepa_predictor = nn.Sequential(
+            nn.LayerNorm(d_cal),
+            nn.Linear(d_cal, d_cal),
+            nn.SiLU(),
+            nn.Linear(d_cal, d_cal),
+        )
+        self.si_jepa_predictor = nn.Sequential(
+            nn.LayerNorm(d_si),
+            nn.Linear(d_si, d_si),
+            nn.SiLU(),
+            nn.Linear(d_si, d_si),
+        )
         self.tobit_head = nn.Sequential(
             nn.Linear(d_cal, 80),
             nn.SiLU(),
             nn.Linear(80, 2 * 2 * 40),  # (2 views, 40 bars, [mu, log_sigma] in log1p(PE))
         )
-        self.sigreg_loss = RegimeSIGRegLoss(n_directions=64, min_regime_batch=8)
+        self.sigreg_loss = RegimeSIGRegLoss(n_directions=64, min_regime_batch=8, scale_by_n=True)
+        self.vicreg_loss = VICRegStdCovLoss(gamma=1.0, eps=1e-4)
+        self.koleo_loss = KoLeoLoss(eps=1e-4)
         self.tobit_loss = TobitCensoredLoss(pe_sat_threshold=13800.0)
         self.srd_loss = CrossPlaneSRDLoss()
         self.mdn_loss = PermInvariantMDNLoss()
+        # Non-persistent detached queue (32 x d_fuse, 0 trunk params) eliminating small-batch B-1 rank cap
+        self._queue_cap = 32
+        self.register_buffer("_z_queue", torch.zeros((self._queue_cap, d_fuse), dtype=torch.float32), persistent=False)
+        self._queue_count = 0
+        self._queue_cursor = 0
+
+    @torch.no_grad()
+    def _enqueue_trunk(self, z_full: torch.Tensor) -> None:
+        zf = z_full.detach().float()
+        zf = torch.where(torch.isfinite(zf), zf, torch.zeros_like(zf))
+        bsz = int(zf.shape[0])
+        if bsz <= 0:
+            return
+        cap = self._queue_cap
+        if bsz >= cap:
+            self._z_queue.copy_(zf[-cap:])
+            self._queue_cursor = 0
+            self._queue_count = cap
+            return
+        end = self._queue_cursor + bsz
+        if end <= cap:
+            self._z_queue[self._queue_cursor : end].copy_(zf)
+        else:
+            first = cap - self._queue_cursor
+            self._z_queue[self._queue_cursor :].copy_(zf[:first])
+            self._z_queue[: bsz - first].copy_(zf[first:])
+        self._queue_cursor = end % cap
+        self._queue_count = min(cap, self._queue_count + bsz)
 
     @staticmethod
     def _sample_random_masks(
@@ -469,21 +642,76 @@ class Phase0CPretrainWrapper(nn.Module):
         masked_cal = (st_idx >= start_st) & (st_idx < (start_st + block_len))
         return masked_si, masked_cal
 
+    @staticmethod
+    def _moe_load_balance_loss(
+        moe_weights: torch.Tensor,
+        o_route: torch.Tensor,
+        *,
+        mtl_head_mode: str = "clean_moe_54st",
+    ) -> torch.Tensor:
+        """Load-balance loss on differentiable `(B, 4)` MoE/PLE weights.
+
+        - `clean_moe_54st`: regime-anchored KL to `normalize(0.75 * mean(o_route[:, :4]) + 0.25 * 0.25)` + Switch aux.
+        - `observable_film_ple`: KL to natural uniform-over-5-experts simplex `[0.2, 0.2, 0.2, 0.4]`
+          for `w4 = [w_s0, w_s1, w_cls, w_vtx + w_kin]` (zero regime distortion on PLE shared experts).
+        """
+        with torch.amp.autocast(device_type=moe_weights.device.type, enabled=False):
+            w = moe_weights.float()
+            p = w.mean(dim=0).clamp_min(1e-6)
+            p = p / p.sum().clamp_min(1e-6)
+            if mtl_head_mode == "observable_film_ple":
+                q_ple = torch.tensor([0.2, 0.2, 0.2, 0.4], dtype=torch.float32, device=w.device)
+                return (q_ple * (q_ple.log() - p.clamp_min(1e-6).log())).sum()
+            top_idx = w.detach().argmax(dim=-1)
+            f = F.one_hot(top_idx, num_classes=4).float().mean(dim=0).detach()
+            reg_raw = 0.75 * o_route[:, :4].detach().float().clamp_min(0.0).mean(dim=0) + 0.25 * 0.25
+            q_reg = reg_raw / reg_raw.sum().clamp_min(1e-6)
+            kl = (q_reg * (q_reg.clamp_min(1e-6).log() - p.clamp_min(1e-6).log())).sum()
+            switch_aux = (4.0 * (f * p).sum() - 1.0).clamp_min(0.0)
+            return kl + 0.25 * switch_aux
+
     def compute_loss(
         self,
         model: PinpointGen6UnifiedNet,
         obs_batch: Mapping[str, torch.Tensor],
         train_meta: Mapping[str, torch.Tensor] | None = None,
         *,
+        ema_model: PinpointGen6UnifiedNet | None = None,
         masked_si_planes: torch.Tensor | None = None,
         masked_cal_stations: torch.Tensor | None = None,
+        telemetry: Phase0CHealthTelemetry | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Single-backward teacher-free Phase-0C SRD-PixelJEPA + SuperJEPA + LUPI loss."""
+        """Single-backward anti-collapse EMA-JEPA + SIGReg/VICReg/KoLeo + MoE LB + SRD + LUPI loss."""
         bsz = int(obs_batch["o_route"].shape[0])
         dev = obs_batch["o_route"].device
+        d_fuse = int(self.cfg.d_fuse)
+        d_cal = int(self.cfg.d_cal)
+        d_si = int(self.cfg.d_si)
 
-        # 1. Full unmasked pass (target latents, NO EMA teacher!)
+        # 1. Stop-grad EMA target encoder pass first (free full dict before building online graphs!)
+        if ema_model is not None:
+            with torch.no_grad():
+                _out_tgt = ema_model(obs_batch)
+                tgt_z_trunk = _out_tgt["z_event_trunk"].detach().float()
+                tgt_st_h = _out_tgt["st_h"].detach().float()
+                tgt_trk_mask = _out_tgt["trk_mask"].detach()
+                tgt_trk_feat = _out_tgt["trk_feat"].detach().float()
+                tgt_foveal = _out_tgt["foveal_tokens"].detach().float()
+                tgt_z_si_s = _out_tgt["z_si_s"].detach().float()
+                del _out_tgt
+
+        # Full unmasked online pass
         out_full = model(obs_batch)
+        if ema_model is None:
+            tgt_z_trunk = out_full["z_event_trunk"].detach().float()
+            tgt_st_h = out_full["st_h"].detach().float()
+            tgt_trk_mask = out_full["trk_mask"].detach()
+            tgt_trk_feat = out_full["trk_feat"].detach().float()
+            tgt_foveal = out_full["foveal_tokens"].detach().float()
+            tgt_z_si_s = out_full["z_si_s"].detach().float()
+
+        if telemetry is not None:
+            telemetry.update(out_full["z_event_trunk"], out_full.get("moe_gate_mean"))
 
         # 2. Zero-leak randomized masked context pass Pi_M(X)
         rand_si, rand_cal = self._sample_random_masks(bsz, dev)
@@ -501,14 +729,125 @@ class Phase0CPretrainWrapper(nn.Module):
         )
         out_ctx = model(vis_batch)
 
-        # Teacher-free JEPA normalized latent prediction loss
-        z_pred = F.normalize(self.jepa_predictor(out_ctx["z_event_trunk"].float()), dim=-1, eps=1e-6)
-        z_tgt = F.normalize(out_full["z_event_trunk"].float(), dim=-1, eps=1e-6)
-        l_jepa = (z_pred - z_tgt).pow(2).sum(dim=-1).mean()
+        # 3. Anti-collapse Global JEPA (EMA LayerNorm target + unnormalized Smooth-L1 predictor)
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            z_tgt = F.layer_norm(tgt_z_trunk, (d_fuse,), eps=1e-6)
+            z_pred = self.jepa_predictor(out_ctx["z_event_trunk"].float())
+            l_jepa = F.smooth_l1_loss(z_pred, z_tgt, beta=1.0)
 
-        # Regime-conditional Epps-Pulley SIGReg
-        reg_id = obs_batch.get("regime_obs_id", torch.full((bsz,), 2, dtype=torch.long, device=dev))
-        l_sigreg = self.sigreg_loss(out_full["z_event_trunk"], reg_id)
+            # 4. Local Calorimeter Token JEPA (masked stations st_h)
+            st_tgt = F.layer_norm(tgt_st_h, (d_cal,), eps=1e-6)
+            st_pred = self.cal_jepa_predictor(out_ctx["st_h"].float())
+            cal_per = F.smooth_l1_loss(st_pred, st_tgt, beta=1.0, reduction="none").mean(dim=-1)
+            cal_m_f = masked_cal_stations.to(device=dev, dtype=torch.float32).reshape(bsz, -1)
+            l_cal_jepa = (cal_per * cal_m_f).sum() / cal_m_f.sum().clamp_min(1.0)
+
+            # 5. Local Silicon Token JEPA (FullPix foveal_tokens + active trk_feat; Centroid trk_feat + z_si_s)
+            # Gate strictly on events with visible silicon in BOTH target and masked context (avoids predicting from zero input)
+            has_si_tgt = obs_batch.get("has_si_obs", torch.zeros((bsz,), dtype=torch.bool, device=dev)).to(dev).bool()
+            has_si_ctx = vis_batch.get("has_si_obs", has_si_tgt).to(dev).bool()
+            has_si_both = has_si_tgt & has_si_ctx
+            has_si_f = has_si_both.float()
+            has_si_gate = (has_si_f.sum() > 0.5).float()
+
+            trk_m_tgt = tgt_trk_mask.to(dev).bool() & has_si_both.unsqueeze(1)
+            trk_w_tgt = trk_m_tgt.float()
+            trk_w_ctx = (out_ctx["trk_mask"].to(dev).bool() & has_si_both.unsqueeze(1)).float()
+            trk_ev_f = ((trk_w_tgt.sum(dim=1) > 0.5) & (trk_w_ctx.sum(dim=1) > 0.5)).float()
+            trk_mean_tgt = (tgt_trk_feat * trk_w_tgt.unsqueeze(-1)).sum(dim=1) / trk_w_tgt.sum(
+                dim=1, keepdim=True
+            ).clamp_min(1.0)
+            trk_mean_ctx = (out_ctx["trk_feat"].float() * trk_w_ctx.unsqueeze(-1)).sum(dim=1) / trk_w_ctx.sum(
+                dim=1, keepdim=True
+            ).clamp_min(1.0)
+            trk_tgt_ln = F.layer_norm(trk_mean_tgt, (d_si,), eps=1e-6)
+            trk_pred = self.si_jepa_predictor(trk_mean_ctx)
+            trk_per = F.smooth_l1_loss(trk_pred, trk_tgt_ln, beta=1.0, reduction="none").mean(dim=-1)
+            l_trk_jepa = ((trk_per * trk_ev_f).sum() / trk_ev_f.sum().clamp_min(1.0)) * (trk_ev_f.sum() > 0.5).float()
+
+            if getattr(model, "use_fullpix_si", False):
+                fov_tgt_ln = F.layer_norm(tgt_foveal, (d_si,), eps=1e-6)
+                fov_pred = self.si_jepa_predictor(out_ctx["foveal_tokens"].float())
+                fov_per = F.smooth_l1_loss(fov_pred, fov_tgt_ln, beta=1.0, reduction="none").mean(dim=(1, 2))
+                l_fov_jepa = ((fov_per * has_si_f).sum() / has_si_f.sum().clamp_min(1.0)) * has_si_gate
+                l_si_jepa = 0.5 * (l_fov_jepa + l_trk_jepa)
+            else:
+                zsi_tgt_ln = F.layer_norm(tgt_z_si_s, (d_si,), eps=1e-6)
+                zsi_pred = self.si_jepa_predictor(out_ctx["z_si_s"].float())
+                zsi_per = F.smooth_l1_loss(zsi_pred, zsi_tgt_ln, beta=1.0, reduction="none").mean(dim=-1)
+                l_zsi_jepa = ((zsi_per * has_si_f).sum() / has_si_f.sum().clamp_min(1.0)) * has_si_gate
+                l_si_jepa = 0.5 * (l_trk_jepa + l_zsi_jepa)
+
+            # 6. Symmetric N-scaled SIGReg (live batch) + Queue-Augmented VICReg & KoLeo (eliminates B-1 rank cap!)
+            reg_id = obs_batch.get("regime_obs_id", torch.full((bsz,), 2, dtype=torch.long, device=dev)).long().to(dev)
+            reg_id_ctx = vis_batch.get("regime_obs_id", reg_id).long().to(dev)
+            z_full_f = out_full["z_event_trunk"].float()
+            z_ctx_f = out_ctx["z_event_trunk"].float()
+
+            l_sigreg = 0.5 * (
+                self.sigreg_loss(z_full_f, reg_id)
+                + self.sigreg_loss(z_ctx_f, reg_id_ctx)
+            )
+
+            n_q = min(self._queue_count, self._queue_cap)
+            if n_q >= 2:
+                q_z = self._z_queue[:n_q].detach()
+                z_full_aug = torch.cat([z_full_f, q_z], dim=0)
+                z_ctx_aug = torch.cat([z_ctx_f, q_z], dim=0)
+                # Straight-through gradient rescale so live batch gradients remain invariant to queue size
+                g_mult = min(4.0, float(bsz + n_q) / float(max(1, bsz)))
+            else:
+                q_z = None
+                z_full_aug = z_full_f
+                z_ctx_aug = z_ctx_f
+                g_mult = 1.0
+
+            lv_f, lc_f, lm_f = self.vicreg_loss(z_full_aug)
+            lv_c, lc_c, lm_c = self.vicreg_loss(z_ctx_aug)
+            l_vicreg_trunk_raw = 0.5 * (
+                (1.0 * lv_f + 0.04 * lc_f + 0.05 * lm_f)
+                + (1.0 * lv_c + 0.04 * lc_c + 0.05 * lm_c)
+            )
+            l_vicreg_trunk = l_vicreg_trunk_raw * g_mult + l_vicreg_trunk_raw.detach() * (1.0 - g_mult)
+
+            lv_st, lc_st, _ = self.vicreg_loss(out_full["st_h"].reshape(-1, d_cal))
+            l_vicreg_cal = 1.0 * lv_st + 0.04 * lc_st
+
+            trk_act_mask = out_full["trk_mask"].to(dev).bool() & has_si_tgt.unsqueeze(1)
+            lv_trk, lc_trk, _ = self.vicreg_loss(
+                out_full["trk_feat"].reshape(-1, d_si),
+                mask=trk_act_mask.reshape(-1),
+            )
+            if getattr(model, "use_fullpix_si", False):
+                n_fov = int(out_full["foveal_tokens"].shape[1])
+                fov_act_mask = has_si_tgt.unsqueeze(1).expand(bsz, n_fov)
+                lv_fov, lc_fov, _ = self.vicreg_loss(
+                    out_full["foveal_tokens"].reshape(-1, d_si),
+                    mask=fov_act_mask.reshape(-1),
+                )
+                l_vicreg_si = 0.5 * ((1.0 * lv_fov + 0.04 * lc_fov) + (1.0 * lv_trk + 0.04 * lc_trk))
+            else:
+                lv_zsi, lc_zsi, _ = self.vicreg_loss(out_full["z_si_s"], mask=has_si_tgt)
+                l_vicreg_si = 0.5 * ((1.0 * lv_trk + 0.04 * lc_trk) + (1.0 * lv_zsi + 0.04 * lc_zsi))
+            l_vicreg_tokens = 0.5 * (l_vicreg_cal + l_vicreg_si)
+
+            l_koleo = self.koleo_loss(z_full_f, keys=q_z)
+            # Enqueue AFTER loss evaluation so live batch never compares against copies of itself
+            self._enqueue_trunk(z_full_f)
+
+            # 7. MoE Router Z-Loss + Load Balance on BOTH full and ctx views (head-mode aware)
+            l_router_z = 0.5 * (
+                out_full.get("router_z_loss", torch.zeros((), dtype=torch.float32, device=dev)).float()
+                + out_ctx.get("router_z_loss", torch.zeros((), dtype=torch.float32, device=dev)).float()
+            )
+            head_mode = str(getattr(model.cfg, "mtl_head_mode", self.cfg.mtl_head_mode))
+            if "moe_weights" in out_full and "moe_weights" in out_ctx:
+                l_moe_lb = 0.5 * (
+                    self._moe_load_balance_loss(out_full["moe_weights"], obs_batch["o_route"], mtl_head_mode=head_mode)
+                    + self._moe_load_balance_loss(out_ctx["moe_weights"], vis_batch["o_route"], mtl_head_mode=head_mode)
+                )
+            else:
+                l_moe_lb = torch.zeros((), dtype=torch.float32, device=dev)
 
         # Tobit right-censored calorimeter bar energy infilling strictly in observed [PE] units!
         st_ctx = out_ctx["st_h"].float()  # (B, 54, d_cal)
@@ -591,19 +930,33 @@ class Phase0CPretrainWrapper(nn.Module):
             l_sig44 = (ce44 * is_lab).sum() / is_lab.sum().clamp_min(1.0)
 
         total = (
-            l_jepa
+            0.50 * l_jepa
+            + 0.25 * l_cal_jepa
+            + 0.25 * l_si_jepa
             + 0.25 * l_tobit
             + 0.20 * l_srd
             + 0.25 * l_mdn
             + 0.50 * l_comm
             + 0.20 * l_lupi
             + 0.40 * l_sig44
-            + 0.08 * l_sigreg
+            + 0.15 * l_sigreg
+            + 0.50 * l_vicreg_trunk
+            + 0.15 * l_vicreg_tokens
+            + 0.05 * l_koleo
+            + 0.01 * l_router_z
+            + 0.05 * l_moe_lb
         )
         return total, {
             "loss_total": total.detach(),
             "loss_jepa": l_jepa.detach(),
+            "loss_cal_jepa": l_cal_jepa.detach(),
+            "loss_si_jepa": l_si_jepa.detach(),
             "loss_sigreg": l_sigreg.detach(),
+            "loss_vicreg_trunk": l_vicreg_trunk.detach(),
+            "loss_vicreg_tokens": l_vicreg_tokens.detach(),
+            "loss_koleo": l_koleo.detach(),
+            "loss_router_z": l_router_z.detach(),
+            "loss_moe_lb": l_moe_lb.detach(),
             "loss_tobit": l_tobit.detach(),
             "loss_srd": l_srd.detach(),
             "loss_mdn": l_mdn.detach(),
@@ -713,16 +1066,36 @@ def _log_phase0c_progress(
     evt_per_s: float,
     losses: Mapping[str, float],
     dev: torch.device,
+    health: Mapping[str, Any] | None = None,
+    grad_scale: float = 1.0,
 ) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    health_part = ""
+    if health:
+        moe_vals = health.get("moe", [])
+        moe_s = ",".join(f"{float(x):.3f}" for x in moe_vals)
+        health_part = (
+            f" erank={float(health.get('erank', 0.0)):.2f}"
+            f" PR={float(health.get('pr', 0.0)):.2f}"
+            f" dead_dims={int(health.get('dead_dims', 0))}"
+            f" cos_sim={float(health.get('cos_sim', 0.0)):.3f}"
+            f" moe_max={float(health.get('moe_max', 0.0)):.3f}"
+            f" moe=[{moe_s}]"
+            f" scale={float(grad_scale):.1f}"
+            f" max_act={float(health.get('max_act', 0.0)):.2f}"
+        )
     print(
         f"[{ts}] [Phase0C/{tag}] ep={epoch + 1}/{max(1, n_epochs)} "
         f"step={step}/{total_steps} lr={lr:.3e} evt/s={evt_per_s:.1f} "
         f"total={float(losses.get('loss_total', 0.0)):.4f} "
         f"jepa={float(losses.get('loss_jepa', 0.0)):.4f} "
+        f"cal_j={float(losses.get('loss_cal_jepa', 0.0)):.4f} "
+        f"si_j={float(losses.get('loss_si_jepa', 0.0)):.4f} "
         f"tobit={float(losses.get('loss_tobit', 0.0)):.4f} "
         f"srd={float(losses.get('loss_srd', 0.0)):.4f} "
         f"sigreg={float(losses.get('loss_sigreg', 0.0)):.4f} "
+        f"vic_t={float(losses.get('loss_vicreg_trunk', 0.0)):.4f}"
+        f"{health_part} "
         f"gpu_peak_mb={_gpu_peak_mb(dev):.1f}",
         flush=True,
     )
@@ -740,7 +1113,21 @@ def _save_phase0c_checkpoint(
     sched: WSDScheduler,
     scaler: torch.amp.GradScaler,
     last_losses: Mapping[str, float],
+    ema_model: PinpointGen6UnifiedNet | None = None,
 ) -> str:
+    loss_total = float(last_losses.get("loss_total", 0.0)) if last_losses else 0.0
+    if not math.isfinite(loss_total) or not _all_model_params_finite(model):
+        print(
+            f"[WARN][Phase0C] Refusing to overwrite {path}: non-finite model weights or loss_total={loss_total}!",
+            flush=True,
+        )
+        return str(path)
+    if ema_model is not None and not _all_model_params_finite(ema_model):
+        print(
+            f"[WARN][Phase0C] Refusing to overwrite {path}: non-finite ema_model weights!",
+            flush=True,
+        )
+        return str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     dev = next(model.parameters()).device
@@ -755,6 +1142,8 @@ def _save_phase0c_checkpoint(
         "rng_state": _capture_rng_state(dev),
         "last_losses": dict(last_losses),
     }
+    if ema_model is not None:
+        payload["ema_model_state_dict"] = ema_model.state_dict()
     if scaler.is_enabled():
         payload["scaler_state_dict"] = scaler.state_dict()
     torch.save(payload, tmp_path)
@@ -780,7 +1169,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--log-every", type=int, default=200, help="Sync & print progress every N steps (and at epoch end).")
     p.add_argument("--max-steps", type=int, default=None, help="Optional hard step cap (useful for smoke tests).")
-    p.add_argument("--grad-clip", type=float, default=5.0)
+    p.add_argument("--grad-clip", type=float, default=None, help="Override optimizer.grad_clip_norm from YAML (default: YAML or 2.0).")
     return p
 
 
@@ -802,12 +1191,49 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         if grad_accum < 1:
             raise ValueError(f"--grad-accum must be >= 1, got {grad_accum}")
 
+        # Parse YAML optimizer & WSD schedule sections (mirroring train_phase1_wsd.py)
+        opt_cfg = raw_yaml.get("optimizer", {}) if isinstance(raw_yaml.get("optimizer"), Mapping) else {}
+        muon_c = opt_cfg.get("muon_group", {}) if isinstance(opt_cfg.get("muon_group"), Mapping) else {}
+        adamw_c = opt_cfg.get("adamw_group", {}) if isinstance(opt_cfg.get("adamw_group"), Mapping) else {}
+        opt_type = str(opt_cfg.get("type", cfg.optimizer))
+        betas_raw = adamw_c.get("betas", (0.9, 0.98))
+        adamw_betas = (float(betas_raw[0]), float(betas_raw[1]))
+        adamw_lr = float(adamw_c.get("lr", 1.0e-3))
+        adamw_wd = float(adamw_c.get("weight_decay", 1.0e-2))
+        llrd_decay = float(adamw_c.get("llrd_decay", 0.85))
+        cal_desat_lr_mult = float(adamw_c.get("cal_desat_lr_mult", 0.50))
+        grad_clip_norm = float(args.grad_clip) if args.grad_clip is not None else float(opt_cfg.get("grad_clip_norm", 2.0))
+
+        sched_cfg = raw_yaml.get("schedule_wsd", {}) if isinstance(raw_yaml.get("schedule_wsd"), Mapping) else {}
+        p1a_cfg = sched_cfg.get("phase1a_stable", {}) if isinstance(sched_cfg.get("phase1a_stable"), Mapping) else {}
+        p1b_cfg = sched_cfg.get("phase1b_cooldown", {}) if isinstance(sched_cfg.get("phase1b_cooldown"), Mapping) else {}
+        warmup_frac = float(sched_cfg.get("warmup_frac", p1a_cfg.get("warmup_frac", 0.08)))
+        stable_frac = float(sched_cfg.get("stable_frac", 0.72))
+        decay_shape = str(sched_cfg.get("decay_shape", p1b_cfg.get("decay_shape", "cosine_to_0p02")))
+
         model = PinpointGen6UnifiedNet(cfg).to(dev)
+        ema_model = copy.deepcopy(model).eval()
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
         wrapper = Phase0CPretrainWrapper(cfg).to(dev)
         augmentor = DiffCMOSSensorAugmentor().to(dev) if cfg.enable_diffsensor_fullpix_bridge else None
+        telemetry = Phase0CHealthTelemetry(int(cfg.d_fuse), dev, capacity=256)
 
         all_params = list(model.named_parameters()) + list(wrapper.named_parameters())
-        opt = HybridMuonAdamW(all_params, use_muon=(cfg.optimizer == "hybrid_muon_adamw"))
+        param_list = [p for _, p in all_params]
+        opt = HybridMuonAdamW(
+            all_params,
+            muon_lr=float(muon_c.get("lr", 2.0e-3)),
+            muon_momentum=float(muon_c.get("momentum", 0.95)),
+            muon_ns_steps=int(muon_c.get("ns_steps", 5)),
+            muon_weight_decay=float(muon_c.get("weight_decay", 3.0e-4)),
+            adamw_lr=adamw_lr,
+            adamw_betas=adamw_betas,
+            adamw_weight_decay=adamw_wd,
+            llrd_decay=llrd_decay,
+            cal_desat_lr_mult=cal_desat_lr_mult,
+            use_muon=(opt_type == "hybrid_muon_adamw"),
+        )
         scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=use_scaler)
 
         # Build data iterator: real R3 shards when provided, or active synthetic batches in smoke mode
@@ -839,7 +1265,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         total_steps = max(1, n_epochs * max(1, steps_per_epoch))
         if args.max_steps is not None:
             total_steps = min(total_steps, int(args.max_steps))
-        sched = WSDScheduler(opt, total_steps=total_steps)
+        sched = WSDScheduler(
+            opt,
+            total_steps=total_steps,
+            warmup_frac=warmup_frac,
+            stable_frac=stable_frac,
+            decay_shape=decay_shape,
+        )
 
         start_step = 0
         start_epoch = 0
@@ -854,10 +1286,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     f"Phase-0C --resume config_sha256 mismatch: checkpoint={ckpt_sha} vs current={cur_sha}."
                 )
             model.load_state_dict(ckpt["model_state_dict"])
+            if "ema_model_state_dict" in ckpt:
+                ema_model.load_state_dict(ckpt["ema_model_state_dict"])
+            else:
+                ema_model.load_state_dict(model.state_dict())
+            ema_model.eval()
+            for p in ema_model.parameters():
+                p.requires_grad_(False)
             if "wrapper_state_dict" in ckpt:
-                wrapper.load_state_dict(ckpt["wrapper_state_dict"])
+                wrapper.load_state_dict(ckpt["wrapper_state_dict"], strict=False)
             if "optimizer_state_dict" in ckpt:
-                opt.load_state_dict(ckpt["optimizer_state_dict"])
+                try:
+                    opt.load_state_dict(ckpt["optimizer_state_dict"])
+                except ValueError as exc:
+                    print(
+                        f"[WARN][Phase0C] Skipping incompatible legacy optimizer_state_dict on --resume ({exc}); "
+                        "reinitializing optimizer moments cleanly.",
+                        flush=True,
+                    )
             start_step = int(ckpt.get("step", 0))
             last_completed_epoch = int(ckpt.get("epoch", -1))
             start_epoch = max(0, last_completed_epoch + 1)
@@ -874,6 +1320,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     sched.last_step = start_step
             if "scaler_state_dict" in ckpt and scaler.is_enabled():
                 scaler.load_state_dict(ckpt["scaler_state_dict"])
+                if scaler.get_scale() > FP16_MAX_GRAD_SCALE:
+                    if getattr(scaler, "_scale", None) is not None:
+                        scaler.update(FP16_MAX_GRAD_SCALE)
+                    else:
+                        scaler._init_scale = FP16_MAX_GRAD_SCALE
             if isinstance(ckpt.get("last_losses"), Mapping):
                 last_losses = {k: float(v) for k, v in ckpt["last_losses"].items()}
             _restore_rng_state(
@@ -884,9 +1335,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             )
 
         model.train()
+        ema_model.eval()
         wrapper.train()
         step = start_step
+        ema_updates = 0
+        skipped_steps = 0
         last_diag: dict[str, torch.Tensor] | None = None
+        last_health: dict[str, Any] = {}
         logged_step = -1
         latest_ckpt_path: str | None = None
 
@@ -898,7 +1353,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             is_accum_start: bool = True,
             is_accum_end: bool = True,
         ) -> dict[str, torch.Tensor]:
-            nonlocal step
+            nonlocal step, ema_updates, skipped_steps
             obs_dev = _to_device_dict(obs_b, dev)
             if augmentor is not None:
                 obs_dev = augmentor(obs_dev, sigma_target_um=getattr(cfg, "diffsensor_sigma_um", None))
@@ -907,21 +1362,40 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             if is_accum_start:
                 opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                loss, diag = wrapper.compute_loss(model, obs_dev, meta_dev)
+                loss, diag = wrapper.compute_loss(
+                    model,
+                    obs_dev,
+                    meta_dev,
+                    ema_model=ema_model,
+                    telemetry=telemetry,
+                )
             scaled_loss = loss / float(accum_steps) if accum_steps > 1 else loss
+            did_step = False
             if use_scaler:
                 scaler.scale(scaled_loss).backward()
                 if is_accum_end:
                     scaler.unscale_(opt)
-                    torch.nn.utils.clip_grad_norm_([p for _, p in all_params], float(args.grad_clip))
-                    scaler.step(opt)
-                    scaler.update()
+                    total_norm = torch.nn.utils.clip_grad_norm_(param_list, grad_clip_norm)
+                    if torch.isfinite(total_norm):
+                        scaler.step(opt)
+                        scaler.update()
+                        if scaler.get_scale() > FP16_MAX_GRAD_SCALE:
+                            scaler.update(FP16_MAX_GRAD_SCALE)
+                        did_step = True
+                    else:
+                        scaler.update(max(1.0, float(scaler.get_scale()) * 0.5))
+                        skipped_steps += 1
             else:
                 scaled_loss.backward()
                 if is_accum_end:
-                    torch.nn.utils.clip_grad_norm_([p for _, p in all_params], float(args.grad_clip))
+                    torch.nn.utils.clip_grad_norm_(param_list, grad_clip_norm)
                     opt.step()
+                    did_step = True
             if is_accum_end:
+                if did_step:
+                    tau = _ema_tau(step, total_steps)
+                    _update_ema_model(ema_model, model, tau)
+                    ema_updates += 1
                 sched.step(step)
                 step += 1
             return diag
@@ -986,6 +1460,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     win_events += bsz_cur
                     if is_accum_end and log_every > 0 and (step % log_every == 0):
                         last_losses = _materialize_phase0c_losses(diag)
+                        last_health = telemetry.compute_metrics()
                         dt = max(time.perf_counter() - win_t0, 1e-6)
                         _log_phase0c_progress(
                             tag="step",
@@ -997,6 +1472,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             evt_per_s=float(win_events) / dt,
                             losses=last_losses,
                             dev=dev,
+                            health=last_health,
+                            grad_scale=float(scaler.get_scale()) if use_scaler else 1.0,
                         )
                         logged_step = step
                         win_t0 = time.perf_counter()
@@ -1004,6 +1481,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
                 if ep_last_diag is not None and step != logged_step:
                     last_losses = _materialize_phase0c_losses(ep_last_diag)
+                    last_health = telemetry.compute_metrics()
                     dt = max(time.perf_counter() - win_t0, 1e-6)
                     _log_phase0c_progress(
                         tag="epoch_end" if not ep_hit_max_steps else "max_steps",
@@ -1015,6 +1493,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         evt_per_s=float(win_events) / dt,
                         losses=last_losses,
                         dev=dev,
+                        health=last_health,
+                        grad_scale=float(scaler.get_scale()) if use_scaler else 1.0,
                     )
                     logged_step = step
                     win_t0 = time.perf_counter()
@@ -1033,6 +1513,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         sched=sched,
                         scaler=scaler,
                         last_losses=last_losses,
+                        ema_model=ema_model,
                     )
             del loader
         elif args.smoke_test_only:
@@ -1067,6 +1548,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 win_events += bsz_s
                 if is_accum_end and log_every > 0 and (step % log_every == 0):
                     last_losses = _materialize_phase0c_losses(diag)
+                    last_health = telemetry.compute_metrics()
                     dt = max(time.perf_counter() - win_t0, 1e-6)
                     _log_phase0c_progress(
                         tag="smoke",
@@ -1078,12 +1560,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         evt_per_s=float(win_events) / dt,
                         losses=last_losses,
                         dev=dev,
+                        health=last_health,
+                        grad_scale=float(scaler.get_scale()) if use_scaler else 1.0,
                     )
                     logged_step = step
                     win_t0 = time.perf_counter()
                     win_events = 0
             if last_diag is not None and step != logged_step:
                 last_losses = _materialize_phase0c_losses(last_diag)
+                last_health = telemetry.compute_metrics()
                 dt = max(time.perf_counter() - win_t0, 1e-6)
                 _log_phase0c_progress(
                     tag="smoke_final",
@@ -1095,6 +1580,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     evt_per_s=float(win_events) / dt,
                     losses=last_losses,
                     dev=dev,
+                    health=last_health,
+                    grad_scale=float(scaler.get_scale()) if use_scaler else 1.0,
                 )
 
         ckpt_path: str | None = None
@@ -1111,6 +1598,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 sched=sched,
                 scaler=scaler,
                 last_losses=last_losses,
+                ema_model=ema_model,
             )
             (out_dir / "phase0c_summary.json").write_text(
                 json.dumps(
@@ -1118,7 +1606,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         "epoch": last_completed_epoch,
                         "step": step,
                         "grad_accum": grad_accum,
+                        "ema_updates": ema_updates,
+                        "skipped_steps": skipped_steps,
+                        "grad_clip_norm": grad_clip_norm,
+                        "adamw_lr": adamw_lr,
+                        "adamw_weight_decay": adamw_wd,
                         "last_losses": last_losses,
+                        "last_health": last_health,
                         "config_sha256": cfg.config_sha256(),
                         "latest_checkpoint": latest_ckpt_path,
                     },
@@ -1132,13 +1626,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "start_epoch": start_epoch,
             "last_completed_epoch": last_completed_epoch,
             "steps_executed": step,
+            "ema_updates": ema_updates,
+            "skipped_steps": skipped_steps,
             "grad_accum": grad_accum,
+            "grad_clip_norm": grad_clip_norm,
+            "adamw_lr": adamw_lr,
+            "adamw_weight_decay": adamw_wd,
             "config_sha256": cfg.config_sha256(),
             "signoff": signoff_info,
             "amp_dtype": str(amp_dtype),
             "n_params": sum(p.numel() for p in model.parameters()),
             "lr_last": sched.lr_multiplier(max(0, step - 1)),
             "last_losses": last_losses,
+            "last_health": last_health,
             "latest_checkpoint": latest_ckpt_path,
             "checkpoint": ckpt_path,
             "yaml_keys": sorted(raw_yaml.keys()),

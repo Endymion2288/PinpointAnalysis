@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -539,10 +540,15 @@ class Phase1WSDTrainer:
             if use_scaler:
                 self.scaler.scale(total_loss_2).backward()
                 self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
+                total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
                 self.sam.restore_weights()
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
+                if torch.isfinite(total_norm):
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                    if self.scaler.get_scale() > 8192.0:
+                        self.scaler.update(8192.0)
+                else:
+                    self.scaler.update(max(1.0, float(self.scaler.get_scale()) * 0.5))
             else:
                 total_loss_2.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
@@ -553,9 +559,14 @@ class Phase1WSDTrainer:
                 self.scaler.scale(scaled_loss).backward()
                 if is_accum_end:
                     self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
+                    total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
+                    if torch.isfinite(total_norm):
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
+                        if self.scaler.get_scale() > 8192.0:
+                            self.scaler.update(8192.0)
+                    else:
+                        self.scaler.update(max(1.0, float(self.scaler.get_scale()) * 0.5))
             else:
                 scaled_loss.backward()
                 if is_accum_end:
@@ -737,6 +748,14 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _all_model_params_finite(model: nn.Module) -> bool:
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.is_floating_point() and not bool(torch.isfinite(p).all().item()):
+                return False
+    return True
+
+
 def _save_phase1_checkpoint(
     path: Path,
     *,
@@ -750,6 +769,13 @@ def _save_phase1_checkpoint(
     ema_state: Mapping[str, torch.Tensor] | None = None,
     ema_updates: int = 0,
 ) -> str:
+    loss_val = float(last_metrics.get("total_loss", 0.0)) if last_metrics else 0.0
+    if not math.isfinite(loss_val) or not _all_model_params_finite(model):
+        print(
+            f"[WARN][Phase1] Refusing to overwrite {path}: non-finite model weights or total_loss={loss_val}!",
+            flush=True,
+        )
+        return str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     dev = next(model.parameters()).device
@@ -931,6 +957,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 trainer.famo.load_state_dict(ckpt["famo_state_dict"])
             if "scaler_state_dict" in ckpt and trainer.scaler.is_enabled():
                 trainer.scaler.load_state_dict(ckpt["scaler_state_dict"])
+                if trainer.scaler.get_scale() > 8192.0:
+                    if getattr(trainer.scaler, "_scale", None) is not None:
+                        trainer.scaler.update(8192.0)
+                    else:
+                        trainer.scaler._init_scale = 8192.0
             if ckpt.get("ema_state") is not None:
                 ema_state = {k: v.to(dev) for k, v in ckpt["ema_state"].items()}
             ema_updates = int(ckpt.get("ema_updates", 0))

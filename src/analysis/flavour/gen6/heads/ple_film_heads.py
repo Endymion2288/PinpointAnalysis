@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from analysis.flavour.gen6.fusion.mcs_hgpf_uot import RMSNorm, SwiGLUFFN
+from analysis.flavour.gen6.fusion.mcs_hgpf_uot import RMSNorm, SwiGLUFFN, _is_fp16_active
 
 
 def logits7_to_probs4_and_stau_fp32(logits7: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -163,26 +163,52 @@ class _TaskPLELayer(nn.Module):
             w_kin_f = F.softmax(lg_kin, dim=-1)
             w_sh_f = F.softmax(lg_sh, dim=-1)
 
-        w_cls = w_cls_f.to(h_shared.dtype)
-        out_cls = w_cls[:, 0:1] * s0 + w_cls[:, 1:2] * s1 + w_cls[:, 2:3] * e_cls
-        out_cls = self.film_cls(out_cls, o_t)
+        if _is_fp16_active(h_shared) or _is_fp16_active(s0):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                s0_f = s0.float()
+                s1_f = s1.float()
+                e_cls_f = e_cls.float()
+                e_vtx_f = e_vtx.float()
+                e_kin_f = e_kin.float()
+                out_cls = w_cls_f[:, 0:1] * s0_f + w_cls_f[:, 1:2] * s1_f + w_cls_f[:, 2:3] * e_cls_f
+                out_vtx = w_vtx_f[:, 0:1] * s0_f + w_vtx_f[:, 1:2] * s1_f + w_vtx_f[:, 2:3] * e_vtx_f
+                out_kin = w_kin_f[:, 0:1] * s0_f + w_kin_f[:, 1:2] * s1_f + w_kin_f[:, 2:3] * e_kin_f
+                out_sh = (
+                    w_sh_f[:, 0:1] * s0_f
+                    + w_sh_f[:, 1:2] * s1_f
+                    + w_sh_f[:, 2:3] * e_cls_f
+                    + w_sh_f[:, 3:4] * e_vtx_f
+                    + w_sh_f[:, 4:5] * e_kin_f
+                )
+                if h_shared.dtype == torch.float16:
+                    out_cls = out_cls.to(torch.float16)
+                    out_vtx = out_vtx.to(torch.float16)
+                    out_kin = out_kin.to(torch.float16)
+                    out_sh = out_sh.to(torch.float16)
+            out_cls = self.film_cls(out_cls, o_t)
+            out_vtx = self.film_vtx(out_vtx, o_t)
+            out_kin = self.film_kin(out_kin, o_t)
+        else:
+            w_cls = w_cls_f.to(h_shared.dtype)
+            out_cls = w_cls[:, 0:1] * s0 + w_cls[:, 1:2] * s1 + w_cls[:, 2:3] * e_cls
+            out_cls = self.film_cls(out_cls, o_t)
 
-        w_vtx = w_vtx_f.to(h_shared.dtype)
-        out_vtx = w_vtx[:, 0:1] * s0 + w_vtx[:, 1:2] * s1 + w_vtx[:, 2:3] * e_vtx
-        out_vtx = self.film_vtx(out_vtx, o_t)
+            w_vtx = w_vtx_f.to(h_shared.dtype)
+            out_vtx = w_vtx[:, 0:1] * s0 + w_vtx[:, 1:2] * s1 + w_vtx[:, 2:3] * e_vtx
+            out_vtx = self.film_vtx(out_vtx, o_t)
 
-        w_kin = w_kin_f.to(h_shared.dtype)
-        out_kin = w_kin[:, 0:1] * s0 + w_kin[:, 1:2] * s1 + w_kin[:, 2:3] * e_kin
-        out_kin = self.film_kin(out_kin, o_t)
+            w_kin = w_kin_f.to(h_shared.dtype)
+            out_kin = w_kin[:, 0:1] * s0 + w_kin[:, 1:2] * s1 + w_kin[:, 2:3] * e_kin
+            out_kin = self.film_kin(out_kin, o_t)
 
-        w_sh = w_sh_f.to(h_shared.dtype)
-        out_sh = (
-            w_sh[:, 0:1] * s0
-            + w_sh[:, 1:2] * s1
-            + w_sh[:, 2:3] * e_cls
-            + w_sh[:, 3:4] * e_vtx
-            + w_sh[:, 4:5] * e_kin
-        )
+            w_sh = w_sh_f.to(h_shared.dtype)
+            out_sh = (
+                w_sh[:, 0:1] * s0
+                + w_sh[:, 1:2] * s1
+                + w_sh[:, 2:3] * e_cls
+                + w_sh[:, 3:4] * e_vtx
+                + w_sh[:, 4:5] * e_kin
+            )
         return out_sh, out_cls, out_vtx, out_kin, z_loss, w_sh_f
 
 
@@ -410,7 +436,13 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
         fmpe_post_stats: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         st_54 = self._pool_all_54_stations(st_h)  # All 54 stations!
-        h0 = self.in_norm(self.in_proj(torch.cat([event_feat, st_54], dim=-1)))
+        if _is_fp16_active(event_feat) and self.in_norm.weight.dtype == torch.float32:
+            with torch.amp.autocast(device_type=event_feat.device.type, enabled=False):
+                h0 = self.in_norm(self.in_proj(torch.cat([event_feat.float(), st_54.float()], dim=-1)))
+                if event_feat.dtype == torch.float16:
+                    h0 = h0.to(torch.float16)
+        else:
+            h0 = self.in_norm(self.in_proj(torch.cat([event_feat, st_54], dim=-1)))
         h0 = self.in_film(h0, o_route)
 
         h_sh = h0
@@ -436,6 +468,7 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
             )
             moe_gate_mean = w4.detach().float().mean(dim=0)
         else:
+            w4 = torch.full((event_feat.shape[0], 4), 0.25, dtype=torch.float32, device=h0.device)
             moe_gate_mean = torch.full((4,), 0.25, dtype=torch.float32, device=h0.device)
 
         out = self._compute_heads(
@@ -452,6 +485,7 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
         out["z_event_trunk"] = h_sh
         out["router_z_loss"] = router_z_loss
         out["moe_gate_mean"] = moe_gate_mean
+        out["moe_weights"] = w4
         return out
 
 
@@ -509,7 +543,13 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
     ) -> dict[str, torch.Tensor]:
         w_st = F.softmax(self.st_gate(st_h).float(), dim=1).to(st_h.dtype)
         st_54 = self.st_proj((w_st * st_h).sum(dim=1))
-        h0 = self.in_norm(self.in_proj(torch.cat([event_feat, st_54], dim=-1)))
+        if _is_fp16_active(event_feat) and self.in_norm.weight.dtype == torch.float32:
+            with torch.amp.autocast(device_type=event_feat.device.type, enabled=False):
+                h0 = self.in_norm(self.in_proj(torch.cat([event_feat.float(), st_54.float()], dim=-1)))
+                if event_feat.dtype == torch.float16:
+                    h0 = h0.to(torch.float16)
+        else:
+            h0 = self.in_norm(self.in_proj(torch.cat([event_feat, st_54], dim=-1)))
 
         dev = h0.device
         with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -524,9 +564,15 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
             moe_weights = F.softmax(router_logits, dim=-1)  # (B, 4) float32
             moe_gate_mean = moe_weights.detach().mean(dim=0)  # (4,) float32
 
-        g = moe_weights.to(h0.dtype)
         exp_outs = torch.stack([exp(h0) for exp in self.experts], dim=1)  # (B, 4, D)
-        h_out = torch.einsum("be,bed->bd", g, exp_outs)
+        if _is_fp16_active(h0) or _is_fp16_active(exp_outs):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                h_out = torch.einsum("be,bed->bd", moe_weights, exp_outs.float())
+                if h0.dtype == torch.float16:
+                    h_out = h_out.to(torch.float16)
+        else:
+            g = moe_weights.to(h0.dtype)
+            h_out = torch.einsum("be,bed->bd", g, exp_outs)
 
         out = self._compute_heads(
             h_out,
@@ -542,4 +588,5 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
         out["z_event_trunk"] = h_out
         out["router_z_loss"] = router_z_loss
         out["moe_gate_mean"] = moe_gate_mean
+        out["moe_weights"] = moe_weights
         return out

@@ -743,7 +743,7 @@ class PinpointGen6UnifiedNet(nn.Module):
         for k_opt in ("e_floor_grid", "st_valid", "cal_e_tot_gev", "cal_logits7", "e_hat_sum_mev", "cal_kin_vec_pred"):
             if k_opt in cal_out:
                 out[k_opt] = cal_out[k_opt]
-        for k_opt in ("router_z_loss", "moe_gate_mean"):
+        for k_opt in ("router_z_loss", "moe_gate_mean", "moe_weights"):
             if k_opt in head_out:
                 out[k_opt] = head_out[k_opt]
         for k_opt in ("z_si_s", "z_si_u", "z_cal_s", "z_cal_u", "z_spec_s", "z_spec_u"):

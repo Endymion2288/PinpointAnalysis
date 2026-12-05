@@ -539,10 +539,16 @@ class RegimeSIGRegLoss(nn.Module):
     Zero numerical quadrature, zero `.item()` / `.any()` host syncs.
     """
 
-    def __init__(self, n_directions: int = 64, min_regime_batch: int = 8) -> None:
+    def __init__(
+        self,
+        n_directions: int = 64,
+        min_regime_batch: int = 8,
+        scale_by_n: bool = False,
+    ) -> None:
         super().__init__()
         self.n_directions = int(n_directions)
         self.min_regime_batch = int(min_regime_batch)
+        self.scale_by_n = bool(scale_by_n)
 
     def _epps_pulley_1d(self, proj: torch.Tensor, mask_f: torch.Tensor) -> torch.Tensor:
         """Closed-form Epps-Pulley loss for masked batch projections `proj (B, K)`, `mask_f (B,)`."""
@@ -555,7 +561,10 @@ class RegimeSIGRegLoss(nn.Module):
         t1 = (torch.exp(-0.5 * diff.pow(2)) * pair_m.unsqueeze(-1)).sum(dim=(0, 1)) / (n_eff * n_eff)
         t2 = (torch.exp(-0.25 * proj.pow(2)) * mask_f.unsqueeze(-1)).sum(dim=0) * (2.0 / (math.sqrt(2.0) * n_eff))
         t3 = 1.0 / math.sqrt(3.0)
-        return (t1 - t2 + t3).clamp_min(0.0).mean()
+        ep = (t1 - t2 + t3).clamp_min(0.0).mean()
+        if self.scale_by_n:
+            ep = ep * n_eff
+        return ep
 
     def forward(
         self,
@@ -586,6 +595,103 @@ class RegimeSIGRegLoss(nn.Module):
             # Fallback to global batch when micro-batch has < min_regime_batch in every regime
             global_ep = self._epps_pulley_1d(proj, torch.ones((bsz,), dtype=torch.float32, device=dev))
             return torch.where(active_regimes > 0.5, total / active_regimes.clamp_min(1.0), global_ep)
+
+
+class VICRegStdCovLoss(nn.Module):
+    """FP32 VICReg per-dimension std hinge + off-diagonal covariance decorrelation + mean-zero anchor.
+
+    Blocks dimensional collapse and rank-1 radial norm spikes across both global event embeddings
+    and local token sets. Zero host syncs; returns exact zeros safely when effective `N < 2`.
+    """
+
+    def __init__(self, gamma: float = 1.0, eps: float = 1e-4) -> None:
+        super().__init__()
+        self.gamma = float(gamma)
+        self.eps = float(eps)
+
+    def forward(
+        self,
+        z: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dev = z.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            zf = z.float().reshape(-1, int(z.shape[-1]))
+            n_tot, dim = int(zf.shape[0]), int(zf.shape[1])
+            zero = torch.zeros((), dtype=torch.float32, device=dev)
+            if n_tot < 2 or dim == 0:
+                return zero, zero, zero
+
+            if mask is not None:
+                mf = mask.to(device=dev, dtype=torch.float32).reshape(-1)
+                n_eff = mf.sum()
+                valid_gate = (n_eff >= 2.0).float()
+                n_safe = n_eff.clamp_min(2.0)
+                w = mf.unsqueeze(-1)
+                mean = (zf * w).sum(dim=0, keepdim=True) / n_safe
+                zc = (zf - mean) * w
+                var = zc.pow(2).sum(dim=0) / (n_safe - 1.0)
+                cov = (zc.transpose(0, 1) @ zc) / (n_safe - 1.0)
+            else:
+                valid_gate = torch.ones((), dtype=torch.float32, device=dev)
+                mean = zf.mean(dim=0, keepdim=True)
+                zc = zf - mean
+                var = zc.pow(2).sum(dim=0) / float(n_tot - 1)
+                cov = (zc.transpose(0, 1) @ zc) / float(n_tot - 1)
+
+            std = torch.sqrt(var.clamp_min(0.0) + self.eps)
+            l_var = F.relu(self.gamma - std).mean()
+            if dim > 1:
+                eye = torch.eye(dim, dtype=torch.float32, device=dev)
+                off_diag = cov * (1.0 - eye)
+                l_cov = off_diag.pow(2).sum() / float(dim)
+            else:
+                l_cov = zero
+            l_mean = mean.pow(2).mean()
+            return l_var * valid_gate, l_cov * valid_gate, l_mean * valid_gate
+
+
+class KoLeoLoss(nn.Module):
+    """FP32 DINOv2 KoLeo nearest-neighbor hyperspherical uniform-spread regularizer.
+
+    Computes `-mean(log(min_{j != i} ||z_hat_i - z_hat_j||_2 + eps))`. Zero host syncs;
+    returns exact 0.0 when `B < 2`.
+    """
+
+    def __init__(self, eps: float = 1e-4) -> None:
+        super().__init__()
+        self.eps = float(eps)
+
+    def forward(
+        self,
+        z: torch.Tensor,
+        keys: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dev = z.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            zf = z.float().reshape(-1, int(z.shape[-1]))
+            bsz = int(zf.shape[0])
+            if bsz == 0:
+                return torch.zeros((), dtype=torch.float32, device=dev)
+            if keys is not None and int(keys.shape[0]) > 0:
+                kf = keys.detach().float().reshape(-1, int(zf.shape[-1]))
+                zn = F.normalize(zf, dim=-1, eps=1e-6)
+                kn = torch.cat([zn, F.normalize(kf, dim=-1, eps=1e-6)], dim=0)
+                dots = torch.matmul(zn, kn.transpose(0, 1))
+                self_mask = torch.zeros_like(dots, dtype=torch.bool)
+                self_mask[:, :bsz] = torch.eye(bsz, dtype=torch.bool, device=dev)
+                dots = dots.masked_fill(self_mask, -2.0)
+                nn_idx = dots.argmax(dim=-1)
+                nn_dist = torch.sqrt((zn - kn[nn_idx]).pow(2).sum(dim=-1).clamp_min(0.0) + 1e-8)
+                return -torch.log(nn_dist + self.eps).mean()
+            if bsz < 2:
+                return torch.zeros((), dtype=torch.float32, device=dev)
+            zn = F.normalize(zf, dim=-1, eps=1e-6)
+            dots = torch.matmul(zn, zn.transpose(0, 1))
+            dots = dots.masked_fill(torch.eye(bsz, dtype=torch.bool, device=dev), -2.0)
+            nn_idx = dots.argmax(dim=-1)
+            nn_dist = torch.sqrt((zn - zn[nn_idx]).pow(2).sum(dim=-1).clamp_min(0.0) + 1e-8)
+            return -torch.log(nn_dist + self.eps).mean()
 
 
 class TobitCensoredLoss(nn.Module):

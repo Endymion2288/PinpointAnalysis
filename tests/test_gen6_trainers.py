@@ -27,7 +27,13 @@ from analysis.flavour.gen6.data_pipeline import (
     make_synthetic_gen6_batch,
 )
 from analysis.flavour.gen6.heads.ple_film_heads import CleanMoE54StHeads, ObservableFiLMTaskPLEHeads
-from analysis.flavour.gen6.losses_and_opt import PrimaryFlooredEMAFAMO, student_t_vtx_nll_positive
+from analysis.flavour.gen6.losses_and_opt import (
+    KoLeoLoss,
+    PrimaryFlooredEMAFAMO,
+    RegimeSIGRegLoss,
+    VICRegStdCovLoss,
+    student_t_vtx_nll_positive,
+)
 from analysis.flavour.gen6.models.unified_gen6 import PinpointGen6UnifiedNet
 
 
@@ -1216,6 +1222,421 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
             self.assertEqual(int((reg_ep1 == 2).sum()), 10)
             self.assertEqual(int((reg_ep1 == 3).sum()), 15)
             self.assertNotEqual(ep0, ep1, "RegimeObservableOversampler repeated identical shuffle across epochs!")
+
+    def test_stage343_sigreg_n_scale_vicreg_and_koleo_anti_collapse_losses(self) -> None:
+        """Stage 343: RegimeSIGRegLoss(scale_by_n=True), VICRegStdCovLoss, and KoLeoLoss contracts."""
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(34301)
+
+        # 1. RegimeSIGRegLoss scale_by_n=True multiplies EP by exact N
+        z = torch.randn((16, 32), dtype=torch.float32, device=dev, requires_grad=True)
+        sr_base = RegimeSIGRegLoss(n_directions=64, min_regime_batch=8, scale_by_n=False).to(dev)
+        sr_n = RegimeSIGRegLoss(n_directions=64, min_regime_batch=8, scale_by_n=True).to(dev)
+        torch.manual_seed(777)
+        l_base = sr_base(z, None)
+        torch.manual_seed(777)
+        l_n = sr_n(z, None)
+        self.assertAlmostEqual(float(l_n.detach().cpu()), 16.0 * float(l_base.detach().cpu()), places=4)
+        l_n.backward()
+        self.assertIsNotNone(z.grad)
+        assert z.grad is not None
+        self.assertTrue(torch.isfinite(z.grad).all().item())
+
+        # 2. VICRegStdCovLoss: safe for N<2, low on isotropic N(0,I), high on rank-1 radial spike
+        vic = VICRegStdCovLoss(gamma=1.0, eps=1e-4).to(dev)
+        lv0, lc0, lm0 = vic(torch.randn((1, 32), device=dev))
+        self.assertEqual((float(lv0), float(lc0), float(lm0)), (0.0, 0.0, 0.0))
+
+        # Rank-1 radial spike: z = alpha * v0 with huge std along v0 -> VICReg MUST catch dead dims & cov!
+        alpha = torch.randn((32, 1), device=dev) * 20.0
+        v0 = torch.zeros((1, 32), device=dev)
+        v0[0, 0] = 1.0
+        z_r1 = (alpha @ v0).detach().requires_grad_(True)
+        lv_r1, lc_r1, lm_r1 = vic(z_r1)
+        self.assertGreater(float(lv_r1.detach().cpu()), 0.90, "VICReg failed to penalize rank-1 dead dims!")
+        (lv_r1 + 0.04 * lc_r1 + 0.05 * lm_r1).backward()
+        self.assertTrue(torch.isfinite(z_r1.grad).all().item())
+
+        # Mask with < 2 active elements -> exact zero & finite
+        m1 = torch.zeros((8,), dtype=torch.bool, device=dev)
+        m1[0] = True
+        lv_m1, lc_m1, lm_m1 = vic(torch.randn((8, 16), device=dev), mask=m1)
+        self.assertEqual((float(lv_m1), float(lc_m1), float(lm_m1)), (0.0, 0.0, 0.0))
+
+        # 3. KoLeoLoss: safe for B<2, penalizes identical collapsed vectors strongly with finite grads
+        koleo = KoLeoLoss(eps=1e-4).to(dev)
+        self.assertEqual(float(koleo(torch.randn((1, 32), device=dev))), 0.0)
+        z_col = torch.ones((16, 32), dtype=torch.float32, device=dev, requires_grad=True)
+        l_col = koleo(z_col)
+        self.assertGreater(float(l_col.detach().cpu()), 7.0)
+        l_col.backward()
+        self.assertTrue(torch.isfinite(z_col.grad).all().item())
+        z_iso = torch.randn((16, 32), dtype=torch.float32, device=dev)
+        self.assertLess(float(koleo(z_iso).detach().cpu()), 1.0)
+
+    def test_stage343_phase0c_yaml_parity_ema_resume_and_poison_proof_ckpt(self) -> None:
+        """Stage 343: Phase-0C parses YAML optimizer/WSD, updates & persists EMA, resumes old ckpts, blocks NaN overwrite."""
+        dev_str = self._test_device_str()
+        dev = torch.device(dev_str)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            lab_dir = _write_tiny_r3_shard(tmp_p / "r00", n_events=8, is_pure_ssl=False, seed=343)
+            ssl_dir = _write_tiny_r3_shard(tmp_p / "r14", n_events=8, is_pure_ssl=True, seed=344)
+            cfg_path = _write_micro_yaml(tmp_p / "micro_p0c_v3.yaml")
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                .replace("weight_decay: 1.0e-4", "weight_decay: 1.0e-2")
+                .replace("grad_clip_norm: 5.0", "grad_clip_norm: 2.0"),
+                encoding="utf-8",
+            )
+            out_dir = tmp_p / "p0c_v3_out"
+            res = pretrain_phase0c.main(
+                [
+                    "--config", str(cfg_path),
+                    "--smoke-test-only",
+                    "--train-shards", str(lab_dir),
+                    "--ssl-shards", str(ssl_dir),
+                    "--out-dir", str(out_dir),
+                    "--device", dev_str,
+                    "--epochs", "1",
+                    "--batch-size", "4",
+                    "--ssl-per-batch", "2",
+                    "--log-every", "2",
+                    "--seed", "343",
+                ]
+            )
+            self.assertAlmostEqual(float(res["grad_clip_norm"]), 2.0, places=6)
+            self.assertAlmostEqual(float(res["adamw_lr"]), 1.0e-3, places=8)
+            self.assertAlmostEqual(float(res["adamw_weight_decay"]), 1.0e-2, places=8)
+            self.assertGreater(int(res["ema_updates"]), 0)
+            self.assertIn("erank", res["last_health"])
+            self.assertIn("moe_max", res["last_health"])
+
+            latest_p = out_dir / "latest.pt"
+            ckpt = torch.load(latest_p, map_location="cpu", weights_only=False)
+            self.assertIn("ema_model_state_dict", ckpt)
+            # Verify EMA weights differ slightly from online weights (updated via tau)
+            diffs = [
+                float((ckpt["model_state_dict"][k].float() - ckpt["ema_model_state_dict"][k].float()).abs().max())
+                for k in ckpt["model_state_dict"]
+                if ckpt["model_state_dict"][k].is_floating_point()
+            ]
+            self.assertGreater(max(diffs), 0.0, "EMA state did not track online updates cleanly!")
+
+            # Backward-compatible resume from legacy checkpoint lacking ema_model_state_dict
+            legacy_p = out_dir / "legacy.pt"
+            legacy_ckpt = dict(ckpt)
+            legacy_ckpt.pop("ema_model_state_dict", None)
+            torch.save(legacy_ckpt, legacy_p)
+            res_res = pretrain_phase0c.main(
+                [
+                    "--config", str(cfg_path),
+                    "--smoke-test-only",
+                    "--train-shards", str(lab_dir),
+                    "--ssl-shards", str(ssl_dir),
+                    "--out-dir", str(out_dir),
+                    "--resume", str(legacy_p),
+                    "--device", dev_str,
+                    "--epochs", "2",
+                    "--batch-size", "4",
+                    "--ssl-per-batch", "2",
+                    "--log-every", "100",
+                    "--seed", "343",
+                ]
+            )
+            self.assertEqual(res_res["start_epoch"], 1)
+            self.assertEqual(res_res["last_completed_epoch"], 1)
+
+            # Poison-proof checkpointing: NaN loss or NaN weight MUST NOT overwrite healthy latest.pt!
+            orig_bytes = latest_p.read_bytes()
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+            model = PinpointGen6UnifiedNet(cfg).to(dev)
+            wrapper = pretrain_phase0c.Phase0CPretrainWrapper(cfg).to(dev)
+            opt = pretrain_phase0c.HybridMuonAdamW(model.named_parameters(), use_muon=False)
+            sched = pretrain_phase0c.WSDScheduler(opt, total_steps=4)
+            scaler = torch.amp.GradScaler("cuda", enabled=False)
+            pretrain_phase0c._save_phase0c_checkpoint(
+                latest_p,
+                epoch=99,
+                step=999,
+                cfg=cfg,
+                model=model,
+                wrapper=wrapper,
+                opt=opt,
+                sched=sched,
+                scaler=scaler,
+                last_losses={"loss_total": float("nan")},
+            )
+            self.assertEqual(latest_p.read_bytes(), orig_bytes, "NaN loss corrupted latest.pt!")
+            with torch.no_grad():
+                next(model.parameters()).fill_(float("nan"))
+            pretrain_phase0c._save_phase0c_checkpoint(
+                latest_p,
+                epoch=99,
+                step=999,
+                cfg=cfg,
+                model=model,
+                wrapper=wrapper,
+                opt=opt,
+                sched=sched,
+                scaler=scaler,
+                last_losses={"loss_total": 1.0},
+            )
+            self.assertEqual(latest_p.read_bytes(), orig_bytes, "NaN model weights corrupted latest.pt!")
+
+            # Phase-1 poison-proof checkpoint guard
+            p1_latest = out_dir / "p1_latest.pt"
+            p1_latest.write_bytes(b"healthy_p1_sentinel")
+            p1_trainer = train_phase1_wsd.Phase1WSDTrainer(
+                model, cfg, total_steps=4, enable_late_sam=False, amp_dtype=torch.float32
+            )
+            train_phase1_wsd._save_phase1_checkpoint(
+                p1_latest,
+                step=10,
+                cfg=cfg,
+                model=model,
+                trainer=p1_trainer,
+                last_metrics={"total_loss": 1.0},
+                stage="phase1a_stable",
+                epoch=0,
+            )
+            self.assertEqual(p1_latest.read_bytes(), b"healthy_p1_sentinel", "NaN weights corrupted Phase-1 latest.pt!")
+
+    def test_stage343_fp16_scaler_cap_and_nonfinite_skip(self) -> None:
+        """Stage 343: FP16 GradScaler caps scale <= 8192.0 and skips opt/EMA step on non-finite total_norm."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for FP16 GradScaler verification")
+        dev = torch.device("cuda:0")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = _write_micro_yaml(Path(tmp) / "micro_fp16.yaml")
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+            model = PinpointGen6UnifiedNet(cfg).to(dev)
+            trainer = train_phase1_wsd.Phase1WSDTrainer(
+                model, cfg, total_steps=10, enable_late_sam=False, amp_dtype=torch.float16
+            )
+            self.assertTrue(trainer.scaler.is_enabled())
+            trainer.scaler = torch.amp.GradScaler("cuda", init_scale=16384.0, growth_interval=1, enabled=True)
+            obs_b = make_synthetic_gen6_batch(
+                batch_size=4, clusters_per_event=16, bars_per_event=16, device=dev, seed=3439, scatter_cal_grid=True
+            )
+            y4_s = torch.arange(4, dtype=torch.int64, device=dev) % 4
+            meta_b = {
+                "is_labeled_mc": torch.ones((4,), dtype=torch.bool, device=dev),
+                "label_4": y4_s,
+                "label_7": torch.where(y4_s == 2, torch.full_like(y4_s, 3), torch.where(y4_s == 3, torch.full_like(y4_s, 6), y4_s)),
+                "bg_proc_id": torch.where(y4_s == 3, torch.full_like(y4_s, 4), y4_s.clamp(0, 3)),
+                "charm_flag": (y4_s == 1).long(),
+                "has_true_sv": (y4_s == 2).bool(),
+                "tau_decay_L3d_mm": torch.where(y4_s == 2, torch.full((4,), 4.5, device=dev), torch.zeros((4,), device=dev)),
+                "vertex_xyz_mm": obs_b["v_anchor_mm"].float() + 0.5,
+                "true_p_vis_gev": torch.tensor([[1.0, -0.5, 80.0]], device=dev).expand(4, 3),
+                "init_e_gev": torch.full((4,), 150.0, device=dev),
+                "sig44_label": torch.arange(4, dtype=torch.int64, device=dev) % 44,
+                "rn_log_u7": torch.zeros((4, 7), dtype=torch.float32, device=dev),
+            }
+            step_out = trainer.train_step(obs_b, meta_b, amp_dtype=torch.float16)
+            self.assertTrue(torch.isfinite(step_out["total_loss"]).item())
+            self.assertLessEqual(float(trainer.scaler.get_scale()), 8192.0)
+
+            # Force non-finite clip_grad_norm_ -> weights must stay unchanged & finite, scale halves!
+            w_before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            trainer.scaler.update(4096.0)
+            with mock.patch("torch.nn.utils.clip_grad_norm_", return_value=torch.tensor(float("inf"), device=dev)):
+                trainer.train_step(obs_b, meta_b, amp_dtype=torch.float16)
+            self.assertLessEqual(float(trainer.scaler.get_scale()), 2048.0)
+            for k, v in model.state_dict().items():
+                self.assertTrue(torch.equal(v, w_before[k]), f"Non-finite skip modified parameter {k}!")
+
+    def test_stage343_zero_param_invariance_and_bf16_fp32_bit_exact_noop(self) -> None:
+        """Stage 343: 0 params/buffers changed in PinpointGen6UnifiedNet & FP16 guards are bit-exact no-op on FP32/BF16."""
+        dev = torch.device(self._test_device_str())
+        for rel_cfg in (
+            "roadmap/gen6/configs/pilot_a_superjepa.yaml",
+            "roadmap/gen6/configs/pilot_p0c_edmamba_pixjepa.yaml",
+            "roadmap/gen6/configs/pilot_d1_ple_famo_muon.yaml",
+        ):
+            cfg, _ = load_gen6_yaml_bundle(rel_cfg)
+            m = PinpointGen6UnifiedNet(cfg).to(dev)
+            sd_keys = set(m.state_dict().keys())
+            # Zero wrapper/EMA/predictor keys leaked into PinpointGen6UnifiedNet!
+            for forbidden in ("jepa_predictor", "cal_jepa", "si_jepa", "ema_model", "vicreg", "koleo", "ring"):
+                self.assertFalse(any(forbidden in k for k in sd_keys), f"Unexpected trunk key matching {forbidden}")
+            self.assertEqual(len(cfg.config_sha256()), 64)
+
+        # 1. Exact bit-for-bit full-model FP32 forward+backward invariance on CPU (100% deterministic, zero atomicAdd jitter)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = _write_micro_yaml(Path(tmp) / "micro_inv.yaml")
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+            obs_cpu = make_synthetic_gen6_batch(
+                batch_size=2, clusters_per_event=12, bars_per_event=16, device="cpu", seed=3437, scatter_cal_grid=True
+            )
+            torch.manual_seed(3437)
+            m_cur = PinpointGen6UnifiedNet(cfg).eval()
+            m_ref = PinpointGen6UnifiedNet(cfg).eval()
+            m_ref.load_state_dict(m_cur.state_dict())
+
+            out_cur = m_cur(obs_cpu)
+            (out_cur["logits7"].pow(2).mean() + out_cur["z_event_trunk"].float().pow(2).mean()).backward()
+            with mock.patch("analysis.flavour.gen6.heads.ple_film_heads._is_fp16_active", return_value=False), mock.patch(
+                "analysis.flavour.gen6.fusion.mcs_hgpf_uot._is_fp16_active", return_value=False
+            ):
+                out_ref = m_ref(obs_cpu)
+                (out_ref["logits7"].pow(2).mean() + out_ref["z_event_trunk"].float().pow(2).mean()).backward()
+
+            self.assertIn("moe_weights", out_cur)
+            self.assertTrue(out_cur["moe_weights"].requires_grad)
+            for k in ("logits7", "z_event_trunk", "st_h", "v_pv_mm"):
+                diff = float((out_cur[k].float() - out_ref[k].float()).abs().max())
+                self.assertEqual(diff, 0.0, f"CPU FP32 key={k} non-zero diff={diff}")
+            for (n1, p1), (n2, p2) in zip(m_cur.named_parameters(), m_ref.named_parameters()):
+                self.assertEqual(n1, n2)
+                if p1.grad is not None or p2.grad is not None:
+                    assert p1.grad is not None and p2.grad is not None
+                    gdiff = float((p1.grad - p2.grad).abs().max())
+                    self.assertEqual(gdiff, 0.0, f"CPU FP32 grad {n1} non-zero diff={gdiff}")
+
+        # 2. Verify _is_fp16_active trigger & bit-exact CUDA FP32/BF16 head+SwiGLU no-op (max_abs_diff == 0.0)
+        from analysis.flavour.gen6.fusion.mcs_hgpf_uot import SwiGLUFFN, _is_fp16_active
+
+        x_probe = torch.randn((4, 64), dtype=torch.float32, device=dev)
+        self.assertFalse(_is_fp16_active(x_probe))
+        if dev.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                self.assertTrue(_is_fp16_active(x_probe))
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                self.assertFalse(_is_fp16_active(x_probe))
+
+        dtypes_to_check = [torch.float32]
+        if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+            dtypes_to_check.append(torch.bfloat16)
+        for dt in dtypes_to_check:
+            use_amp = (dt == torch.bfloat16) and (dev.type == "cuda")
+            torch.manual_seed(3438)
+            h_cur = CleanMoE54StHeads(128, 128, d_cal=64, dropout=0.0).to(dev).eval()
+            h_ref = CleanMoE54StHeads(128, 128, d_cal=64, dropout=0.0).to(dev).eval()
+            h_ref.load_state_dict(h_cur.state_dict())
+            ef = torch.randn((4, 128), device=dev)
+            sh = torch.randn((4, 54, 64), device=dev)
+            orr = torch.zeros((4, 8), device=dev)
+            orr[:, 0] = 1.0
+            va = torch.zeros((4, 3), device=dev)
+            hsi = torch.ones((4,), dtype=torch.bool, device=dev)
+            fm = torch.randn((4, 8), device=dev)
+
+            with torch.amp.autocast(device_type=dev.type, dtype=dt, enabled=use_amp):
+                o1 = h_cur(ef, sh, orr, va, hsi, fm)
+            (o1["logits7"].pow(2).mean() + o1["z_event_trunk"].float().pow(2).mean()).backward()
+            with mock.patch("analysis.flavour.gen6.heads.ple_film_heads._is_fp16_active", return_value=False), mock.patch(
+                "analysis.flavour.gen6.fusion.mcs_hgpf_uot._is_fp16_active", return_value=False
+            ):
+                with torch.amp.autocast(device_type=dev.type, dtype=dt, enabled=use_amp):
+                    o2 = h_ref(ef, sh, orr, va, hsi, fm)
+                (o2["logits7"].pow(2).mean() + o2["z_event_trunk"].float().pow(2).mean()).backward()
+
+            for k in ("logits7", "z_event_trunk", "v_pv_mm"):
+                self.assertEqual(float((o1[k].float() - o2[k].float()).abs().max().cpu()), 0.0)
+            for (n1, p1), (n2, p2) in zip(h_cur.named_parameters(), h_ref.named_parameters()):
+                if p1.grad is not None or p2.grad is not None:
+                    assert p1.grad is not None and p2.grad is not None
+                    self.assertEqual(float((p1.grad - p2.grad).abs().max().cpu()), 0.0, f"{dt} grad {n1}")
+            # Also verify SwiGLUFFN directly
+            sw = SwiGLUFFN(64, dropout=0.0).to(dev).eval()
+            with torch.amp.autocast(device_type=dev.type, dtype=dt, enabled=use_amp):
+                y1 = sw(x_probe)
+            with mock.patch("analysis.flavour.gen6.fusion.mcs_hgpf_uot._is_fp16_active", return_value=False):
+                with torch.amp.autocast(device_type=dev.type, dtype=dt, enabled=use_amp):
+                    y2 = sw(x_probe)
+            self.assertEqual(float((y1.float() - y2.float()).abs().max().cpu()), 0.0)
+
+    def test_stage343_audit_telemetry_nan_guard_ple_lb_koleo_empty_and_p1_resume_cap(self) -> None:
+        """Stage 343 audit fixes: NaN-safe telemetry, PLE [0.2,0.2,0.2,0.4] LB target, KoLeo B=0 w/ keys, Phase-1 resume cap."""
+        dev = torch.device(self._test_device_str())
+
+        # 1. MAJOR-1: Phase0CHealthTelemetry filters NaN rows cleanly before svdvals (zero crash, finite return)
+        tel = pretrain_phase0c.Phase0CHealthTelemetry(d_fuse=32, device=dev, capacity=16)
+        z_good = torch.randn((8, 32), dtype=torch.float32, device=dev)
+        z_bad = torch.full((2, 32), float("nan"), dtype=torch.float32, device=dev)
+        tel.update(z_good)
+        tel.update(z_bad)
+        metrics = tel.compute_metrics()
+        for k in ("erank", "pr", "cos_sim", "max_act", "moe_max"):
+            self.assertTrue(np.isfinite(float(metrics[k])), f"Telemetry metric {k} non-finite after NaN row: {metrics}")
+        self.assertGreater(float(metrics["erank"]), 1.0)
+        # All-NaN ring -> safe zero fallback without crash
+        tel_nan = pretrain_phase0c.Phase0CHealthTelemetry(d_fuse=16, device=dev, capacity=4)
+        tel_nan.update(torch.full((4, 16), float("nan"), dtype=torch.float32, device=dev))
+        m_nan = tel_nan.compute_metrics()
+        self.assertEqual(float(m_nan["erank"]), 0.0)
+        self.assertEqual(float(m_nan["max_act"]), 0.0)
+
+        # 2. MAJOR-2: observable_film_ple LB target is exact [0.2, 0.2, 0.2, 0.4] (zero regime distortion)
+        o_skew = torch.zeros((16, 8), dtype=torch.float32, device=dev)
+        o_skew[:, 2] = 1.0  # 100% ScintOnly batch
+        w_ple_opt = torch.tensor([[0.2, 0.2, 0.2, 0.4]], dtype=torch.float32, device=dev).expand(16, 4)
+        w_regime_skew = torch.tensor([[0.05, 0.05, 0.70, 0.20]], dtype=torch.float32, device=dev).expand(16, 4)
+        l_ple_opt = pretrain_phase0c.Phase0CPretrainWrapper._moe_load_balance_loss(
+            w_ple_opt, o_skew, mtl_head_mode="observable_film_ple"
+        )
+        l_ple_skew = pretrain_phase0c.Phase0CPretrainWrapper._moe_load_balance_loss(
+            w_regime_skew, o_skew, mtl_head_mode="observable_film_ple"
+        )
+        self.assertLess(float(l_ple_opt.cpu()), 1e-5, f"PLE LB not zero at [0.2,0.2,0.2,0.4]: {l_ple_opt}")
+        self.assertGreater(float(l_ple_skew.cpu()), 0.30, f"PLE LB failed to penalize regime skew: {l_ple_skew}")
+        # CleanMoE54St still prefers regime-aligned distribution over mismatched uniform
+        l_moe_skew = pretrain_phase0c.Phase0CPretrainWrapper._moe_load_balance_loss(
+            w_regime_skew, o_skew, mtl_head_mode="clean_moe_54st"
+        )
+        self.assertTrue(torch.isfinite(l_moe_skew).item())
+
+        # 3. Minor-5: KoLeoLoss with B=0 and non-empty keys returns exact 0.0
+        koleo = KoLeoLoss(eps=1e-4).to(dev)
+        l_empty = koleo(torch.empty((0, 32), dtype=torch.float32, device=dev), keys=torch.randn((8, 32), device=dev))
+        self.assertEqual(float(l_empty.cpu()), 0.0)
+
+        # 4. Minor-1: Phase-1 FP16 resume caps loaded GradScaler scale at 8192.0
+        if dev.type == "cuda":
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                shard_dir = _write_tiny_r3_shard(tmp_p / "r00_cap", n_events=8, is_pure_ssl=False, seed=3431)
+                cfg_path = _write_micro_yaml(tmp_p / "micro_cap.yaml")
+                out_dir = tmp_p / "p1_cap_out"
+                train_phase1_wsd.main(
+                    [
+                        "--config", str(cfg_path),
+                        "--smoke-test-only",
+                        "--train-shards", str(shard_dir),
+                        "--out-dir", str(out_dir),
+                        "--device", "cuda:0",
+                        "--batch-size", "4",
+                        "--epochs-stable", "1",
+                        "--epochs-cooldown", "0",
+                        "--log-every", "100",
+                        "--seed", "3431",
+                    ]
+                )
+                latest_p = out_dir / "latest.pt"
+                ck = torch.load(latest_p, map_location="cpu", weights_only=False)
+                if "scaler_state_dict" in ck:
+                    ck["scaler_state_dict"]["scale"] = 65536.0
+                    torch.save(ck, latest_p)
+                    res2 = train_phase1_wsd.main(
+                        [
+                            "--config", str(cfg_path),
+                            "--smoke-test-only",
+                            "--train-shards", str(shard_dir),
+                            "--out-dir", str(out_dir),
+                            "--resume", str(latest_p),
+                            "--device", "cuda:0",
+                            "--batch-size", "4",
+                            "--epochs-stable", "1",
+                            "--epochs-cooldown", "1",
+                            "--log-every", "100",
+                            "--seed", "3431",
+                        ]
+                    )
+                    self.assertEqual(res2["start_epoch"], 1)
+                    ck2 = torch.load(latest_p, map_location="cpu", weights_only=False)
+                    self.assertLessEqual(float(ck2["scaler_state_dict"]["scale"]), 8192.0)
 
 
 if __name__ == "__main__":

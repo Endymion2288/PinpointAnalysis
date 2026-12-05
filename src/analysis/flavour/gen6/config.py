@@ -513,6 +513,10 @@ def select_gen6_amp_dtype(device: torch.device) -> torch.dtype | None:
         return None
     if getattr(torch.version, "hip", None) is not None:
         return torch.float16
-    if torch.cuda.is_bf16_supported(including_emulation=False):
+    try:
+        bf16_ok = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        bf16_ok = torch.cuda.get_device_capability(device)[0] >= 8
+    if bf16_ok:
         return torch.bfloat16
     return torch.float16

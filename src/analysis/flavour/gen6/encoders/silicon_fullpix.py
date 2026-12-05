@@ -62,6 +62,7 @@ from analysis.flavour.gen5.geometry_p0 import (
     load_exact_slab_stack_105,
 )
 from analysis.flavour.gen6.encoders.spectrometer import _RMSNorm
+from analysis.flavour.gen6.fusion.mcs_hgpf_uot import _is_fp16_active
 
 # Exact Pinpoint_G4 pixel sensor lower edges (DetectorConstruction.cc:949,957)
 PIXEL_X_MIN_MM: float = -133.0
@@ -1089,7 +1090,12 @@ class _PAFlatFormerBlock(nn.Module):
         attn_out = attn_out.transpose(1, 2).reshape(n_tot, self.d_model)[:n_sub]
 
         xs = xs + self.proj(attn_out)
-        xs = xs + self.ffn(self.norm2(xs))
+        if _is_fp16_active(xs) and self.norm2.weight.dtype == torch.float32:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                ffn_out = self.ffn(self.norm2(xs).float())
+                xs = xs + (ffn_out.to(torch.float16) if xs.dtype == torch.float16 else ffn_out)
+        else:
+            xs = xs + self.ffn(self.norm2(xs))
         out = xs[inv]
         if cm is not None:
             out = out * cm.to(out.dtype).unsqueeze(-1)

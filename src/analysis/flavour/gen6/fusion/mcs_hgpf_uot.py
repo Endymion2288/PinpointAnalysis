@@ -46,6 +46,27 @@ class RMSNorm(nn.Module):
         return (x_f * rms).to(orig_dtype) * self.weight
 
 
+_HAS_AUTOCAST_DEVICE_API: bool = hasattr(torch, "get_autocast_dtype")
+
+
+def _is_fp16_active(x: torch.Tensor) -> bool:
+    """Return True strictly when tensor or active autocast context uses FP16 (BF16/FP32 no-op).
+
+    Supports both PyTorch >= 2.4 (`is_autocast_enabled(dev_type)` / `get_autocast_dtype(dev_type)`)
+    and PyTorch <= 2.3.1 ROCm (`is_autocast_enabled()` / `get_autocast_gpu_dtype()`).
+    """
+    if x.dtype == torch.float16:
+        return True
+    dev_type = x.device.type
+    if _HAS_AUTOCAST_DEVICE_API:
+        return torch.is_autocast_enabled(dev_type) and (torch.get_autocast_dtype(dev_type) == torch.float16)
+    if dev_type == "cuda":
+        return torch.is_autocast_enabled() and (torch.get_autocast_gpu_dtype() == torch.float16)
+    if dev_type == "cpu":
+        return torch.is_autocast_cpu_enabled() and (torch.get_autocast_cpu_dtype() == torch.float16)
+    return False
+
+
 class SwiGLUFFN(nn.Module):
     """Compact SwiGLU feed-forward block."""
 
@@ -58,6 +79,11 @@ class SwiGLUFFN(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_fp16_active(x) and self.w12.weight.dtype == torch.float32:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                a, b = self.w12(x.float()).chunk(2, dim=-1)
+                out = self.w3(self.drop(F.silu(a) * b))
+                return out.to(torch.float16) if x.dtype == torch.float16 else out
         a, b = self.w12(x).chunk(2, dim=-1)
         return self.w3(self.drop(F.silu(a) * b))
 
