@@ -26,6 +26,132 @@ import torch.nn.functional as F
 
 from analysis.flavour.gen6.fusion.mcs_hgpf_uot import RMSNorm
 
+# Active detector nuisance indices in DifferentiablePinpointDigitizer:
+# [0: birks, 1: eh, 2: escale, 4: dark, 5: sct] (skips no-op idx 3 nu_tts under eval_canonical=True!)
+ACTIVE_DET_NUIS_INDICES: tuple[int, ...] = (0, 1, 2, 4, 5)
+PHYS_AUX_DIM: int = 32
+Z_KIN_DIM: int = 128
+
+
+def build_active_det_nuis_shifts(device: torch.device | str | None = None) -> torch.Tensor:
+    """Return `(5, 6)` unit shift matrix for the 5 active detector nuisances `[birks, eh, escale, dark, sct]`."""
+    shifts = torch.zeros((len(ACTIVE_DET_NUIS_INDICES), 6), dtype=torch.float32)
+    for row_i, col_i in enumerate(ACTIVE_DET_NUIS_INDICES):
+        shifts[row_i, col_i] = 1.0
+    if device is not None:
+        shifts = shifts.to(device)
+    return shifts
+
+
+def _extract_trunk_repr(stage1_out: Mapping[str, torch.Tensor], d_trunk: int) -> torch.Tensor:
+    for key in ("z_event_trunk", "h_cls", "z_joint_shared", "z_iso"):
+        if key in stage1_out:
+            t = stage1_out[key]
+            if t.shape[-1] == d_trunk:
+                return t
+    # Fallback: first tensor with matching last dim
+    for v in stage1_out.values():
+        if isinstance(v, torch.Tensor) and v.ndim in (2, 3) and v.shape[-1] == d_trunk:
+            return v
+    raise KeyError(f"Could not locate trunk representation of width {d_trunk} in Stage-1 output.")
+
+
+def extract_tail_features(
+    stage1_out: Mapping[str, torch.Tensor],
+    obs_batch: Mapping[str, Any] | None = None,
+    feature_mode: str = "trunk_only",
+    *,
+    d_trunk: int = 256,
+) -> torch.Tensor:
+    """Extract tail adaptation features strictly from existing frozen `PinpointGen6UnifiedNet` outputs.
+
+    Modes:
+      - `"trunk_only"` (legacy default): `(B, d_trunk)` from `z_event_trunk`.
+      - `"rich_pre_moe"` (Stage 344 Phase-2 v2): `(B, 2*d_trunk + 160)` (`D_rich = 672` for `d_trunk=256`):
+        `[z_event_trunk(d_trunk), z_iso(d_trunk), z_kin(128), phys_aux(32)]` where `phys_aux(32)` is
+        `[charm_logit(1), sv_logit(1), kink_pred(4), energy_pred(2), si_micro_target_5d(5),
+          cal_distilled_micro_feat(5), fastmtt_v2_feat(8), nomad_cos_philH(1), sv_pv_flight_5d(5)]`.
+        STRICTLY ZERO `s_tau` / `logits7` / `proc5_logits` / `probs4` shortcut!
+    """
+    del obs_batch
+    z_trunk = _extract_trunk_repr(stage1_out, d_trunk)
+    if feature_mode == "trunk_only":
+        return z_trunk
+    if feature_mode != "rich_pre_moe":
+        raise ValueError(f"Unknown feature_mode={feature_mode!r}; expected 'trunk_only' or 'rich_pre_moe'.")
+
+    dev = z_trunk.device
+    bsz = int(z_trunk.shape[0])
+
+    def _get_2d(key: str, width: int) -> torch.Tensor:
+        t = stage1_out.get(key)
+        if not isinstance(t, torch.Tensor):
+            return torch.zeros((bsz, width), dtype=torch.float32, device=dev)
+        tf = t.float()
+        if tf.ndim == 1:
+            tf = tf.unsqueeze(-1)
+        elif tf.ndim > 2:
+            tf = tf.reshape(bsz, -1)
+        if tf.shape[-1] == width:
+            return tf
+        if tf.shape[-1] > width:
+            return tf[:, :width]
+        pad = torch.zeros((bsz, width - int(tf.shape[-1])), dtype=torch.float32, device=dev)
+        return torch.cat([tf, pad], dim=-1)
+
+    z_trunk_f = z_trunk.float() if z_trunk.ndim == 2 else z_trunk.float().mean(dim=1)
+    z_iso = _get_2d("z_iso", d_trunk)
+    z_kin = _get_2d("z_kin", Z_KIN_DIM)
+
+    charm_logit = _get_2d("charm_logit", 1)
+    sv_logit = _get_2d("sv_logit", 1)
+    kink_pred = _get_2d("kink_pred", 4)
+    energy_pred = _get_2d("energy_pred", 2)
+    si_micro = _get_2d("si_micro_target_5d", 5)
+    cal_micro = _get_2d("cal_distilled_micro_feat", 5)
+    fastmtt = _get_2d("fastmtt_v2_feat", 8)
+    nomad_cos = _get_2d("nomad_cos_philH", 1)
+
+    # Translation-invariant 5D SV-PV flight vector
+    if "v_sv_mm" in stage1_out and "v_pv_mm" in stage1_out:
+        d_sv = stage1_out["v_sv_mm"].float() - stage1_out["v_pv_mm"].float()  # (B, 3)
+        dist = torch.linalg.norm(d_sv, dim=-1).clamp(0.0, 1e4)
+        if "scale_pv_mm" in stage1_out:
+            s_pv = stage1_out["scale_pv_mm"].float().clamp(1e-3, 1e3)
+        else:
+            s_pv = torch.ones((bsz, 3), dtype=torch.float32, device=dev)
+        flight_sig = torch.linalg.norm(d_sv / s_pv, dim=-1).clamp(0.0, 1e4)
+        s_xy = 0.5 * (s_pv[:, 0] + s_pv[:, 1])
+        sv_pv_flight_5d = torch.stack(
+            [
+                torch.log1p(dist),
+                torch.log1p(flight_sig),
+                d_sv[:, 2] / dist.clamp_min(0.1),
+                torch.log(s_xy.clamp_min(1e-3)),
+                torch.log(s_pv[:, 2].clamp_min(1e-3)),
+            ],
+            dim=-1,
+        )
+    else:
+        sv_pv_flight_5d = torch.zeros((bsz, 5), dtype=torch.float32, device=dev)
+
+    phys_aux = torch.cat(
+        [
+            charm_logit,
+            sv_logit,
+            kink_pred,
+            energy_pred,
+            si_micro,
+            cal_micro,
+            fastmtt,
+            nomad_cos,
+            sv_pv_flight_5d,
+        ],
+        dim=-1,
+    )
+    phys_aux = torch.where(torch.isfinite(phys_aux), phys_aux, torch.zeros_like(phys_aux)).clamp(-20.0, 20.0)
+    return torch.cat([z_trunk_f, z_iso, z_kin, phys_aux], dim=-1)
+
 
 def _exact_largest_sv_small_rank(mat: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """Compute exact largest singular value ||M||_2 via tiny (r x r) symmetric Gram matrix in FP32.
@@ -180,14 +306,24 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         d_trunk: int | None = None,
         n_regimes: int = 4,
         delta_clip: float = 5.0,
+        feature_mode: str = "trunk_only",
+        use_s_base: bool | None = None,
+        spectral_cap_head: bool | None = None,
     ) -> None:
         super().__init__()
+        if feature_mode not in ("trunk_only", "rich_pre_moe"):
+            raise ValueError(f"Unsupported feature_mode={feature_mode!r}; expected 'trunk_only' or 'rich_pre_moe'.")
         self.frozen_stage1_model = frozen_stage1_model
         self.rank = int(rank)
         self.max_spectral_norm = float(max_spectral_norm)
         self.n_top_blocks = int(n_top_blocks)
         self.n_regimes = int(n_regimes)
         self.delta_clip = float(delta_clip)
+        self.feature_mode = str(feature_mode)
+        self.use_s_base = (self.feature_mode == "trunk_only") if use_s_base is None else bool(use_s_base)
+        self.spectral_cap_head = (
+            (self.feature_mode == "rich_pre_moe") if spectral_cap_head is None else bool(spectral_cap_head)
+        )
 
         # Strictly freeze ALL Stage-1 W0 weights
         for p in self.frozen_stage1_model.parameters():
@@ -199,6 +335,19 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             cfg = getattr(frozen_stage1_model, "cfg", getattr(frozen_stage1_model, "config", None))
             d_trunk = int(getattr(cfg, "d_fuse", 384))
         self.d_trunk = int(d_trunk)
+
+        if self.feature_mode == "rich_pre_moe":
+            self.d_aux = self.d_trunk + Z_KIN_DIM + PHYS_AUX_DIM
+            self.d_feat_total = self.d_trunk + self.d_aux
+            self.aux_norm: RMSNorm | None = RMSNorm(self.d_aux)
+            self.aux_proj: nn.Module | None = nn.utils.parametrizations.spectral_norm(
+                nn.Linear(self.d_aux, self.d_trunk)
+            )
+        else:
+            self.d_aux = 0
+            self.d_feat_total = self.d_trunk
+            self.aux_norm = None
+            self.aux_proj = None
 
         self.top_tail_blocks = nn.ModuleList(
             [
@@ -212,14 +361,32 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             ]
         )
         self.tail_norm = RMSNorm(self.d_trunk)
+        head_in_dim = self.d_trunk + self.n_regimes + (1 if self.use_s_base else 0)
+        lin0: nn.Module = nn.Linear(head_in_dim, self.d_trunk // 2)
+        if self.spectral_cap_head:
+            lin0 = nn.utils.parametrizations.spectral_norm(lin0)
         self.tail_delta_head = nn.Sequential(
-            nn.Linear(self.d_trunk + self.n_regimes + 1, self.d_trunk // 2),
+            lin0,
             nn.SiLU(),
             nn.Linear(self.d_trunk // 2, 1),
         )
         # Zero-init final projection so delta_phi == 0 and s_np == s_tau at step 0!
         nn.init.zeros_(self.tail_delta_head[-1].weight)
         nn.init.zeros_(self.tail_delta_head[-1].bias)
+
+    def wrapper_metadata(self) -> dict[str, Any]:
+        """Return architecture metadata persisted in Phase-2 checkpoints for exact reload."""
+        return {
+            "rank": self.rank,
+            "max_spectral_norm": self.max_spectral_norm,
+            "n_top_blocks": self.n_top_blocks,
+            "d_trunk": self.d_trunk,
+            "n_regimes": self.n_regimes,
+            "delta_clip": self.delta_clip,
+            "feature_mode": self.feature_mode,
+            "use_s_base": self.use_s_base,
+            "spectral_cap_head": self.spectral_cap_head,
+        }
 
     def train(self, mode: bool = True) -> SpectralTailHydraLoRAWrapper:
         """Keep frozen Stage-1 trunk permanently in eval() mode (zero BN/Dropout drift)."""
@@ -240,10 +407,18 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         s_tau_frozen: torch.Tensor,
         regime_obs_id: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run ONLY the top-4 HydraLoRA blocks + residual tail head."""
+        """Run ONLY the pre-MoE aux projection (when rich_pre_moe) + top-4 HydraLoRA blocks + residual tail head."""
         dev = h_l0.device
         reg_w = self._regime_simplex(regime_obs_id.to(dev))
-        h = h_l0.float()
+        hf = h_l0.float()
+        if self.feature_mode == "rich_pre_moe":
+            assert self.aux_norm is not None and self.aux_proj is not None
+            z_trunk = hf[..., : self.d_trunk]
+            aux_raw = hf[..., self.d_trunk :]
+            h = z_trunk + self.aux_proj(self.aux_norm(aux_raw))
+        else:
+            h = hf
+
         for blk in self.top_tail_blocks:
             h = blk(h, reg_w)
 
@@ -254,7 +429,10 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             s_base = s_tau_frozen.detach().float()
-            head_in = torch.cat([h_pool.float(), reg_w, s_base.unsqueeze(-1)], dim=-1)
+            if self.use_s_base:
+                head_in = torch.cat([h_pool.float(), reg_w, s_base.unsqueeze(-1)], dim=-1)
+            else:
+                head_in = torch.cat([h_pool.float(), reg_w], dim=-1)
             raw_delta = self.tail_delta_head(head_in).squeeze(-1)
             delta_phi = self.delta_clip * torch.tanh(raw_delta / self.delta_clip)
             s_np = s_base + delta_phi
@@ -262,16 +440,19 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
 
     @staticmethod
     def _extract_trunk_repr(stage1_out: Mapping[str, torch.Tensor], d_trunk: int) -> torch.Tensor:
-        for key in ("z_event_trunk", "h_cls", "z_joint_shared", "z_iso"):
-            if key in stage1_out:
-                t = stage1_out[key]
-                if t.shape[-1] == d_trunk:
-                    return t
-        # Fallback: first tensor with matching last dim
-        for v in stage1_out.values():
-            if isinstance(v, torch.Tensor) and v.ndim in (2, 3) and v.shape[-1] == d_trunk:
-                return v
-        raise KeyError(f"Could not locate trunk representation of width {d_trunk} in Stage-1 output.")
+        return _extract_trunk_repr(stage1_out, d_trunk)
+
+    def _extract_features(
+        self,
+        stage1_out: Mapping[str, torch.Tensor],
+        obs_batch: Mapping[str, Any] | None = None,
+    ) -> torch.Tensor:
+        return extract_tail_features(
+            stage1_out,
+            obs_batch=obs_batch,
+            feature_mode=self.feature_mode,
+            d_trunk=self.d_trunk,
+        )
 
     def forward(self, batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """End-to-end inference/forward path with strict 0.0000 main-head drift guarantee."""
@@ -282,7 +463,7 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                 k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in main_out.items()
             }
 
-        h_l0 = self._extract_trunk_repr(out, self.d_trunk).detach()
+        h_l0 = self._extract_features(out, batch).detach()
         s_tau_frozen = out["s_tau"].detach()
         dev = s_tau_frozen.device
         if "regime_obs_id" in batch:
@@ -307,27 +488,34 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         cache_dtype: torch.dtype = torch.float16,
         n_total_hint: int | None = None,
         log_every: int = 0,
+        nuis_storage: str = "pm",
+        use_raw_nominal: bool | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Run frozen lower 80% Stage-1 model ONCE before Phase-2 to cache nominal & +-nu_k H^(L0).
+        """Run frozen lower 80% Stage-1 model ONCE before Phase-2 to cache nominal & nuisance features.
 
         Args:
             batches: Iterable of observable batches.
-            digitizer: Optional Layer-0 `DifferentiablePinpointDigitizer` for +-1sigma nuisance shifts.
-            nu_det_shifts: Optional `(P_det, 6)` nuisance shift vectors (each row applied as +shift and -shift).
+            digitizer: Optional Layer-0 `DifferentiablePinpointDigitizer` for detector nuisance shifts.
+            nu_det_shifts: Optional `(P_det, 6)` nuisance shift vectors.
             device: Target device for running frozen forward pass.
-            amp_dtype: Optional autocast dtype (e.g., `torch.bfloat16` or `torch.float16`) for frozen Stage-1 passes.
-            cache_dtype: CPU storage dtype for `h_l0_nominal` and `h_l0_nuis_pm` (default `torch.float16`, 2x smaller).
-            n_total_hint: Optional total event count to preallocate CPU output buffers and eliminate 2x `torch.cat` RAM spike.
+            amp_dtype: Optional autocast dtype (`bfloat16`/`float16`) for frozen Stage-1 passes.
+            cache_dtype: CPU storage dtype for cached features (default `torch.float16`).
+            n_total_hint: Optional total event count to preallocate CPU output buffers.
             log_every: Print periodic `[Phase2/cache]` progress every N batches when `> 0`.
-
-        Returns:
-            Dictionary with CPU tensors:
-              - `h_l0_nominal`: (N_tot, ..., d_trunk) `cache_dtype`
-              - `s_tau_frozen`: (N_tot,) float32
-              - `regime_obs_id`: (N_tot,) int64
-              - `h_l0_nuis_pm`: (N_tot, P_det, 2, ..., d_trunk) `cache_dtype` (if `nu_det_shifts` provided)
-              - `s_tau_nuis_pm`: (N_tot, P_det, 2) float32 (if `nu_det_shifts` provided)
+            nuis_storage:
+              - `"pm"` (legacy default): stores paired `(N, P_det, 2, D)` `h_l0_nuis_pm` and
+                `(N, P_det, 2)` `s_tau_nuis_pm` from `dig(+e_k)` & `dig(-e_k)`.
+              - `"delta"` (Phase-2 v2): computes nominal directly on raw `batch` (`0.0000` mismatch with
+                Stage-1 & eval!) and differential tangents `dh_k = h(dig(+e_k)) - h(dig(0))`,
+                `ds_k = s(dig(+e_k)) - s(dig(0))` (7 passes for active-5 vs 13 passes!) stored as
+                `(N, P_det, D)` `h_l0_nuis_delta` and `(N, P_det)` `s_tau_nuis_delta`.
+            use_raw_nominal: Override whether nominal pass uses raw `batch` (defaults to `True` when
+                `nuis_storage == "delta"`, `False` when `nuis_storage == "pm"`).
         """
+        if nuis_storage not in ("pm", "delta"):
+            raise ValueError(f"Unsupported nuis_storage={nuis_storage!r}; expected 'pm' or 'delta'.")
+        raw_nom = (nuis_storage == "delta") if use_raw_nominal is None else bool(use_raw_nominal)
+
         self.frozen_stage1_model.eval()
         dev = torch.device(device) if device is not None else next(self.parameters()).device
         use_amp = (amp_dtype in (torch.float16, torch.bfloat16)) and (dev.type == "cuda")
@@ -353,16 +541,25 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         t0 = time.perf_counter()
         batches_done = 0
 
+        h_nuis_key = "h_l0_nuis_delta" if nuis_storage == "delta" else "h_l0_nuis_pm"
+        s_nuis_key = "s_tau_nuis_delta" if nuis_storage == "delta" else "s_tau_nuis_pm"
+
         for raw_batch in batches:
             batch = {
                 k: (v.to(dev, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                 for k, v in raw_batch.items()
             }
-            nom_in = digitizer(batch, nu_det=None, eval_canonical=True) if digitizer is not None else batch
+            if raw_nom or digitizer is None:
+                nom_in = batch
+            else:
+                nom_in = digitizer(batch, nu_det=None, eval_canonical=True)
+
             with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
                 nom_out = self.frozen_stage1_model(nom_in)
-            h_nom_cpu = self._extract_trunk_repr(nom_out, self.d_trunk).to(dtype=cache_dtype).cpu()
-            s_tau_cpu = nom_out["s_tau"].float().cpu()
+            h_nom_dev = self._extract_features(nom_out, nom_in).float()
+            s_tau_dev = nom_out["s_tau"].float()
+            h_nom_cpu = h_nom_dev.to(dtype=cache_dtype).cpu()
+            s_tau_cpu = s_tau_dev.cpu()
             bsz = int(s_tau_cpu.shape[0])
             reg_cpu = (
                 batch["regime_obs_id"].long().cpu()
@@ -372,28 +569,54 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
 
             h_nuis_cpu: torch.Tensor | None = None
             s_nuis_cpu: torch.Tensor | None = None
-            if shifts_dev is not None:
-                pm_h_pairs = []
-                pm_s_pairs = []
-                for k_idx in range(p_det):
-                    sh = shifts_dev[k_idx].unsqueeze(0).expand(bsz, -1)
+            if shifts_dev is not None and p_det > 0:
+                if nuis_storage == "delta":
+                    # Baseline dig(0) pass so dig(0) offset cancels identically in dh_k = h(dig(+e_k)) - h(dig(0))
                     if digitizer is not None:
-                        b_plus = digitizer(batch, nu_det=sh, eval_canonical=True)
-                        b_minus = digitizer(batch, nu_det=-sh, eval_canonical=True)
+                        dig0_in = digitizer(batch, nu_det=None, eval_canonical=True)
+                        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                            out_dig0 = self.frozen_stage1_model(dig0_in)
+                        h_dig0 = self._extract_features(out_dig0, dig0_in).float()
+                        s_dig0 = out_dig0["s_tau"].float()
                     else:
-                        b_plus = batch
-                        b_minus = batch
-                    with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                        out_p = self.frozen_stage1_model(b_plus)
-                        out_m = self.frozen_stage1_model(b_minus)
-                    h_p = self._extract_trunk_repr(out_p, self.d_trunk).to(dtype=cache_dtype)
-                    h_m = self._extract_trunk_repr(out_m, self.d_trunk).to(dtype=cache_dtype)
-                    s_p = out_p["s_tau"].float()
-                    s_m = out_m["s_tau"].float()
-                    pm_h_pairs.append(torch.stack([h_p, h_m], dim=1))  # (B, 2, ..., D)
-                    pm_s_pairs.append(torch.stack([s_p, s_m], dim=1))  # (B, 2)
-                h_nuis_cpu = torch.stack(pm_h_pairs, dim=1).to(dtype=cache_dtype).cpu()  # (B, P_det, 2, ..., D)
-                s_nuis_cpu = torch.stack(pm_s_pairs, dim=1).float().cpu()  # (B, P_det, 2)
+                        h_dig0 = h_nom_dev
+                        s_dig0 = s_tau_dev
+
+                    dh_list = []
+                    ds_list = []
+                    for k_idx in range(p_det):
+                        sh = shifts_dev[k_idx].unsqueeze(0).expand(bsz, -1)
+                        b_plus = digitizer(batch, nu_det=sh, eval_canonical=True) if digitizer is not None else batch
+                        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                            out_p = self.frozen_stage1_model(b_plus)
+                        h_p = self._extract_features(out_p, b_plus).float()
+                        s_p = out_p["s_tau"].float()
+                        dh_list.append((h_p - h_dig0).to(dtype=cache_dtype))
+                        ds_list.append((s_p - s_dig0).float())
+                    h_nuis_cpu = torch.stack(dh_list, dim=1).to(dtype=cache_dtype).cpu()  # (B, P_det, D)
+                    s_nuis_cpu = torch.stack(ds_list, dim=1).float().cpu()  # (B, P_det)
+                else:
+                    pm_h_pairs = []
+                    pm_s_pairs = []
+                    for k_idx in range(p_det):
+                        sh = shifts_dev[k_idx].unsqueeze(0).expand(bsz, -1)
+                        if digitizer is not None:
+                            b_plus = digitizer(batch, nu_det=sh, eval_canonical=True)
+                            b_minus = digitizer(batch, nu_det=-sh, eval_canonical=True)
+                        else:
+                            b_plus = batch
+                            b_minus = batch
+                        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                            out_p = self.frozen_stage1_model(b_plus)
+                            out_m = self.frozen_stage1_model(b_minus)
+                        h_p = self._extract_features(out_p, b_plus).to(dtype=cache_dtype)
+                        h_m = self._extract_features(out_m, b_minus).to(dtype=cache_dtype)
+                        s_p = out_p["s_tau"].float()
+                        s_m = out_m["s_tau"].float()
+                        pm_h_pairs.append(torch.stack([h_p, h_m], dim=1))  # (B, 2, ..., D)
+                        pm_s_pairs.append(torch.stack([s_p, s_m], dim=1))  # (B, 2)
+                    h_nuis_cpu = torch.stack(pm_h_pairs, dim=1).to(dtype=cache_dtype).cpu()  # (B, P_det, 2, ..., D)
+                    s_nuis_cpu = torch.stack(pm_s_pairs, dim=1).float().cpu()  # (B, P_det, 2)
 
             if use_prealloc:
                 if pre_h_nom is None:
@@ -445,7 +668,8 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                 print(
                     f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Phase2/cache] "
                     f"batches={batches_done} events={offset}{tot_str} "
-                    f"evt/s={float(offset) / dt:.1f} dtype={cache_dtype}",
+                    f"evt/s={float(offset) / dt:.1f} dtype={cache_dtype} "
+                    f"mode={self.feature_mode} nuis={nuis_storage}",
                     flush=True,
                 )
 
@@ -457,8 +681,8 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                 "regime_obs_id": pre_reg if offset == n_hint else pre_reg[:offset].clone(),
             }
             if pre_h_nuis is not None and pre_s_nuis is not None:
-                cache["h_l0_nuis_pm"] = pre_h_nuis if offset == n_hint else pre_h_nuis[:offset].clone()
-                cache["s_tau_nuis_pm"] = pre_s_nuis if offset == n_hint else pre_s_nuis[:offset].clone()
+                cache[h_nuis_key] = pre_h_nuis if offset == n_hint else pre_h_nuis[:offset].clone()
+                cache[s_nuis_key] = pre_s_nuis if offset == n_hint else pre_s_nuis[:offset].clone()
             return cache
 
         h_nom_cat = torch.cat(h_nom_list, dim=0)
@@ -473,9 +697,9 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             "regime_obs_id": reg_cat,
         }
         if h_nuis_list:
-            cache["h_l0_nuis_pm"] = torch.cat(h_nuis_list, dim=0)
+            cache[h_nuis_key] = torch.cat(h_nuis_list, dim=0)
             h_nuis_list.clear()
-            cache["s_tau_nuis_pm"] = torch.cat(s_nuis_list, dim=0)
+            cache[s_nuis_key] = torch.cat(s_nuis_list, dim=0)
             s_nuis_list.clear()
         return cache
 
@@ -486,33 +710,42 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         regime_obs_id: torch.Tensor,
         h_l0_nuis_pm: torch.Tensor | None = None,
         s_tau_nuis_pm: torch.Tensor | None = None,
+        *,
+        h_l0_nuis_delta: torch.Tensor | None = None,
+        s_tau_nuis_delta: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Fast Phase-2 training entry executing ONLY top-4 HydraLoRA blocks + tail head.
 
-        Args:
-            h_l0_nominal: (B, ..., d_trunk) cached nominal trunk output (fp16/bf16/fp32; cast to fp32 internally).
-            s_tau_frozen: (B,) detached Stage-1 base logit.
-            regime_obs_id: (B,) int64 observable regime index in [0..3].
-            h_l0_nuis_pm: Optional (B, P_det, 2, ..., d_trunk) cached (+nu_k, -nu_k) trunk outputs.
-            s_tau_nuis_pm: Optional (B, P_det, 2) cached (+nu_k, -nu_k) Stage-1 `s_tau` logits.
-
-        Returns:
-            Dictionary with `s_np (B,)`, `delta_phi (B,)`, and (if `h_l0_nuis_pm` is provided)
-            exact paired nuisance score shifts `delta_g_nuis (B, P_det) = 0.5 * (g(x^(+k)) - g(x^(-k)))`.
+        Supports BOTH:
+          - Legacy paired storage: `h_l0_nuis_pm (B, P_det, 2, ..., D)` & `s_tau_nuis_pm (B, P_det, 2)`.
+          - Differential tangent storage (Phase-2 v2): `h_l0_nuis_delta (B, P_det, ..., D)` &
+            `s_tau_nuis_delta (B, P_det)`, reconstructing `h_nom ± dh_k` and `s_nom ± ds_k`!
         """
-        s_np, delta_phi = self._run_tail_blocks(h_l0_nominal.float(), s_tau_frozen.float(), regime_obs_id)
+        h_nom_f = h_l0_nominal.float()
+        s_nom_f = s_tau_frozen.float()
+        s_np, delta_phi = self._run_tail_blocks(h_nom_f, s_nom_f, regime_obs_id)
         res: dict[str, torch.Tensor] = {
             "s_np": s_np,
             "delta_phi": delta_phi,
         }
-        if h_l0_nuis_pm is not None:
-            p_det = h_l0_nuis_pm.shape[1]
+        if h_l0_nuis_delta is not None:
+            p_det = int(h_l0_nuis_delta.shape[1])
+            deltas = []
+            for k_idx in range(p_det):
+                dh_k = h_l0_nuis_delta[:, k_idx].float()
+                ds_k = s_tau_nuis_delta[:, k_idx].float() if s_tau_nuis_delta is not None else torch.zeros_like(s_nom_f)
+                g_plus, _ = self._run_tail_blocks(h_nom_f + dh_k, s_nom_f + ds_k, regime_obs_id)
+                g_minus, _ = self._run_tail_blocks(h_nom_f - dh_k, s_nom_f - ds_k, regime_obs_id)
+                deltas.append(0.5 * (g_plus - g_minus))
+            res["delta_g_nuis"] = torch.stack(deltas, dim=-1)  # (B, P_det)
+        elif h_l0_nuis_pm is not None:
+            p_det = int(h_l0_nuis_pm.shape[1])
             deltas = []
             for k_idx in range(p_det):
                 h_plus = h_l0_nuis_pm[:, k_idx, 0].float()
                 h_minus = h_l0_nuis_pm[:, k_idx, 1].float()
-                s_plus = s_tau_nuis_pm[:, k_idx, 0].float() if s_tau_nuis_pm is not None else s_tau_frozen.float()
-                s_minus = s_tau_nuis_pm[:, k_idx, 1].float() if s_tau_nuis_pm is not None else s_tau_frozen.float()
+                s_plus = s_tau_nuis_pm[:, k_idx, 0].float() if s_tau_nuis_pm is not None else s_nom_f
+                s_minus = s_tau_nuis_pm[:, k_idx, 1].float() if s_tau_nuis_pm is not None else s_nom_f
                 g_plus, _ = self._run_tail_blocks(h_plus, s_plus, regime_obs_id)
                 g_minus, _ = self._run_tail_blocks(h_minus, s_minus, regime_obs_id)
                 deltas.append(0.5 * (g_plus - g_minus))

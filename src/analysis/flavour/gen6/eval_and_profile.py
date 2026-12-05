@@ -577,6 +577,144 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def compute_phase2_delta_phi_stats(
+    s_np: np.ndarray,
+    s_tau: np.ndarray,
+    *,
+    delta_clip: float = 5.0,
+) -> dict[str, float]:
+    """Compute Phase-2 tail-refinement health telemetry (`std`, quantiles, saturation, bulk/all std_ratio)."""
+    sn = np.asarray(s_np, dtype=np.float64).reshape(-1)
+    st = np.asarray(s_tau, dtype=np.float64).reshape(-1)
+    dp = sn - st
+    if dp.size == 0:
+        return {
+            "delta_clip": float(delta_clip),
+            "std": float("nan"),
+            "mean": float("nan"),
+            "abs_max": float("nan"),
+            "q05": float("nan"),
+            "q50": float("nan"),
+            "q95": float("nan"),
+            "sat_frac": float("nan"),
+            "tail_sat_frac": float("nan"),
+            "std_ratio_all": float("nan"),
+            "std_ratio_bulk": float("nan"),
+        }
+    sat_thr = 0.9 * float(delta_clip)
+    is_sat = np.abs(dp) > sat_thr
+    tail_m = st >= -0.30
+    bulk_m = st < -0.96
+    std_st_all = float(np.std(st))
+    std_ratio_all = float(np.std(sn)) / max(std_st_all, 1e-8)
+    if int(np.sum(bulk_m)) >= 2:
+        std_ratio_bulk = float(np.std(sn[bulk_m])) / max(float(np.std(st[bulk_m])), 1e-8)
+    else:
+        std_ratio_bulk = std_ratio_all
+    tail_sat_frac = float(np.mean(is_sat[tail_m])) if np.any(tail_m) else 0.0
+    q05, q50, q95 = np.quantile(dp, [0.05, 0.50, 0.95])
+    return {
+        "delta_clip": float(delta_clip),
+        "std": float(np.std(dp)),
+        "mean": float(np.mean(dp)),
+        "abs_max": float(np.max(np.abs(dp))),
+        "q05": float(q05),
+        "q50": float(q50),
+        "q95": float(q95),
+        "sat_frac": float(np.mean(is_sat)),
+        "tail_sat_frac": tail_sat_frac,
+        "std_ratio_all": float(std_ratio_all),
+        "std_ratio_bulk": float(std_ratio_bulk),
+    }
+
+
+def _infer_phase2_wrapper_kwargs(
+    p2_ckpt: Any,
+    lora_sd: Any,
+    raw_yaml: Mapping[str, Any],
+    d_trunk: int,
+) -> dict[str, Any]:
+    """Auto-detect legacy v1 (`trunk_only`) vs Stage 344 v2 (`rich_pre_moe`) wrapper kwargs."""
+    s2_cfg = raw_yaml.get("stage2_tail", {}) if isinstance(raw_yaml.get("stage2_tail"), Mapping) else {}
+    wmeta = p2_ckpt.get("wrapper_metadata", {}) if isinstance(p2_ckpt, Mapping) else {}
+    if not isinstance(wmeta, Mapping):
+        wmeta = {}
+
+    rank = int(wmeta.get("rank", s2_cfg.get("rank", 16)))
+    n_top_blocks = int(wmeta.get("n_top_blocks", s2_cfg.get("n_top_blocks", 4)))
+    max_sn = float(wmeta.get("max_spectral_norm", s2_cfg.get("max_spectral_norm", 0.25)))
+
+    feature_mode: str | None = None
+    if isinstance(wmeta.get("feature_mode"), str):
+        feature_mode = str(wmeta["feature_mode"])
+    elif isinstance(p2_ckpt, Mapping) and isinstance(p2_ckpt.get("feature_mode"), str):
+        feature_mode = str(p2_ckpt["feature_mode"])
+
+    use_s_base: bool | None = None
+    if "use_s_base" in wmeta:
+        use_s_base = bool(wmeta["use_s_base"])
+    elif isinstance(p2_ckpt, Mapping) and "use_s_base" in p2_ckpt:
+        use_s_base = bool(p2_ckpt["use_s_base"])
+
+    spectral_cap_head: bool | None = None
+    if "spectral_cap_head" in wmeta:
+        spectral_cap_head = bool(wmeta["spectral_cap_head"])
+    elif isinstance(p2_ckpt, Mapping) and "spectral_cap_head" in p2_ckpt:
+        spectral_cap_head = bool(p2_ckpt["spectral_cap_head"])
+
+    delta_clip: float | None = None
+    if "delta_clip" in wmeta:
+        delta_clip = float(wmeta["delta_clip"])
+    elif isinstance(p2_ckpt, Mapping) and "delta_clip" in p2_ckpt:
+        delta_clip = float(p2_ckpt["delta_clip"])
+
+    if isinstance(lora_sd, Mapping):
+        for k, v in lora_sd.items():
+            if k.endswith(".lora_a") and isinstance(v, torch.Tensor) and v.ndim == 2:
+                rank = int(v.shape[0])
+                break
+        blk_ids = [
+            int(k.split(".")[1])
+            for k in lora_sd.keys()
+            if k.startswith("top_tail_blocks.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+        ]
+        if blk_ids:
+            n_top_blocks = max(blk_ids) + 1
+        if feature_mode is None:
+            has_aux = any(k.startswith("aux_proj.") or k.startswith("aux_norm.") for k in lora_sd.keys())
+            feature_mode = "rich_pre_moe" if has_aux else "trunk_only"
+        if spectral_cap_head is None:
+            spectral_cap_head = any(k.startswith("tail_delta_head.0.parametrizations.") for k in lora_sd.keys())
+        if use_s_base is None:
+            w0 = lora_sd.get(
+                "tail_delta_head.0.parametrizations.weight.original",
+                lora_sd.get("tail_delta_head.0.weight"),
+            )
+            if isinstance(w0, torch.Tensor) and w0.ndim == 2:
+                use_s_base = int(w0.shape[1]) == (int(d_trunk) + 4 + 1)
+            else:
+                use_s_base = feature_mode == "trunk_only"
+
+    if feature_mode is None:
+        feature_mode = str(s2_cfg.get("feature_mode", "trunk_only"))
+    if delta_clip is None:
+        delta_clip = 3.0 if feature_mode == "rich_pre_moe" else 5.0
+    if use_s_base is None:
+        use_s_base = feature_mode == "trunk_only"
+    if spectral_cap_head is None:
+        spectral_cap_head = feature_mode == "rich_pre_moe"
+
+    return {
+        "rank": rank,
+        "max_spectral_norm": max_sn,
+        "n_top_blocks": n_top_blocks,
+        "delta_clip": delta_clip,
+        "feature_mode": feature_mode,
+        "use_s_base": use_s_base,
+        "spectral_cap_head": spectral_cap_head,
+    }
+
+
 @torch.no_grad()
 def evaluate_dataset(
     model: nn.Module,
@@ -614,6 +752,7 @@ def evaluate_dataset(
     )
 
     p4_list, sc_list, y4_list, reg_list = [], [], [], []
+    s_tau_list, dp_list = [], []
     ch_list, w184_list, ch_logit_list, w_ht_list = [], [], [], []
     pv_pred_list, pv_sc_list, pv_true_list = [], [], []
     sv_pred_list, sv_true_list, has_sv_list = [], [], []
@@ -633,6 +772,9 @@ def evaluate_dataset(
             out = model(obs_dev)
         p4_list.append(out["probs4"].float().cpu().numpy())
         sc_list.append(out.get("s_np", out["s_tau"]).float().cpu().numpy())
+        if "delta_phi" in out:
+            s_tau_list.append(out["s_tau"].float().cpu().numpy())
+            dp_list.append(out["delta_phi"].float().cpu().numpy())
         y4_t = meta_b["label_4"] if "label_4" in meta_b else meta_b["y4"]
         y4_np = y4_t.long().cpu().numpy()
         y4_list.append(y4_np)
@@ -680,9 +822,10 @@ def evaluate_dataset(
         flush=True,
     )
     n_b = len(p4_list)
-    return compute_scorecard_metrics(
+    sc_cat = np.concatenate(sc_list, axis=0)
+    scorecard = compute_scorecard_metrics(
         np.concatenate(p4_list, axis=0),
-        np.concatenate(sc_list, axis=0),
+        sc_cat,
         np.concatenate(y4_list, axis=0),
         is_charm_bg=np.concatenate(ch_list, axis=0) if len(ch_list) == n_b else None,
         is_w184=np.concatenate(w184_list, axis=0) if len(w184_list) == n_b else None,
@@ -696,6 +839,13 @@ def evaluate_dataset(
         true_sv_xyz_mm=np.concatenate(sv_true_list, axis=0) if len(sv_true_list) == n_b else None,
         has_true_sv=np.concatenate(has_sv_list, axis=0) if len(has_sv_list) == n_b else None,
     )
+    if len(dp_list) == n_b and len(s_tau_list) == n_b:
+        scorecard["phase2_delta_phi_stats"] = compute_phase2_delta_phi_stats(
+            sc_cat,
+            np.concatenate(s_tau_list, axis=0),
+            delta_clip=float(getattr(model, "delta_clip", 5.0)),
+        )
+    return scorecard
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
@@ -716,6 +866,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
         eval_model: nn.Module = model
         phase2_loaded = False
+        phase2_meta: dict[str, Any] | None = None
         if args.phase2_ckpt is not None and Path(args.phase2_ckpt).is_file():
             p2_ckpt = torch.load(args.phase2_ckpt, map_location=dev, weights_only=False)
             lora_sd = (
@@ -723,31 +874,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 if isinstance(p2_ckpt, dict) and "lora_state_dict" in p2_ckpt
                 else p2_ckpt
             )
-            s2_cfg = raw_yaml.get("stage2_tail", {}) if isinstance(raw_yaml.get("stage2_tail"), Mapping) else {}
-            rank = int(s2_cfg.get("rank", 16))
-            n_top_blocks = int(s2_cfg.get("n_top_blocks", 4))
-            max_sn = float(s2_cfg.get("max_spectral_norm", 0.25))
-            if isinstance(lora_sd, Mapping):
-                for k, v in lora_sd.items():
-                    if k.endswith(".lora_a") and isinstance(v, torch.Tensor) and v.ndim == 2:
-                        rank = int(v.shape[0])
-                        break
-                blk_ids = [
-                    int(k.split(".")[1])
-                    for k in lora_sd.keys()
-                    if k.startswith("top_tail_blocks.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
-                ]
-                if blk_ids:
-                    n_top_blocks = max(blk_ids) + 1
-            wrapper = SpectralTailHydraLoRAWrapper(
-                model,
-                rank=rank,
-                max_spectral_norm=max_sn,
-                n_top_blocks=n_top_blocks,
-            ).to(dev)
+            w_kwargs = _infer_phase2_wrapper_kwargs(p2_ckpt, lora_sd, raw_yaml, int(cfg.d_fuse))
+            wrapper = SpectralTailHydraLoRAWrapper(model, **w_kwargs).to(dev)
             wrapper.load_state_dict(lora_sd, strict=False)
             eval_model = wrapper
             phase2_loaded = True
+            phase2_meta = wrapper.wrapper_metadata()
 
         bsz = int(args.batch_size)
         # Active-silicon profiling batch (with uint16 col/row & real clusters — NEVER 0 clusters!)
@@ -761,9 +893,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         )
         result: dict[str, Any] = profile_model_efficiency(eval_model, active_batch, amp_dtype=amp_dtype)
         result["phase2_loaded"] = phase2_loaded
+        if phase2_meta is not None:
+            result["phase2_wrapper_metadata"] = phase2_meta
 
         if args.eval_shards:
-            result["scorecard"] = evaluate_dataset(
+            scorecard = evaluate_dataset(
                 eval_model,
                 args.eval_shards,
                 batch_size=bsz,
@@ -775,6 +909,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 freeze_manifest_path=args.freeze_manifest,
                 log_every=int(args.log_every),
             )
+            result["scorecard"] = scorecard
+            if phase2_loaded and "phase2_delta_phi_stats" in scorecard:
+                result["phase2_delta_phi_stats"] = scorecard["phase2_delta_phi_stats"]
 
         if args.write_freeze_manifest is not None:
             art_paths: dict[str, str | Path] = {"config": args.config}

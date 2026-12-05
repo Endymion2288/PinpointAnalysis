@@ -1638,6 +1638,415 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
                     ck2 = torch.load(latest_p, map_location="cpu", weights_only=False)
                     self.assertLessEqual(float(ck2["scaler_state_dict"]["scale"]), 8192.0)
 
+    def test_stage344_sopa_s_exact_gradient_pos_seen_and_global_pos_idx(self) -> None:
+        """Stage 344: SOPA-S exact FCCO gradient, first-visit pos_seen, Huber hinge, and global unique pos_idx."""
+        from analysis.flavour.gen6.losses_and_opt import HTSOPAPAUCLoss
+
+        torch.manual_seed(34401)
+        # 1. First-visit pos_seen: initializes log_v_pos_state directly to L_batch (no warmup drift from 0.0)
+        #    AND non-positives sharing pos_idx=0 MUST NOT overwrite positive slot 0!
+        sopa = HTSOPAPAUCLoss(
+            n_pos_max=32,
+            band_lambdas=(0.35, 0.85),
+            huber_delta=2.0,
+            gamma_s=0.25,
+            r_clip=4.0,
+        )
+        is_tau = torch.tensor([True, True, False, False, False, False], dtype=torch.bool)
+        # Deliberately put pos_idx=0 on negatives to verify zero overwrite
+        pos_idx = torch.tensor([0, 1, 0, 0, 1, 0], dtype=torch.int64)
+        ht_w = torch.tensor([1.0, 2.0, 1.0, 1.5, 0.5, 1.0], dtype=torch.float32)
+
+        s1 = torch.tensor([0.5, -0.2, 0.8, 0.1, -0.5, 1.2], dtype=torch.float32, requires_grad=True)
+        l1 = sopa(s1, {"is_tau": is_tau, "pos_idx": pos_idx, "ht_weight": ht_w})
+        self.assertTrue(torch.isfinite(l1).item())
+        self.assertTrue(bool(sopa.pos_seen[0, 0].item()) and bool(sopa.pos_seen[1, 0].item()))
+        self.assertFalse(bool(sopa.pos_seen[2, 0].item()))
+
+        # Compute exact L_batch for step 1 and verify pos_seen stored exact L_batch (not 0.25*L_batch)
+        with torch.no_grad():
+            diff1 = s1.detach()[:, None] - s1.detach()[None, :]
+            u1 = torch.relu(1.0 - diff1)
+            pl1 = torch.where(u1 <= 2.0, u1.pow(2), 4.0 * u1 - 4.0)
+            w_neg_n = ht_w[2:] / ht_w[2:].sum()
+            l_ref_b0 = torch.logsumexp(pl1[:2, 2:] / 0.35 + torch.log(w_neg_n)[None, :], dim=1)
+        self.assertLess(float((sopa.log_v_pos_state[:2, 0] - l_ref_b0).abs().max()), 1e-5)
+
+        # 2. Exact steady-state SOPA-S gradient: grad(r_i * lam * L_batch) == (lam / u_i^t) * grad(g_hat)
+        s2 = torch.tensor([0.6, -0.1, 0.7, 0.2, -0.4, 1.1], dtype=torch.float32, requires_grad=True)
+        l2 = sopa(s2, {"is_tau": is_tau, "pos_idx": pos_idx, "ht_weight": ht_w})
+        l2.backward()
+        g_auto = s2.grad.detach().clone()
+
+        # Reference exact linear-space SOPA-S FCCO gradient
+        s2_ref = s2.detach().clone().requires_grad_(True)
+        diff2 = s2_ref[:, None] - s2_ref[None, :]
+        u2 = torch.relu(1.0 - diff2)
+        pl2 = torch.where(u2 <= 2.0, u2.pow(2), 4.0 * u2 - 4.0)
+        w_pos = ht_w[:2]
+        w_neg = ht_w[2:] / ht_w[2:].sum()
+        fcco_surr = torch.zeros(())
+        for b_idx, (lam, alpha_b) in enumerate(((0.35, 0.55), (0.85, 0.45))):
+            # Use post-step-2 u_i^t directly from log_v_pos_state
+            log_u_t = sopa.log_v_pos_state[:2, b_idx].detach()
+            g_hat = (w_neg[None, :] * torch.exp(pl2[:2, 2:] / lam)).sum(dim=1)
+            u_t = torch.exp(log_u_t)
+            fcco_surr = fcco_surr + alpha_b * ((w_pos * (lam / u_t) * g_hat).sum() / w_pos.sum())
+        fcco_surr.backward()
+        g_ref = s2_ref.grad.detach()
+        rel_err = float((g_auto - g_ref).abs().max() / g_ref.abs().max().clamp_min(1e-6))
+        self.assertLess(rel_err, 1e-4, f"SOPA-S gradient deviated from exact FCCO: rel_err={rel_err:.3e}")
+
+        # 3. Global unique pos_idx across 2 concatenated shards (no shard-local collision!)
+        dev_str = self._test_device_str()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sh0 = _write_tiny_r3_shard(tmp_p / "r00", n_events=8, is_pure_ssl=False, seed=3441)
+            sh1 = _write_tiny_r3_shard(tmp_p / "r01", n_events=8, is_pure_ssl=False, seed=3442)
+            # Write colliding shard-local pos_idx (0..1 in both shards)
+            for sh in (sh0, sh1):
+                np.save(sh / "pos_idx.npy", np.array([0, 0, 0, 0, 0, 0, 1, 0], dtype=np.int64))
+            cfg_path = _write_micro_yaml(tmp_p / "micro_s344.yaml")
+            res = train_phase2_tail.main(
+                [
+                    "--config", str(cfg_path),
+                    "--smoke-test-only",
+                    "--train-shards", str(sh0), str(sh1),
+                    "--out-dir", str(tmp_p / "p2_global_pos"),
+                    "--device", dev_str,
+                    "--batch-size", "8",
+                    "--cache-batch-size", "8",
+                    "--epochs", "1",
+                    "--log-every", "100",
+                ]
+            )
+            self.assertEqual(res["status"], "completed_smoke")
+            self.assertEqual(res["feature_mode"], "rich_pre_moe")
+            self.assertEqual(res["nuis_storage"], "delta")
+
+    def test_stage344_scale_invariant_tail_refined_inferno_and_warm_start(self) -> None:
+        """Stage 344: Scale-invariant INFERNO grad == d/dphi log([I^-1]_00), tail quantiles, and exact chunked warm_start."""
+        from analysis.flavour.gen6.losses_and_opt import UnbinnedProfileINFERNOv2Loss
+
+        torch.manual_seed(34402)
+        B = 256
+        P = 5
+        inf_v2 = UnbinnedProfileINFERNOv2Loss(
+            n_nuis=P,
+            n_bins_per_regime=8,
+            ema_beta=1.0,
+            scale_invariant_log_var=True,
+            tail_refined_quantiles=True,
+        )
+        inf_unif = UnbinnedProfileINFERNOv2Loss(
+            n_nuis=P,
+            n_bins_per_regime=8,
+            ema_beta=1.0,
+            scale_invariant_log_var=False,
+            tail_refined_quantiles=False,
+        )
+        is_sig = torch.zeros((B,), dtype=torch.bool)
+        is_sig[:40] = True
+        reg = torch.arange(B, dtype=torch.int64) % 4
+        scores = torch.randn((B,), dtype=torch.float32) * 1.8 + is_sig.float() * 2.5
+        dg = torch.randn((B, P), dtype=torch.float32) * 0.2
+
+        # 1. Tail-refined background quantiles push top edge well into the right tail vs uniform
+        inf_v2.update_edges_from_scores(scores, reg, is_sig=is_sig)
+        inf_unif.update_edges_from_scores(scores, reg)
+        self.assertGreater(
+            float(inf_v2.regime_edges_fp64[:, -1].mean()),
+            float(inf_unif.regime_edges_fp64[:, -1].mean()) + 0.5,
+        )
+
+        # 2. Scale-invariant loss == -1.0 when I_batch == I_bar and exact FD grad == d/dphi log([I^-1]_00)
+        s_req = scores.clone().requires_grad_(True)
+        meta = {"is_tau": is_sig, "regime_obs_id": reg, "ht_weight": torch.ones((B,), dtype=torch.float32)}
+        loss_v2, _ = inf_v2(s_req, dg, meta, update_ema=False)
+        self.assertAlmostEqual(float(loss_v2.detach()), -1.0, places=4)
+        loss_v2.backward()
+        g_an = s_req.grad.detach().double()
+
+        v = torch.randn((B,), dtype=torch.float64)
+        v = v / v.norm()
+        eps = 1e-4
+        with torch.no_grad():
+            def _log_inv00(sv: torch.Tensor) -> float:
+                i_m, _, _ = inf_v2.compute_fisher_fp64(sv, dg, is_sig, reg, ht_weight=meta["ht_weight"])
+                e0 = torch.zeros((i_m.shape[0],), dtype=torch.float64)
+                e0[0] = 1.0
+                return float(torch.log(torch.linalg.solve(i_m, e0)[0]))
+
+            fd = (_log_inv00(scores.double() + eps * v) - _log_inv00(scores.double() - eps * v)) / (2.0 * eps)
+        an = float((g_an * v).sum())
+        self.assertLess(abs(an - fd) / max(abs(fd), abs(an), 1e-3), 1e-3)
+
+        # 3. Chunked warm_start_fisher matches single-shot compute_fisher_fp64 to < 1e-10 FP64 precision
+        ws = inf_v2.warm_start_fisher(scores, dg, meta, chunk_size=37)
+        i_single, _, _ = inf_v2.compute_fisher_fp64(scores, dg, is_sig, reg, ht_weight=meta["ht_weight"])
+        max_diff = float((ws["i_full_fp64"] - i_single).abs().max())
+        self.assertLess(max_diff, 1e-10, f"Chunked warm_start_fisher mismatch: {max_diff:.3e}")
+
+        # 4. Soft-clamped delta_g_nuis stays strictly finite under extreme 1e4 outliers
+        dg_huge = dg.clone()
+        dg_huge[0] = 1e4
+        loss_h, _ = inf_v2(scores, dg_huge, meta, update_ema=False)
+        self.assertTrue(torch.isfinite(loss_h).item())
+
+    def test_stage344_total_bg_mixture_martingale_preserves_charm_hierarchy(self) -> None:
+        """Stage 344: Total-BG mixture martingale vanishes at Bayes optimum where E_charm[L] > 1 > E_light[L]."""
+        from analysis.flavour.gen6.losses_and_opt import MartingaleTailGuard, compute_mc_log_prior_by_regime
+
+        # Construct exact total-BG mixture: 20% charm with L = 3.0, 80% light with L = 0.5 -> E_bg[L] = 0.2*3 + 0.8*0.5 = 1.0!
+        n_sig, n_charm, n_light = 40, 80, 320
+        n_tot = n_sig + n_charm + n_light
+        y4 = torch.cat(
+            [
+                torch.full((n_sig,), 2, dtype=torch.int64),
+                torch.full((n_charm,), 1, dtype=torch.int64),
+                torch.full((n_light,), 0, dtype=torch.int64),
+            ]
+        )
+        bg_pid = torch.cat(
+            [
+                torch.zeros((n_sig,), dtype=torch.int64),
+                torch.full((n_charm,), 1, dtype=torch.int64),  # eCC_charm
+                torch.zeros((n_light,), dtype=torch.int64),     # eCC_light
+            ]
+        )
+        reg = torch.full((n_tot,), 2, dtype=torch.int64)
+        lp_reg, lp_glob = compute_mc_log_prior_by_regime(y4 == 2, reg)
+        self.assertAlmostEqual(float(lp_reg[2]), float(np.log(40.0 / 400.0)), places=5)
+        self.assertAlmostEqual(lp_glob, float(np.log(40.0 / 400.0)), places=5)
+
+        g_llr = torch.cat(
+            [
+                torch.full((n_sig,), 2.0, dtype=torch.float32),
+                torch.full((n_charm,), float(np.log(3.0)), dtype=torch.float32),
+                torch.full((n_light,), float(np.log(0.5)), dtype=torch.float32),
+            ]
+        )
+        scores = g_llr + lp_reg[2]
+        meta = {"label_4": y4, "bg_proc_id": bg_pid, "regime_obs_id": reg}
+
+        mart_v2 = MartingaleTailGuard(
+            g_cap=5.5,
+            eta_tail=0.25,
+            total_bg_mixture=True,
+            min_regime_bg=50,
+            log_prior_mc_by_regime=lp_reg,
+        )
+        mart_legacy = MartingaleTailGuard(
+            g_cap=4.8,
+            eta_tail=0.25,
+            total_bg_mixture=False,
+            log_prior_mc_by_regime=lp_reg,
+        )
+        l_v2 = float(mart_v2(scores, meta).detach())
+        l_leg = float(mart_legacy(scores, meta).detach())
+        self.assertLess(l_v2, 1e-5, f"Total-BG mixture martingale non-zero at exact Bayes optimum: {l_v2}")
+        self.assertGreater(l_leg, 1.0, f"Legacy per-process martingale unexpectedly ignored charm/light hierarchy: {l_leg}")
+
+        # Verify gentle quadratic-only tail cap above 5.5 (and zero below 5.5)
+        s_tail = scores.clone()
+        s_tail[n_sig] = 6.5 + lp_reg[2]  # g_llr = 6.5 -> excess = 1.0
+        l_tail = float(mart_v2(s_tail, meta).detach())
+        self.assertTrue(np.isfinite(l_tail))
+        self.assertGreater(l_tail, l_v2)
+
+    def test_stage344_rich_pre_moe_zero_digitizer_mismatch_and_eval_autodetect(self) -> None:
+        """Stage 344: rich_pre_moe (zero s_tau shortcut), active-5 delta caching (0 mismatch vs eval), & v1/v2 autodetect."""
+        from analysis.flavour.gen6.digitizer_and_stress import DifferentiablePinpointDigitizer
+        from analysis.flavour.gen6.heads.tail_hydralora import (
+            SpectralTailHydraLoRAWrapper,
+            build_active_det_nuis_shifts,
+            extract_tail_features,
+        )
+
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(34404)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            cfg_path = _write_micro_yaml(tmp_p / "micro_rich.yaml")
+            cfg, raw_yaml = load_gen6_yaml_bundle(cfg_path)
+            stage1 = PinpointGen6UnifiedNet(cfg).to(dev).eval()
+            wrapper = SpectralTailHydraLoRAWrapper(
+                stage1,
+                rank=8,
+                max_spectral_norm=0.25,
+                n_top_blocks=2,
+                delta_clip=3.0,
+                feature_mode="rich_pre_moe",
+            ).to(dev)
+            self.assertFalse(wrapper.use_s_base)
+            self.assertTrue(wrapper.spectral_cap_head)
+            self.assertEqual(wrapper.d_feat_total, 2 * cfg.d_fuse + 160)
+
+            b = make_synthetic_gen6_batch(
+                batch_size=4, clusters_per_event=16, bars_per_event=16, device=dev, seed=34404, scatter_cal_grid=True
+            )
+            with torch.no_grad():
+                out_s1 = stage1(b)
+                f_orig = extract_tail_features(out_s1, b, "rich_pre_moe", d_trunk=cfg.d_fuse)
+                self.assertEqual(tuple(f_orig.shape), (4, 2 * cfg.d_fuse + 160))
+                # Zero s_tau / logits7 / proc5_logits / probs4 shortcut!
+                out_pert = dict(out_s1)
+                out_pert["s_tau"] = out_s1["s_tau"] + 123.4
+                out_pert["logits7"] = out_s1["logits7"] - 99.0
+                out_pert["proc5_logits"] = out_s1["proc5_logits"] + 77.0
+                out_pert["probs4"] = torch.zeros_like(out_s1["probs4"])
+                f_pert = extract_tail_features(out_pert, b, "rich_pre_moe", d_trunk=cfg.d_fuse)
+                self.assertEqual(float((f_orig - f_pert).abs().max().cpu()), 0.0)
+
+            # Active-5 delta cache: raw nominal matches e2e eval to < 1e-5!
+            dig = DifferentiablePinpointDigitizer().to(dev)
+            shifts5 = build_active_det_nuis_shifts()
+            self.assertEqual(tuple(shifts5.shape), (5, 6))
+            cache = wrapper.precompute_frozen_trunk_cache(
+                [{k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in b.items()}],
+                digitizer=dig,
+                nu_det_shifts=shifts5,
+                device=dev,
+                cache_dtype=torch.float16,
+                nuis_storage="delta",
+            )
+            self.assertEqual(tuple(cache["h_l0_nominal"].shape), (4, 2 * cfg.d_fuse + 160))
+            self.assertEqual(tuple(cache["h_l0_nuis_delta"].shape), (4, 5, 2 * cfg.d_fuse + 160))
+            self.assertEqual(tuple(cache["s_tau_nuis_delta"].shape), (4, 5))
+            with torch.no_grad():
+                e2e_s_tau = stage1(b)["s_tau"].float().cpu()
+                mismatch = float((cache["s_tau_frozen"] - e2e_s_tau).abs().max())
+            self.assertLess(mismatch, 1e-5, f"Digitizer nominal mismatch > 1e-5: {mismatch:.3e}")
+
+            # forward_from_cached_trunk with delta tangents produces finite s_np, delta_g_nuis, and live grads
+            out_c = wrapper.forward_from_cached_trunk(
+                cache["h_l0_nominal"].to(dev),
+                cache["s_tau_frozen"].to(dev),
+                cache["regime_obs_id"].to(dev),
+                h_l0_nuis_delta=cache["h_l0_nuis_delta"].to(dev),
+                s_tau_nuis_delta=cache["s_tau_nuis_delta"].to(dev),
+            )
+            self.assertEqual(tuple(out_c["delta_g_nuis"].shape), (4, 5))
+            self.assertEqual(float(out_c["delta_phi"].abs().max().cpu()), 0.0)
+            (out_c["s_np"].pow(2).mean() + out_c["delta_g_nuis"].pow(2).mean()).backward()
+            self.assertTrue(any(p.grad is not None and float(p.grad.abs().max().cpu()) > 0.0 for p in wrapper.parameters() if p.requires_grad))
+
+            # Auto-detect BOTH legacy v1 (no metadata) and new v2 checkpoints in eval_and_profile
+            v1_wrap = SpectralTailHydraLoRAWrapper(stage1, rank=4, max_spectral_norm=0.25, n_top_blocks=2, feature_mode="trunk_only").to(dev)
+            v1_sd = {k: v for k, v in v1_wrap.state_dict().items() if not k.startswith("frozen_stage1_model.")}
+            kw_v1 = eval_and_profile._infer_phase2_wrapper_kwargs({"lora_state_dict": v1_sd}, v1_sd, raw_yaml, cfg.d_fuse)
+            self.assertEqual(kw_v1["feature_mode"], "trunk_only")
+            self.assertTrue(kw_v1["use_s_base"])
+            self.assertFalse(kw_v1["spectral_cap_head"])
+            self.assertEqual(kw_v1["delta_clip"], 5.0)
+
+            v2_sd = {k: v for k, v in wrapper.state_dict().items() if not k.startswith("frozen_stage1_model.")}
+            kw_v2 = eval_and_profile._infer_phase2_wrapper_kwargs({"lora_state_dict": v2_sd}, v2_sd, raw_yaml, cfg.d_fuse)
+            self.assertEqual(kw_v2["feature_mode"], "rich_pre_moe")
+            self.assertFalse(kw_v2["use_s_base"])
+            self.assertTrue(kw_v2["spectral_cap_head"])
+            self.assertEqual(kw_v2["delta_clip"], 3.0)
+
+            # evaluate_dataset attaches phase2_delta_phi_stats when evaluating wrapper
+            shard_dir = _write_tiny_r3_shard(tmp_p / "r00_ev", n_events=8, is_pure_ssl=False, seed=34405)
+            sc = eval_and_profile.evaluate_dataset(wrapper, [shard_dir], batch_size=4, device=dev)
+            self.assertIn("phase2_delta_phi_stats", sc)
+            self.assertIn("sat_frac", sc["phase2_delta_phi_stats"])
+            self.assertIn("std_ratio_bulk", sc["phase2_delta_phi_stats"])
+
+    def test_stage344_phase2_trainer_50step_health_and_zero_main_head_drift(self) -> None:
+        """Stage 344: 50-step Phase2TailTrainer real-MC-prior health check (<2% sat, std_ratio, 0.0 Stage-1 drift)."""
+        from analysis.flavour.gen6.losses_and_opt import compute_mc_log_prior_by_regime
+
+        dev = torch.device(self._test_device_str())
+        torch.manual_seed(34406)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = _write_micro_yaml(Path(tmp) / "micro_50s.yaml")
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+            stage1 = PinpointGen6UnifiedNet(cfg).to(dev).eval()
+            w0_snap = {k: v.detach().clone() for k, v in stage1.named_parameters()}
+
+            # Realistic MC prior (~9% tau, 91% bg) with calibrated Stage-1 s_tau and active-5 delta tangents
+            n_tot = 512
+            d_rich = 2 * cfg.d_fuse + 160
+            is_tau = torch.zeros((n_tot,), dtype=torch.bool, device=dev)
+            is_tau[:46] = True
+            y4 = torch.randint(0, 4, (n_tot,), device=dev)
+            y4[is_tau] = 2
+            y4[(~is_tau) & (y4 == 2)] = 1
+            bg_pid = torch.where(y4 == 3, torch.full_like(y4, 4), y4.clamp(0, 3))
+            reg = torch.full((n_tot,), 2, dtype=torch.int64, device=dev)
+            reg[:64] = 0
+            reg[64:160] = 3
+
+            # Construct calibrated s_tau from exact Gaussian LLR: p(z|tau)=N(1.5,1), p(z|bg)=N(0,1)
+            # -> log(p(z|tau)/p(z|bg)) = 1.5*z - 1.125 -> E_bg[exp(g_llr)] == 1.000!
+            z_lat = torch.randn((n_tot,), device=dev) + is_tau.float() * 1.5
+            lp_reg, lp_glob = compute_mc_log_prior_by_regime(is_tau, reg)
+            s_tau = (1.5 * z_lat - 1.125) + lp_reg.to(dev)[reg]
+            # Rich features contain an additional informative tail direction for Phase-2 to learn!
+            h_nom = torch.randn((n_tot, d_rich), device=dev) * 0.4
+            h_nom[:, 0] = z_lat
+            h_nom[:, cfg.d_fuse] = is_tau.float() * 1.2 + torch.randn((n_tot,), device=dev) * 0.5
+            dh_nuis = torch.randn((n_tot, 5, d_rich), device=dev) * 0.02
+            ds_nuis = torch.randn((n_tot, 5), device=dev) * 0.05
+            pos_idx = (torch.cumsum(is_tau.long(), dim=0) - 1).clamp_min(0)
+
+            trainer = train_phase2_tail.Phase2TailTrainer(
+                stage1,
+                rank=8,
+                max_spectral_norm=0.25,
+                n_top_blocks=2,
+                delta_clip=3.0,
+                feature_mode="rich_pre_moe",
+                n_nuis=5,
+                lr=5e-4,
+                total_steps=50,
+                lambda_inferno=0.20,
+                lambda_mart=0.30,
+                lambda_kl=0.02,
+                log_prior_mc_by_regime=lp_reg,
+            )
+            trainer.mart_loss.set_log_prior_by_regime(lp_reg, lp_glob)
+            trainer.inferno_loss.update_edges_from_scores(s_tau, reg, is_sig=is_tau)
+            meta_all = {
+                "is_tau": is_tau,
+                "label_4": y4,
+                "bg_proc_id": bg_pid,
+                "regime_obs_id": reg,
+                "pos_idx": pos_idx,
+                "ht_weight": torch.ones((n_tot,), device=dev),
+            }
+            loss_mart0 = float(trainer.mart_loss(s_tau, meta_all).detach().cpu())
+            self.assertLess(loss_mart0, 0.25, f"Step-0 martingale loss inflated under exact MC prior: {loss_mart0}")
+            trainer.inferno_loss.warm_start_fisher(s_tau, ds_nuis, meta_all)
+
+            last_out: dict[str, torch.Tensor] = {}
+            for _ in range(50):
+                last_out = trainer.train_step_from_cache(
+                    h_nom,
+                    s_tau,
+                    reg,
+                    meta_all,
+                    h_l0_nuis_delta=dh_nuis,
+                    s_tau_nuis_delta=ds_nuis,
+                )
+
+            m = {k: float(v.detach().cpu()) for k, v in last_out.items()}
+            self.assertTrue(all(np.isfinite(val) for val in m.values()), f"Non-finite metrics after 50 steps: {m}")
+            self.assertLess(m["sat_frac"], 0.02, f"Excessive saturation after 50 steps: {m['sat_frac']:.4f}")
+            self.assertLess(m["tail_sat_frac"], 0.05, f"Excessive tail saturation after 50 steps: {m['tail_sat_frac']:.4f}")
+            self.assertGreaterEqual(m["std_ratio_all"], 0.70, f"Overall collapse: {m['std_ratio_all']:.4f}")
+            self.assertLessEqual(m["std_ratio_all"], 1.40, f"Overall blowup: {m['std_ratio_all']:.4f}")
+            self.assertGreaterEqual(m["std_ratio_bulk"], 0.70, f"Bulk collapse: {m['std_ratio_bulk']:.4f}")
+            self.assertLessEqual(m["std_ratio_bulk"], 1.40, f"Bulk blowup: {m['std_ratio_bulk']:.4f}")
+            self.assertGreater(m["delta_phi_std"], 1e-3, f"Dead delta_phi learning: {m['delta_phi_std']:.3e}")
+            self.assertGreater(m["grad_norm"], 1e-5)
+
+            # Bit-exact 0.0000 drift on ALL Stage-1 weights!
+            for name, p in stage1.named_parameters():
+                self.assertTrue(torch.equal(p.detach(), w0_snap[name]), f"Stage-1 weight {name} drifted!")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,22 +41,41 @@ dropout: 0.08
 optimizer:
   type: adamw_wsd_famo
   adamw_group:
-    lr: 8.0e-4
+    lr: 2.0e-4
     betas: [0.9, 0.98]
-    weight_decay: 1.0e-2
+    weight_decay: 2.0e-2
     llrd_decay: 1.0
     cal_desat_lr_mult: 0.0
   grad_clip_norm: 2.0
 
 stage2_tail:
+  feature_mode: rich_pre_moe
+  nuis_storage: delta
   rank: 16
   max_spectral_norm: 0.25
   n_top_blocks: 4
+  delta_clip: 3.0
+  use_s_base: false
+  spectral_cap_head: true
+  batch_size: 2048
+  epochs: 12
   sopa_betas: [0.001, 0.01]
   sopa_band_weights: [0.55, 0.45]
-  martingale_g_cap: 4.8
+  sopa_band_lambdas: [0.35, 0.85]
+  sopa_huber_delta: 2.0
+  sopa_gamma_s: 0.20
+  martingale_g_cap: 5.5
+  martingale_eta_tail: 0.25
+  martingale_total_bg_mixture: true
+  martingale_min_regime_bg: 50
   inferno_ema_beta: 0.05
   inferno_bandwidth_scale: 0.65
+  inferno_scale_invariant: true
+  inferno_tail_refined: true
+  lambda_sopa: 0.25
+  lambda_inferno: 0.15
+  lambda_mart: 0.50
+  lambda_kl: 1.00
 schedule_wsd:
   phase1a_stable:
     dataset: gen6_oof_800k_k5
