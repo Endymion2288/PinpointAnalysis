@@ -1,18 +1,21 @@
-"""Phase-2 CLI: Zero-Drift Spectral-Tail-HydraLoRA + SOPA-S + Total-BG Martingale + Scale-Invariant INFERNO-v2.
+"""Phase-2 CLI: Zero-Drift Spectral-Tail-HydraLoRA + Bounded SOPA-S + Total-BG Martingale + Scale-Invariant INFERNO-v2.
 
-Features (Stage 344 Phase-2 v2):
+Features (Stage 345 Phase-2 v3):
 - Mandatory startup enforcement of `Gen6SealAuditGuard` AND `Gate0SignoffVerifier`
-  (blocks real training unless valid `pre_train_audit_signoff.json` exists or `--smoke-test-only`).
+  (blocks real training unless valid `pre_train_audit_signoff.json` exists or `--smoke-test-only`),
+  plus strict non-smoke `--val-shards` `r_mod20 == 10` (`r10`-only) enforcement.
 - Wraps a frozen Stage-1 `PinpointGen6UnifiedNet` in `SpectralTailHydraLoRAWrapper`
   (mathematically guarantees `0.0000` drift on Stage-1 main head `logits7/probs4/v_pv_mm/scale_pv_mm/v_sv_mm`).
 - Supports `"rich_pre_moe"` pre-bottleneck tail features (`D_rich = 672` with zero `s_tau` shortcut,
   spectral-normed aux projection + tail head, `delta_clip=3.0`) and active-5 differential tangent caching
   (`nuis_storage="delta"`, raw nominal pass with 0.0000 digitizer mismatch vs Stage-1 & eval, 7 passes vs 13).
-- Exact overflow-free SOPA-S (`arXiv:2203.00176`) with global unique `pos_idx`, total-background mixture
-  `MartingaleTailGuard` with dynamic HT-weighted MC training prior per regime, and scale-invariant
-  tail-refined `UnbinnedProfileINFERNOv2Loss` with 1-pass FP64 `I_bar` warm-start.
-- Optional `--val-shards` (`r10`) nominal caching for fast epoch-end validation, full telemetry logging,
-  fast saturation abort guard (`sat_frac > 0.05` after ep 1), and `phase2_hydralora_best_r10.pt` selection.
+- Bounded-probability SOPA-S (`arXiv:2203.00176`, `bounded_score_mode=True`, `gamma_s=1.0`),
+  logit-space residual anchor (`anchor_mode="logit_l2"` with uniform bulk + 1.5x tail curvature),
+  total-background mixture `MartingaleTailGuard` with dynamic HT-weighted MC training prior per regime,
+  and scale-invariant tail-refined `UnbinnedProfileINFERNOv2Loss` with 1-pass FP64 `I_bar` warm-start.
+- Optional `--val-shards` (`r10`) nominal caching with mid-epoch `--eval-every-steps` AND epoch-end
+  validation, clean physical `best_r10` selection gate (`dT1% + 2*dT01% + 0.10*dZ0_prof`), fast
+  saturation abort guard (`sat_frac > 0.05` after ep 1), and `phase2_hydralora_best_r10.pt` checkpointing.
 - Zero `.item()`/`.any()` host syncs inside training steps.
 """
 
@@ -177,13 +180,19 @@ class Phase2TailTrainer:
         lambda_inferno: float = 0.20,
         lambda_mart: float = 0.30,
         lambda_kl: float = 0.02,
+        lambda_anchor: float | None = None,
+        anchor_mode: str = "bernoulli_kl",
         grad_clip_norm: float = 2.0,
         include_rate_nuisances: bool = True,
         sopa_betas: tuple[float, float] = (0.001, 0.01),
         sopa_band_weights: tuple[float, float] = (0.55, 0.45),
-        sopa_band_lambdas: tuple[float, float] | None = (0.35, 0.85),
+        sopa_band_lambdas: tuple[float, float] | None = None,
         sopa_huber_delta: float = 2.0,
         sopa_gamma_s: float = 0.20,
+        sopa_bounded_score_mode: bool = False,
+        sopa_score_center: float = -0.3,
+        sopa_score_temp: float = 1.5,
+        sopa_margin: float | None = None,
         martingale_g_cap: float = 5.5,
         martingale_eta_tail: float = 0.25,
         martingale_total_bg_mixture: bool = True,
@@ -194,6 +203,8 @@ class Phase2TailTrainer:
         inferno_scale_invariant: bool = True,
         inferno_tail_refined: bool = True,
     ) -> None:
+        if anchor_mode not in ("bernoulli_kl", "logit_l2"):
+            raise ValueError(f"Unsupported anchor_mode={anchor_mode!r}; expected 'bernoulli_kl' or 'logit_l2'.")
         dev = next(stage1_model.parameters()).device
         self.wrapper = SpectralTailHydraLoRAWrapper(
             stage1_model,
@@ -205,14 +216,21 @@ class Phase2TailTrainer:
             use_s_base=use_s_base,
             spectral_cap_head=spectral_cap_head,
         ).to(dev)
-        self.sopa_loss = HTSOPAPAUCLoss(
-            n_pos_max=n_pos_max,
-            betas=sopa_betas,
-            band_weights=sopa_band_weights,
-            gamma_s=sopa_gamma_s,
-            band_lambdas=sopa_band_lambdas,
-            huber_delta=sopa_huber_delta,
-        ).to(dev)
+        sopa_kwargs: dict[str, Any] = {
+            "n_pos_max": n_pos_max,
+            "betas": sopa_betas,
+            "band_weights": sopa_band_weights,
+            "gamma_s": sopa_gamma_s,
+            "huber_delta": sopa_huber_delta,
+            "bounded_score_mode": bool(sopa_bounded_score_mode),
+            "score_center": float(sopa_score_center),
+            "score_temp": float(sopa_score_temp),
+        }
+        if sopa_margin is not None:
+            sopa_kwargs["margin"] = float(sopa_margin)
+        if sopa_band_lambdas is not None:
+            sopa_kwargs["band_lambdas"] = sopa_band_lambdas
+        self.sopa_loss = HTSOPAPAUCLoss(**sopa_kwargs).to(dev)
         self.mart_loss = MartingaleTailGuard(
             g_cap=martingale_g_cap,
             eta_tail=martingale_eta_tail,
@@ -234,7 +252,10 @@ class Phase2TailTrainer:
         self.lambda_sopa = float(lambda_sopa)
         self.lambda_inferno = float(lambda_inferno)
         self.lambda_mart = float(lambda_mart)
-        self.lambda_kl = float(lambda_kl)
+        eff_anchor = float(lambda_anchor) if lambda_anchor is not None else float(lambda_kl)
+        self.lambda_kl = eff_anchor
+        self.lambda_anchor = eff_anchor
+        self.anchor_mode = str(anchor_mode)
         self.grad_clip_norm = float(grad_clip_norm)
         self.step_count = 0
 
@@ -244,6 +265,27 @@ class Phase2TailTrainer:
             trainable, lr=float(lr), betas=(float(betas[0]), float(betas[1])), weight_decay=float(weight_decay)
         )
         self.scheduler = WSDScheduler(self.optimizer, total_steps=max(1, int(total_steps)))
+
+    def compute_anchor_loss(
+        self,
+        s_np: torch.Tensor,
+        s_tau_frozen: torch.Tensor,
+        delta_phi: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute residual anchor loss (`logit_l2` uniform bulk+tail curvature or legacy `bernoulli_kl`)."""
+        s_base_f = s_tau_frozen.detach().float()
+        if self.anchor_mode == "logit_l2":
+            tail_mask = (s_base_f >= -0.30).float()
+            dp2 = delta_phi.float().pow(2)
+            return dp2.mean() + 1.5 * (dp2 * tail_mask).sum() / tail_mask.sum().clamp_min(1.0)
+        # Exact zero-minimum Bernoulli KL(p_base || p_np) anchor to detached Stage-1 Head-A s_tau
+        p_base = torch.sigmoid(s_base_f).clamp(1e-5, 1.0 - 1e-5)
+        log_p_np = F.logsigmoid(s_np.float())
+        log_q_np = F.logsigmoid(-s_np.float())
+        return (
+            p_base * (torch.log(p_base) - log_p_np)
+            + (1.0 - p_base) * (torch.log(1.0 - p_base) - log_q_np)
+        ).mean().clamp_min(0.0)
 
     def train_step_from_cache(
         self,
@@ -280,15 +322,8 @@ class Phase2TailTrainer:
         l_sopa = self.sopa_loss(s_np, meta_with_reg)
         l_mart = self.mart_loss(s_np, meta_with_reg)
 
-        # Exact zero-minimum Bernoulli KL(p_base || p_np) anchor to detached Stage-1 Head-A s_tau
         s_base_f = s_tau_frozen.detach().float()
-        p_base = torch.sigmoid(s_base_f).clamp(1e-5, 1.0 - 1e-5)
-        log_p_np = F.logsigmoid(s_np.float())
-        log_q_np = F.logsigmoid(-s_np.float())
-        l_kl = (
-            p_base * (torch.log(p_base) - log_p_np)
-            + (1.0 - p_base) * (torch.log(1.0 - p_base) - log_q_np)
-        ).mean().clamp_min(0.0)
+        l_kl = self.compute_anchor_loss(s_np, s_base_f, delta_phi)
 
         if "delta_g_nuis" in out:
             delta_g = out["delta_g_nuis"]
@@ -305,15 +340,15 @@ class Phase2TailTrainer:
             self.lambda_sopa * l_sopa
             + self.lambda_inferno * l_inf
             + self.lambda_mart * l_mart
-            + self.lambda_kl * l_kl
+            + self.lambda_anchor * l_kl
         )
         total.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(
             [p for p in self.wrapper.parameters() if p.requires_grad],
             self.grad_clip_norm,
         )
-        self.optimizer.step()
         self.scheduler.step(self.step_count)
+        self.optimizer.step()
         self.step_count += 1
 
         with torch.no_grad():
@@ -340,6 +375,7 @@ class Phase2TailTrainer:
             "loss_inferno": l_inf.detach(),
             "loss_mart": l_mart.detach(),
             "loss_kl": l_kl.detach(),
+            "loss_anchor": l_kl.detach(),
             "grad_norm": grad_norm.detach().float() if isinstance(grad_norm, torch.Tensor) else torch.tensor(float(grad_norm), device=dev),
             "delta_phi_std": dp_det.std(unbiased=False),
             "sat_frac": sat_frac,
@@ -546,13 +582,125 @@ def _save_phase2_checkpoint(
     return str(ckpt_file)
 
 
+def _assert_val_shards_are_r10(val_shards: Sequence[str]) -> None:
+    """Hard governance guard (Minor-1): in non-smoke mode, `--val-shards` MUST contain strictly `r10` (`r_mod20 == 10`)."""
+    for raw_sp in val_shards:
+        sp = Path(raw_sp)
+        checked = False
+        manifest_p = sp / "manifest.json"
+        if manifest_p.is_file():
+            manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if "r_mod20" in manifest:
+                r_val = int(manifest["r_mod20"])
+                if r_val != 10:
+                    raise ValueError(
+                        f"--val-shards MUST contain strictly r10 (r_mod20 == 10) shards in non-smoke mode; "
+                        f"got r_mod20={r_val} in {sp}"
+                    )
+                checked = True
+        rmod_p = sp / "r_mod20.npy"
+        if rmod_p.is_file():
+            arr = np.load(rmod_p, mmap_mode="r")
+            uniq = np.unique(arr)
+            if uniq.size == 0 or not np.all(uniq == 10):
+                raise ValueError(
+                    f"--val-shards MUST contain strictly r10 (r_mod20 == 10) events in non-smoke mode; "
+                    f"got r_mod20={uniq.tolist()} in {sp}"
+                )
+            checked = True
+        if not checked:
+            raise ValueError(
+                f"--val-shards governance check could not verify r_mod20 == 10 for {sp} "
+                "(missing both manifest.json['r_mod20'] and r_mod20.npy)."
+            )
+
+
+def _evaluate_r10_selection(
+    *,
+    wrapper: SpectralTailHydraLoRAWrapper,
+    val_cache: Mapping[str, torch.Tensor],
+    val_meta: Mapping[str, torch.Tensor],
+    base_r10_metrics: Mapping[str, float],
+    cur_z0_prof: float,
+    base_z0_prof: float,
+    device: torch.device,
+    batch_size: int,
+    epoch: int,
+    n_epochs: int,
+    step: int,
+    tag: str = "val_r10",
+) -> tuple[dict[str, Any], bool, float]:
+    """Evaluate cached `r10` scorecard, physical health gate, and composite selection score."""
+    s_val_cpu, _ = _score_cached_dataset(
+        wrapper,
+        val_cache,
+        device=device,
+        batch_size=max(batch_size, 4096),
+        include_delta_g=False,
+    )
+    val_m: dict[str, Any] = _compute_val_scorecard_from_scores(
+        s_val_cpu.numpy(),
+        val_cache["s_tau_frozen"].numpy(),
+        val_meta,
+        val_cache["regime_obs_id"].numpy(),
+        delta_clip=wrapper.delta_clip,
+    )
+    d_t1 = float(val_m["t_at_1pct_fpr"]) - float(base_r10_metrics["t_at_1pct_fpr"])
+    d_t01 = float(val_m["t_at_0p1pct_fpr"]) - float(base_r10_metrics["t_at_0p1pct_fpr"])
+    d_f30 = float(val_m["front30_t_at_1pct_fpr"]) - float(base_r10_metrics["front30_t_at_1pct_fpr"])
+    d_ch = float(val_m.get("Tau_vs_W184_Charm", float("nan"))) - float(base_r10_metrics.get("Tau_vs_W184_Charm", float("nan")))
+    d_ct = float(val_m.get("Charm_vs_Light_Contam_on_s_tau", float("nan"))) - float(base_r10_metrics.get("Charm_vs_Light_Contam_on_s_tau", float("nan")))
+    d_z0_prof = float(cur_z0_prof) - float(base_z0_prof)
+
+    # Clean physical Stage 345 health gate (no backwards dContam penalty!)
+    is_healthy = bool(
+        float(val_m["dp_sat_frac"]) < 0.02
+        and float(val_m["dp_tail_sat_frac"]) < 0.05
+        and 0.75 <= float(val_m["dp_std_ratio_all"]) <= 1.30
+        and 0.75 <= float(val_m["dp_std_ratio_bulk"]) <= 1.30
+        and float(val_m["dp_std"]) >= 0.03
+        and d_t1 >= -0.0015
+        and d_t01 >= -0.0010
+        and (np.isnan(d_ch) or d_ch >= -0.0020)
+    )
+    sel_score = float(
+        d_t1
+        + 2.0 * d_t01
+        + (0.10 * d_z0_prof if np.isfinite(d_z0_prof) else 0.0)
+    )
+    val_m["epoch"] = int(epoch + 1)
+    val_m["step"] = int(step)
+    val_m["train_z0_prof"] = float(cur_z0_prof)
+    val_m["d_z0_prof"] = float(d_z0_prof)
+    val_m["d_t_at_1pct_fpr"] = float(d_t1)
+    val_m["d_t_at_0p1pct_fpr"] = float(d_t01)
+    val_m["d_Tau_vs_W184_Charm"] = float(d_ch)
+    val_m["is_healthy"] = is_healthy
+    val_m["sel_score"] = sel_score
+
+    print(
+        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Phase2/{tag}] ep={epoch + 1}/{n_epochs} step={step} "
+        f"T@1%={val_m['t_at_1pct_fpr']:.4f}({d_t1:+.4f}) "
+        f"T@0.1%={val_m['t_at_0p1pct_fpr']:.4f}({d_t01:+.4f}) "
+        f"F30_T@1%={val_m['front30_t_at_1pct_fpr']:.4f}({d_f30:+.4f}) "
+        f"Charm={val_m.get('Tau_vs_W184_Charm', float('nan')):.4f}({d_ch:+.4f}) "
+        f"Contam={val_m.get('Charm_vs_Light_Contam_on_s_tau', float('nan')):.4f}({d_ct:+.4f}) "
+        f"Z0_prof={cur_z0_prof:.4f}({d_z0_prof:+.4f}) "
+        f"sat={100.0 * val_m['dp_sat_frac']:.2f}% tsat={100.0 * val_m['dp_tail_sat_frac']:.2f}% "
+        f"stdr={val_m['dp_std_ratio_all']:.3f}/{val_m['dp_std_ratio_bulk']:.3f} "
+        f"dp_std={val_m['dp_std']:.3f} sel={sel_score:+.4f} healthy={int(is_healthy)}",
+        flush=True,
+    )
+    return val_m, is_healthy, sel_score
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pinpoint-Gen6 Phase-2 Zero-Drift Tail-HydraLoRA + INFERNO-v2 CLI")
     p.add_argument("--config", type=str, required=True, help="Path to Gen6 YAML config.")
     p.add_argument("--signoff", "--signoff-json", dest="signoff", type=str, default=None, help="Path to pre_train_audit_signoff.json (MANDATORY unless --smoke-test-only).")
     p.add_argument("--smoke-test-only", action="store_true", help="Local unit-test smoke mode only.")
     p.add_argument("--train-shards", type=str, nargs="*", default=None, help="Gen6-Train (r in 0..9) mmap shard directories.")
-    p.add_argument("--val-shards", type=str, nargs="*", default=None, help="Optional Gen6-Val (r10) mmap shard directories for fast epoch-end validation & best-r10 selection.")
+    p.add_argument("--val-shards", type=str, nargs="*", default=None, help="Optional Gen6-Val (r10 ONLY in non-smoke mode) mmap shard directories for fast mid-epoch & epoch-end best-r10 selection.")
     p.add_argument("--stage1-ckpt", "--ckpt", dest="stage1_ckpt", type=str, default=None, help="Frozen Stage-1 checkpoint path.")
     p.add_argument("--out-dir", "--output-dir", dest="output_dir", type=str, default="/eos/home-x/xcheng/FASER/Pinpoint/results/gen6/phase2")
     p.add_argument("--rank", type=int, default=None, help="Override stage2_tail.rank.")
@@ -567,7 +715,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lambda-sopa", type=float, default=None, help="Override stage2_tail.lambda_sopa.")
     p.add_argument("--lambda-inferno", type=float, default=None, help="Override stage2_tail.lambda_inferno.")
     p.add_argument("--lambda-mart", type=float, default=None, help="Override stage2_tail.lambda_mart.")
-    p.add_argument("--lambda-kl", type=float, default=None, help="Override stage2_tail.lambda_kl.")
+    p.add_argument("--lambda-kl", type=float, default=None, help="Override stage2_tail.lambda_kl (legacy alias for --lambda-anchor).")
+    p.add_argument("--lambda-anchor", type=float, default=None, help="Override stage2_tail.lambda_anchor.")
+    p.add_argument("--anchor-mode", type=str, choices=("bernoulli_kl", "logit_l2"), default=None, help="Override stage2_tail.anchor_mode.")
+    p.add_argument("--eval-every-steps", type=int, default=None, help="Evaluate cached r10 every N steps mid-epoch (0 disables mid-epoch eval; default: YAML stage2_tail.eval_every_steps or 0).")
     p.add_argument("--batch-size", type=int, default=None, help="Cached Phase-2 training batch size (default: YAML stage2_tail.batch_size or 32).")
     p.add_argument("--cache-batch-size", type=int, default=256, help="DataLoader batch size for one-time frozen Stage-1 trunk caching.")
     p.add_argument("--num-workers", type=int, default=0)
@@ -604,6 +755,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         smoke_test_only=args.smoke_test_only,
     )
     with guard:
+        if args.val_shards and not args.smoke_test_only:
+            _assert_val_shards_are_r10(args.val_shards)
         cfg, raw_yaml = load_gen6_yaml_bundle(args.config)
         _seed_everything(int(args.seed))
         dev = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -633,14 +786,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         weight_decay = float(args.weight_decay) if args.weight_decay is not None else float(adamw_cfg.get("weight_decay", 1.0e-2))
         grad_clip_norm = float(args.grad_clip) if args.grad_clip is not None else float(opt_cfg.get("grad_clip_norm", 2.0))
 
+        sopa_bounded_score_mode = bool(s2_cfg.get("sopa_bounded_score_mode", s2_cfg.get("bounded_score_mode", False)))
+        sopa_score_center = float(s2_cfg.get("sopa_score_center", -0.3))
+        sopa_score_temp = float(s2_cfg.get("sopa_score_temp", 1.5))
+        sopa_margin_cfg = s2_cfg.get("sopa_margin", None)
+        sopa_margin = float(sopa_margin_cfg) if sopa_margin_cfg is not None else (0.25 if sopa_bounded_score_mode else 1.0)
         sopa_betas_raw = s2_cfg.get("sopa_betas", (0.001, 0.01))
         sopa_betas = (float(sopa_betas_raw[0]), float(sopa_betas_raw[1]))
         sopa_w_raw = s2_cfg.get("sopa_band_weights", (0.55, 0.45))
         sopa_band_weights = (float(sopa_w_raw[0]), float(sopa_w_raw[1]))
-        sopa_lam_raw = s2_cfg.get("sopa_band_lambdas", (0.35, 0.85))
+        default_blam = (0.04, 0.12) if sopa_bounded_score_mode else (0.35, 0.85)
+        sopa_lam_raw = s2_cfg.get("sopa_band_lambdas", default_blam)
         sopa_band_lambdas = (float(sopa_lam_raw[0]), float(sopa_lam_raw[1])) if sopa_lam_raw is not None else None
         sopa_huber_delta = float(s2_cfg.get("sopa_huber_delta", 2.0))
-        sopa_gamma_s = float(s2_cfg.get("sopa_gamma_s", 0.20))
+        sopa_gamma_s = float(s2_cfg.get("sopa_gamma_s", s2_cfg.get("gamma_s", 0.20)))
 
         martingale_g_cap = float(s2_cfg.get("martingale_g_cap", 5.5))
         martingale_eta_tail = float(s2_cfg.get("martingale_eta_tail", 0.25))
@@ -652,10 +811,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         inferno_scale_inv = bool(s2_cfg.get("inferno_scale_invariant", True))
         inferno_tail_ref = bool(s2_cfg.get("inferno_tail_refined", True))
 
+        anchor_mode = str(args.anchor_mode) if args.anchor_mode is not None else str(s2_cfg.get("anchor_mode", "bernoulli_kl"))
         lambda_sopa = float(args.lambda_sopa) if args.lambda_sopa is not None else float(s2_cfg.get("lambda_sopa", 1.0))
         lambda_inferno = float(args.lambda_inferno) if args.lambda_inferno is not None else float(s2_cfg.get("lambda_inferno", 0.20))
         lambda_mart = float(args.lambda_mart) if args.lambda_mart is not None else float(s2_cfg.get("lambda_mart", 0.30))
-        lambda_kl = float(args.lambda_kl) if args.lambda_kl is not None else float(s2_cfg.get("lambda_kl", 0.02))
+        if args.lambda_anchor is not None:
+            lambda_anchor = float(args.lambda_anchor)
+        elif args.lambda_kl is not None:
+            lambda_anchor = float(args.lambda_kl)
+        else:
+            lambda_anchor = float(s2_cfg.get("lambda_anchor", s2_cfg.get("lambda_kl", 0.02)))
+
+        eval_every_steps = (
+            max(0, int(args.eval_every_steps))
+            if args.eval_every_steps is not None
+            else max(0, int(s2_cfg.get("eval_every_steps", 0)))
+        )
+        wsd_warmup_frac = float(s2_cfg.get("wsd_warmup_frac", 0.05))
+        wsd_stable_frac = float(s2_cfg.get("wsd_stable_frac", 0.75))
 
         train_batch_size = int(args.batch_size) if args.batch_size is not None else int(s2_cfg.get("batch_size", 32))
         cache_batch_size = max(1, int(args.cache_batch_size))
@@ -688,12 +861,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             lambda_sopa=lambda_sopa,
             lambda_inferno=lambda_inferno,
             lambda_mart=lambda_mart,
-            lambda_kl=lambda_kl,
+            lambda_kl=lambda_anchor,
+            lambda_anchor=lambda_anchor,
+            anchor_mode=anchor_mode,
             sopa_betas=sopa_betas,
             sopa_band_weights=sopa_band_weights,
             sopa_band_lambdas=sopa_band_lambdas,
             sopa_huber_delta=sopa_huber_delta,
             sopa_gamma_s=sopa_gamma_s,
+            sopa_bounded_score_mode=sopa_bounded_score_mode,
+            sopa_score_center=sopa_score_center,
+            sopa_score_temp=sopa_score_temp,
+            sopa_margin=sopa_margin,
             martingale_g_cap=martingale_g_cap,
             martingale_eta_tail=martingale_eta_tail,
             martingale_total_bg_mixture=martingale_total_bg,
@@ -743,9 +922,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         ckpt_path: str | None = None
         best_r10_ckpt_path: str | None = None
         best_r10_epoch: int | None = None
-        best_r10_metrics: dict[str, float] | None = None
+        best_r10_step: int | None = None
+        best_r10_metrics: dict[str, Any] | None = None
         base_r10_metrics: dict[str, float] | None = None
         epoch_history: list[dict[str, Any]] = []
+        val_eval_history: list[dict[str, Any]] = []
         edges_refreshed_epochs = 0
         aborted_saturation = False
         step0_diagnostics: dict[str, Any] = {}
@@ -929,7 +1110,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             total_steps = max(1, n_epochs * n_steps_ep)
             if args.max_steps is not None:
                 total_steps = min(total_steps, int(args.max_steps))
-            trainer.scheduler = WSDScheduler(trainer.optimizer, total_steps=total_steps)
+            trainer.scheduler = WSDScheduler(
+                trainer.optimizer,
+                total_steps=total_steps,
+                warmup_frac=wsd_warmup_frac,
+                stable_frac=wsd_stable_frac,
+            )
 
             # 5. Fast top-4 HydraLoRA cached training loop (frozen Stage-1 W0 never re-executed!)
             logged_step = -1
@@ -979,6 +1165,57 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         logged_step = trainer.step_count
                         win_t0 = time.perf_counter()
                         win_events = 0
+
+                    # Fast mid-epoch r10 evaluation & best_r10 selection (exact full-cache Z0_prof, zero minibatch Jensen bias!)
+                    if (
+                        val_cache is not None
+                        and base_r10_metrics is not None
+                        and eval_every_steps > 0
+                        and (trainer.step_count % eval_every_steps == 0)
+                        and (start + bsz_c < n_tot)
+                    ):
+                        if trainer.step_count != logged_step:
+                            last_metrics = _materialize_phase2_metrics(step_out)
+                        s_mid_cpu, dg_mid_cpu = _score_cached_dataset(
+                            trainer.wrapper,
+                            cache,
+                            device=dev,
+                            batch_size=max(bsz_c, 4096),
+                            include_delta_g=True,
+                        )
+                        if dg_mid_cpu is not None:
+                            ws_mid = trainer.inferno_loss.warm_start_fisher(s_mid_cpu, dg_mid_cpu, ws_meta)
+                            cur_z0_mid = float(ws_mid["z0_prof"].cpu())
+                        else:
+                            cur_z0_mid = float(last_metrics.get("z0_prof", float("nan")))
+                        val_mid, is_healthy_mid, sel_mid = _evaluate_r10_selection(
+                            wrapper=trainer.wrapper,
+                            val_cache=val_cache,
+                            val_meta=val_meta,
+                            base_r10_metrics=base_r10_metrics,
+                            cur_z0_prof=cur_z0_mid,
+                            base_z0_prof=base_z0_prof,
+                            device=dev,
+                            batch_size=bsz_c,
+                            epoch=ep,
+                            n_epochs=n_epochs,
+                            step=trainer.step_count,
+                            tag="val_r10_mid",
+                        )
+                        val_eval_history.append(val_mid)
+                        if is_healthy_mid and sel_mid > best_sel_score and args.train_shards:
+                            best_sel_score = sel_mid
+                            best_r10_epoch = ep + 1
+                            best_r10_step = trainer.step_count
+                            best_r10_metrics = dict(val_mid)
+                            best_r10_ckpt_path = _save_phase2_checkpoint(
+                                Path(args.output_dir) / "phase2_hydralora_best_r10.pt",
+                                trainer=trainer,
+                                cfg=cfg,
+                                epoch=ep,
+                                last_metrics=last_metrics,
+                                val_metrics=best_r10_metrics,
+                            )
 
                 if ep_last_step_out is not None and trainer.step_count != logged_step:
                     last_metrics = _materialize_phase2_metrics(ep_last_step_out)
@@ -1037,62 +1274,29 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         "train_z0_stat": ep_z0_stat,
                     }
 
-                    val_m: dict[str, float] | None = None
+                    val_m: dict[str, Any] | None = None
                     if val_cache is not None and base_r10_metrics is not None:
-                        s_val_cpu, _ = _score_cached_dataset(
-                            trainer.wrapper,
-                            val_cache,
+                        val_m, is_healthy, sel_score = _evaluate_r10_selection(
+                            wrapper=trainer.wrapper,
+                            val_cache=val_cache,
+                            val_meta=val_meta,
+                            base_r10_metrics=base_r10_metrics,
+                            cur_z0_prof=ep_z0_prof,
+                            base_z0_prof=base_z0_prof,
                             device=dev,
-                            batch_size=max(bsz_c, 4096),
-                            include_delta_g=False,
-                        )
-                        val_m = _compute_val_scorecard_from_scores(
-                            s_val_cpu.numpy(),
-                            val_cache["s_tau_frozen"].numpy(),
-                            val_meta,
-                            val_cache["regime_obs_id"].numpy(),
-                            delta_clip=trainer.wrapper.delta_clip,
+                            batch_size=bsz_c,
+                            epoch=ep,
+                            n_epochs=n_epochs,
+                            step=trainer.step_count,
+                            tag="val_r10",
                         )
                         ep_record["val_metrics"] = val_m
-                        d_t1 = val_m["t_at_1pct_fpr"] - base_r10_metrics["t_at_1pct_fpr"]
-                        d_t01 = val_m["t_at_0p1pct_fpr"] - base_r10_metrics["t_at_0p1pct_fpr"]
-                        d_f30 = val_m["front30_t_at_1pct_fpr"] - base_r10_metrics["front30_t_at_1pct_fpr"]
-                        d_ch = val_m.get("Tau_vs_W184_Charm", float("nan")) - base_r10_metrics.get("Tau_vs_W184_Charm", float("nan"))
-                        d_ct = val_m.get("Charm_vs_Light_Contam_on_s_tau", float("nan")) - base_r10_metrics.get("Charm_vs_Light_Contam_on_s_tau", float("nan"))
-                        print(
-                            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [Phase2/val_r10] ep={ep + 1}/{n_epochs} "
-                            f"T@1%={val_m['t_at_1pct_fpr']:.4f}({d_t1:+.4f}) "
-                            f"T@0.1%={val_m['t_at_0p1pct_fpr']:.4f}({d_t01:+.4f}) "
-                            f"F30_T@1%={val_m['front30_t_at_1pct_fpr']:.4f}({d_f30:+.4f}) "
-                            f"Charm={val_m.get('Tau_vs_W184_Charm', float('nan')):.4f}({d_ch:+.4f}) "
-                            f"Contam={val_m.get('Charm_vs_Light_Contam_on_s_tau', float('nan')):.4f}({d_ct:+.4f}) "
-                            f"Z0_prof={ep_z0_prof:.4f}({ep_z0_prof - base_z0_prof:+.4f}) "
-                            f"sat={100.0 * val_m['dp_sat_frac']:.2f}% tsat={100.0 * val_m['dp_tail_sat_frac']:.2f}% "
-                            f"stdr={val_m['dp_std_ratio_all']:.3f}/{val_m['dp_std_ratio_bulk']:.3f}",
-                            flush=True,
-                        )
-                        is_healthy = (
-                            val_m["dp_sat_frac"] < 0.02
-                            and val_m["dp_tail_sat_frac"] < 0.05
-                            and 0.70 <= val_m["dp_std_ratio_all"] <= 1.40
-                            and 0.70 <= val_m["dp_std_ratio_bulk"] <= 1.40
-                            and val_m["dp_std"] >= 0.05
-                            and d_t1 >= -0.0010
-                            and d_t01 >= -0.0010
-                            and (np.isnan(d_ch) or d_ch >= -0.0020)
-                            and (np.isnan(d_ct) or d_ct >= -0.0050)
-                        )
-                        sel_score = (
-                            0.50 * d_t1
-                            + 0.50 * d_t01
-                            + (0.10 * d_f30 if np.isfinite(d_f30) else 0.0)
-                            + 0.002 * (ep_z0_prof - base_z0_prof)
-                        )
+                        val_eval_history.append(val_m)
                         if is_healthy and sel_score > best_sel_score and args.train_shards:
                             best_sel_score = sel_score
                             best_r10_epoch = ep + 1
+                            best_r10_step = trainer.step_count
                             best_r10_metrics = dict(val_m)
-                            best_r10_metrics["train_z0_prof"] = ep_z0_prof
                             best_r10_ckpt_path = _save_phase2_checkpoint(
                                 Path(args.output_dir) / "phase2_hydralora_best_r10.pt",
                                 trainer=trainer,
@@ -1105,7 +1309,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     epoch_history.append(ep_record)
 
                     # Fast saturation abort guard after epoch 1 (ep >= 1)
-                    check_sat = val_m["dp_sat_frac"] if val_m is not None else train_dp_stats["sat_frac"]
+                    check_sat = float(val_m["dp_sat_frac"]) if val_m is not None else train_dp_stats["sat_frac"]
                     if ep >= 1 and float(args.abort_sat_frac) > 0.0 and check_sat > float(args.abort_sat_frac):
                         aborted_saturation = True
                         print(
@@ -1134,15 +1338,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             "config_sha256": cfg.config_sha256(),
                             "wrapper_metadata": trainer.wrapper.wrapper_metadata(),
                             "nuis_storage": nuis_storage,
+                            "anchor_mode": anchor_mode,
+                            "sopa_bounded_score_mode": sopa_bounded_score_mode,
+                            "eval_every_steps": eval_every_steps,
                             "step0_diagnostics": step0_diagnostics,
                             "base_r10_metrics": base_r10_metrics,
                             "best_r10_epoch": best_r10_epoch,
+                            "best_r10_step": best_r10_step,
                             "best_r10_metrics": best_r10_metrics,
                             "best_r10_checkpoint": best_r10_ckpt_path,
                             "final_checkpoint": ckpt_path,
                             "aborted_saturation": aborted_saturation,
                             "last_metrics": last_metrics,
                             "epoch_history": epoch_history,
+                            "val_eval_history": val_eval_history,
                         },
                         indent=2,
                     ),
@@ -1166,14 +1375,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "delta_clip": delta_clip,
             "feature_mode": feature_mode,
             "nuis_storage": nuis_storage,
+            "anchor_mode": anchor_mode,
+            "sopa_bounded_score_mode": sopa_bounded_score_mode,
+            "eval_every_steps": eval_every_steps,
             "lr": lr,
             "grad_clip_norm": grad_clip_norm,
             "aborted_saturation": aborted_saturation,
             "step0_diagnostics": step0_diagnostics,
             "base_r10_metrics": base_r10_metrics,
             "best_r10_epoch": best_r10_epoch,
+            "best_r10_step": best_r10_step,
             "best_r10_metrics": best_r10_metrics,
             "best_r10_checkpoint": best_r10_ckpt_path,
+            "val_eval_count": len(val_eval_history),
             "last_metrics": last_metrics,
             "checkpoint": ckpt_path,
             "yaml_keys": sorted(raw_yaml.keys()),

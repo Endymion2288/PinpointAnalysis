@@ -2047,6 +2047,208 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
             for name, p in stage1.named_parameters():
                 self.assertTrue(torch.equal(p.detach(), w0_snap[name]), f"Stage-1 weight {name} drifted!")
 
+    def test_stage345_bounded_sopa_anti_contraction_and_zero_ema_freeze(self) -> None:
+        """Stage 345: Bounded-score SOPA anti-contraction (loss(0.4*s) > loss(1.0*s)) & gamma_s=1.0 zero-EMA-freeze."""
+        from analysis.flavour.gen6.losses_and_opt import HTSOPAPAUCLoss
+
+        torch.manual_seed(34501)
+        # 1. Pure bounded SOPA anti-contraction on separated scores: shrinking s -> 0.4*s increases loss!
+        n_pos, n_neg = 40, 360
+        is_tau = torch.zeros((n_pos + n_neg,), dtype=torch.bool)
+        is_tau[:n_pos] = True
+        s_sep = torch.cat([
+            torch.randn((n_pos,)) * 0.4 + 1.2,
+            torch.randn((n_neg,)) * 0.5 - 1.5,
+        ])
+        pos_idx = (torch.cumsum(is_tau.long(), dim=0) - 1).clamp_min(0)
+        meta_sep = {"is_tau": is_tau, "pos_idx": pos_idx, "ht_weight": torch.ones_like(s_sep)}
+
+        sopa_b = HTSOPAPAUCLoss(
+            n_pos_max=128,
+            bounded_score_mode=True,
+            score_center=-0.3,
+            score_temp=1.5,
+            margin=0.25,
+            band_lambdas=(0.04, 0.12),
+            gamma_s=1.0,
+        )
+        l_10 = float(sopa_b(s_sep, meta_sep).detach())
+        l_04 = float(sopa_b(0.4 * s_sep, meta_sep).detach())
+        self.assertGreater(l_04, l_10, f"Bounded SOPA failed anti-contraction on separated scores: l(0.4)={l_04} <= l(1.0)={l_10}")
+
+        # 2. Combined bounded SOPA + logit_l2 anchor anti-contraction on realistic negative-mean overlapping logits
+        n_tot = 1024
+        is_tau_r = torch.zeros((n_tot,), dtype=torch.bool)
+        is_tau_r[:92] = True
+        s_real = torch.randn((n_tot,)) * 1.3 - 2.9 + is_tau_r.float() * 1.4
+        meta_real = {
+            "is_tau": is_tau_r,
+            "pos_idx": (torch.cumsum(is_tau_r.long(), dim=0) - 1).clamp_min(0),
+            "ht_weight": torch.ones_like(s_real),
+        }
+
+        def _total_v3(c_scale: float) -> float:
+            sc = c_scale * s_real
+            dp = sc - s_real
+            tail_m = (s_real >= -0.30).float()
+            l_anc = (dp.pow(2).mean() + 1.5 * (dp.pow(2) * tail_m).sum() / tail_m.sum().clamp_min(1.0))
+            return float((0.50 * sopa_b(sc, meta_real) + 0.25 * l_anc).detach())
+
+        tot_10 = _total_v3(1.0)
+        tot_08 = _total_v3(0.8)
+        tot_06 = _total_v3(0.6)
+        tot_04 = _total_v3(0.4)
+        tot_02 = _total_v3(0.2)
+        self.assertGreater(tot_08, tot_10)
+        self.assertGreater(tot_06, tot_08)
+        self.assertGreater(tot_04, tot_06)
+        self.assertGreater(tot_02, tot_04)
+
+        # 3. gamma_s=1.0 zero-EMA-freeze: poisoned log_v_pos_state=+50.0 MUST NOT attenuate loss or gradient!
+        sopa_clean = HTSOPAPAUCLoss(n_pos_max=128, bounded_score_mode=True, gamma_s=1.0)
+        sopa_poison = HTSOPAPAUCLoss(n_pos_max=128, bounded_score_mode=True, gamma_s=1.0)
+        with torch.no_grad():
+            sopa_poison.log_v_pos_state.fill_(50.0)
+            sopa_poison.pos_seen.fill_(True)
+
+        s_a = s_sep.clone().requires_grad_(True)
+        s_b = s_sep.clone().requires_grad_(True)
+        la = sopa_clean(s_a, meta_sep)
+        lb = sopa_poison(s_b, meta_sep)
+        la.backward()
+        lb.backward()
+        self.assertAlmostEqual(float(la.detach()), float(lb.detach()), places=6)
+        self.assertLess(float((s_a.grad - s_b.grad).abs().max()), 1e-6)
+        self.assertGreater(float(s_b.grad.norm()), 1e-4)
+
+    def test_stage345_logit_l2_uniform_bulk_tail_curvature(self) -> None:
+        """Stage 345: logit_l2 anchor gives O(1) curvature across bulk & 1.5x extra tail curvature vs vanishing Bernoulli KL."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = _write_micro_yaml(Path(tmp) / "micro_anc.yaml")
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+            stage1 = PinpointGen6UnifiedNet(cfg).eval()
+            tr_l2 = train_phase2_tail.Phase2TailTrainer(stage1, rank=4, n_top_blocks=2, anchor_mode="logit_l2")
+            tr_kl = train_phase2_tail.Phase2TailTrainer(stage1, rank=4, n_top_blocks=2, anchor_mode="bernoulli_kl")
+
+            # 10 events: 8 bulk (s_tau = -4.0) + 2 tail (s_tau = +1.0)
+            s_base = torch.tensor([-4.0] * 8 + [1.0] * 2, dtype=torch.float32)
+            dp0 = torch.zeros_like(s_base, requires_grad=True)
+            l0 = tr_l2.compute_anchor_loss(s_base + dp0, s_base, dp0)
+            self.assertEqual(float(l0.detach()), 0.0)
+            g0 = torch.autograd.grad(l0, dp0, create_graph=True)[0]
+            self.assertEqual(float(g0.abs().max().detach()), 0.0)
+
+            # Exact Hessian diagonal at delta_phi = 0
+            h_bulk_l2 = float(torch.autograd.grad(g0[0], dp0, retain_graph=True)[0][0].detach())
+            h_tail_l2 = float(torch.autograd.grad(g0[8], dp0, retain_graph=False)[0][8].detach())
+            # Exact analytical values: bulk = 2/10 = 0.20, tail = 2/10 + 1.5*(2/2) = 1.70
+            self.assertAlmostEqual(h_bulk_l2, 0.20, places=5)
+            self.assertAlmostEqual(h_tail_l2, 1.70, places=5)
+
+            # Compare bulk curvature against Bernoulli KL (p(1-p)/N ~ 0.00176 -> >100x weaker!)
+            dp_kl = torch.zeros_like(s_base, requires_grad=True)
+            l_kl = tr_kl.compute_anchor_loss(s_base + dp_kl, s_base, dp_kl)
+            g_kl = torch.autograd.grad(l_kl, dp_kl, create_graph=True)[0]
+            h_bulk_kl = float(torch.autograd.grad(g_kl[0], dp_kl, retain_graph=False)[0][0].detach())
+            self.assertGreater(h_bulk_l2, 50.0 * h_bulk_kl)
+
+    def test_stage345_mid_epoch_eval_every_steps_and_val_shards_r11_rejection(self) -> None:
+        """Stage 345: mid-epoch --eval-every-steps saves best_r10.pt, removes dContam penalty, and rejects r11 val-shards."""
+        dev_str = self._test_device_str()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sh_r00 = _write_tiny_r3_shard(tmp_p / "r00", n_events=16, is_pure_ssl=False, seed=3451)
+            sh_r10 = _write_tiny_r3_shard(tmp_p / "r10", n_events=16, is_pure_ssl=False, seed=3452)
+            sh_r11 = _write_tiny_r3_shard(tmp_p / "r11", n_events=16, is_pure_ssl=False, seed=3453)
+            # Tag r10 and r11 manifests & r_mod20.npy accurately
+            for sh_dir, r_val in ((sh_r10, 10), (sh_r11, 11)):
+                np.save(sh_dir / "r_mod20.npy", np.full((16,), r_val, dtype=np.int64))
+                mf = json.loads((sh_dir / "manifest.json").read_text(encoding="utf-8"))
+                mf["r_mod20"] = r_val
+                (sh_dir / "manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+
+            # 1. Governance guard: r10 accepted, r11 rejected in non-smoke mode!
+            train_phase2_tail._assert_val_shards_are_r10([str(sh_r10)])
+            with self.assertRaises(ValueError):
+                train_phase2_tail._assert_val_shards_are_r10([str(sh_r11)])
+
+            cfg_path = _write_micro_yaml(tmp_p / "micro_s345.yaml")
+            with mock.patch.object(
+                train_phase2_tail,
+                "enforce_startup_governance",
+                return_value=(mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: False), {"mocked": True}),
+            ):
+                with self.assertRaises(ValueError):
+                    train_phase2_tail.main(
+                        [
+                            "--config", str(cfg_path),
+                            "--train-shards", str(sh_r00),
+                            "--val-shards", str(sh_r11),
+                            "--out-dir", str(tmp_p / "p2_reject_r11"),
+                            "--device", dev_str,
+                        ]
+                    )
+
+            # 2. Mid-epoch --eval-every-steps 2 with --max-steps 3 triggers mid-epoch eval at step=2 & saves best_r10.pt
+            #    AND verify lower Charm_vs_Light_Contam (-0.025) is NOT penalized when health & Tau_vs_W184_Charm pass!
+            out_dir = tmp_p / "p2_mid_eval"
+            fake_base = {
+                "t_at_1pct_fpr": 0.150,
+                "t_at_0p1pct_fpr": 0.050,
+                "front30_t_at_1pct_fpr": 0.170,
+                "Tau_vs_W184_Charm": 0.720,
+                "Charm_vs_Light_Contam_on_s_tau": 0.550,
+                "dp_sat_frac": 0.0,
+                "dp_tail_sat_frac": 0.0,
+                "dp_std_ratio_all": 1.0,
+                "dp_std_ratio_bulk": 1.0,
+                "dp_std": 0.0,
+            }
+            fake_mid = {
+                "t_at_1pct_fpr": 0.152,
+                "t_at_0p1pct_fpr": 0.052,
+                "front30_t_at_1pct_fpr": 0.171,
+                "Tau_vs_W184_Charm": 0.720,
+                "Charm_vs_Light_Contam_on_s_tau": 0.525,  # -0.025 lower BG charm contam -> MUST BE ALLOWED!
+                "dp_sat_frac": 0.001,
+                "dp_tail_sat_frac": 0.005,
+                "dp_std_ratio_all": 0.98,
+                "dp_std_ratio_bulk": 0.99,
+                "dp_std": 0.12,
+            }
+            call_n = {"k": 0}
+
+            def _mock_sc(*_a: object, **_kw: object) -> dict[str, float]:
+                call_n["k"] += 1
+                return dict(fake_base if call_n["k"] == 1 else fake_mid)
+
+            with mock.patch.object(train_phase2_tail, "_compute_val_scorecard_from_scores", side_effect=_mock_sc):
+                res = train_phase2_tail.main(
+                    [
+                        "--config", str(cfg_path),
+                        "--smoke-test-only",
+                        "--train-shards", str(sh_r00),
+                        "--val-shards", str(sh_r10),
+                        "--out-dir", str(out_dir),
+                        "--device", dev_str,
+                        "--batch-size", "4",
+                        "--cache-batch-size", "8",
+                        "--epochs", "1",
+                        "--max-steps", "3",
+                        "--eval-every-steps", "2",
+                        "--anchor-mode", "logit_l2",
+                        "--lambda-anchor", "0.25",
+                        "--log-every", "100",
+                    ]
+                )
+            self.assertEqual(res["steps_executed"], 3)
+            self.assertEqual(res["val_eval_count"], 1)
+            self.assertEqual(res["best_r10_step"], 2)
+            self.assertEqual(res["best_r10_epoch"], 1)
+            self.assertEqual(res["anchor_mode"], "logit_l2")
+            self.assertTrue(bool(res["best_r10_metrics"]["is_healthy"]))
+            self.assertTrue((out_dir / "phase2_hydralora_best_r10.pt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -984,6 +984,9 @@ class DynamicRNLALoss(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+_UNSET: Any = object()
+
+
 class HTSOPAPAUCLoss(nn.Module):
     """Horvitz-Thompson Dual-Band Overflow-Free SOPA-S pAUC Loss (arXiv:2203.00176).
 
@@ -993,8 +996,11 @@ class HTSOPAPAUCLoss(nn.Module):
     importance ratio `r_i = exp(clamp(L_batch - log_u_curr, -r_clip, +r_clip)).detach()`
     so `grad(r_i * lam * L_batch) = (lam / u_i^t) * grad(g_hat)` in steady state while
     `r_i >= exp(-4.0) = 0.0183` eliminates FP32 underflow freeze!
-    Uses C^1 Huberized squared-hinge (`huber_delta=2.0`) and logit-scale temperatures
-    `band_lambdas=(0.35, 0.85)` for the 0.1% and 1% FPR bands.
+    Supports Stage 345 Phase-2 v3 opt-in `bounded_score_mode=True` (default `False` for
+    backward compatibility): maps unbounded logits into `[0, 1]` via
+    `p = sigmoid((s_np - score_center) / score_temp)` matching arXiv:2203.00176's bounded
+    score contract (`margin=0.25`, `band_lambdas=(0.04, 0.12)`), and supports batch-direct
+    `gamma_s=1.0` (`r_i == 1.0`, zero stale EMA lag/freeze on large `B=2048` batches).
     CRITICAL GATE-A CONTRACT: `pos_idx` is read EXCLUSIVELY from `train_meta["pos_idx"]`,
     NEVER from `Gen6ObservableBatch`! Zero `.item()`/`.any()` syncs.
     """
@@ -1006,22 +1012,36 @@ class HTSOPAPAUCLoss(nn.Module):
         betas: tuple[float, float] = (0.001, 0.01),
         band_weights: tuple[float, float] = (0.55, 0.45),
         gamma_s: float = 0.20,
-        margin: float = 1.0,
+        margin: float | None = None,
         tau_dro: float = 10.0,
-        band_lambdas: tuple[float, float] | None = (0.35, 0.85),
+        band_lambdas: Any = _UNSET,
         huber_delta: float = 2.0,
         r_clip: float = 4.0,
+        bounded_score_mode: bool = False,
+        score_center: float = -0.3,
+        score_temp: float = 1.5,
     ) -> None:
         super().__init__()
         self.n_pos_max = int(n_pos_max)
         self.betas = betas
         self.band_weights = band_weights
         self.gamma_s = float(gamma_s)
-        self.margin = float(margin)
+        self.bounded_score_mode = bool(bounded_score_mode)
+        self.score_center = float(score_center)
+        self.score_temp = max(float(score_temp), 1e-4)
+        if margin is None:
+            self.margin = 0.25 if self.bounded_score_mode else 1.0
+        else:
+            self.margin = float(margin)
         self.tau_dro = float(tau_dro)
-        self.band_lambdas = (
-            tuple(float(x) for x in band_lambdas) if band_lambdas is not None else None
-        )
+        if band_lambdas is _UNSET:
+            self.band_lambdas: tuple[float, float] | None = (
+                (0.04, 0.12) if self.bounded_score_mode else (0.35, 0.85)
+            )
+        elif band_lambdas is None:
+            self.band_lambdas = None
+        else:
+            self.band_lambdas = tuple(float(x) for x in band_lambdas)
         self.huber_delta = float(huber_delta)
         self.r_clip = float(r_clip)
         # Log-domain per-positive running state log(u_pos) and first-visit mask
@@ -1070,8 +1090,15 @@ class HTSOPAPAUCLoss(nn.Module):
             w_pos_sum = w_pos.sum().clamp_min(1e-6)
             has_both = ((pos_m.sum() > 0.5) & (neg_m.sum() > 0.5)).float()
 
+            # Bounded-score probability map per arXiv:2203.00176 when bounded_score_mode=True
+            s_eval = (
+                torch.sigmoid((s - self.score_center) / self.score_temp)
+                if self.bounded_score_mode
+                else s
+            )
+
             # Pairwise C^1 Huberized squared-hinge margin loss l(s_i - s_j) for all (i, j)
-            diff = s[:, None] - s[None, :]  # (B, B)
+            diff = s_eval[:, None] - s_eval[None, :]  # (B, B)
             u_hinge = F.relu(self.margin - diff)  # (B, B)
             if self.huber_delta > 0.0:
                 dh = self.huber_delta
@@ -1090,6 +1117,7 @@ class HTSOPAPAUCLoss(nn.Module):
                 torch.full_like(s, -1e9),
             )
 
+            batch_direct = self.gamma_s >= 1.0 - 1e-6
             g_s = min(max(self.gamma_s, 1e-6), 1.0 - 1e-6)
             log_g = math.log(g_s)
             log_one_minus_g = math.log(1.0 - g_s)
@@ -1106,20 +1134,21 @@ class HTSOPAPAUCLoss(nn.Module):
                 log_u_batch = torch.logsumexp(pair_loss / lam + log_w_neg[None, :], dim=1)  # (B,)
                 log_u_batch_det = log_u_batch.detach()
 
-                log_u_prev = self.log_v_pos_state[pos_idx, b_idx].detach()
-                seen_prev = self.pos_seen[pos_idx, b_idx]
-                if self.gamma_s >= 1.0 - 1e-6:
+                if batch_direct:
+                    # Batch-direct SOPA (gamma_s == 1.0): exact r_i == 1.0 with zero EMA lag/freeze
                     log_u_curr = log_u_batch_det
+                    r_i = torch.ones_like(log_u_batch_det)
                 else:
+                    log_u_prev = self.log_v_pos_state[pos_idx, b_idx].detach()
+                    seen_prev = self.pos_seen[pos_idx, b_idx]
                     log_ema = torch.logaddexp(
                         log_one_minus_g + log_u_prev,
                         log_g + log_u_batch_det,
                     )
                     # First-visit initialization avoids upward warmup drift from 0.0
                     log_u_curr = torch.where(seen_prev, log_ema, log_u_batch_det)
-
-                # Stop-grad bounded importance ratio r_i = exp(clamp(L_batch - log_u_curr, -r_clip, +r_clip))
-                r_i = torch.exp((log_u_batch_det - log_u_curr).clamp(-self.r_clip, self.r_clip)).detach()
+                    # Stop-grad bounded importance ratio r_i = exp(clamp(L_batch - log_u_curr, -r_clip, +r_clip))
+                    r_i = torch.exp((log_u_batch_det - log_u_curr).clamp(-self.r_clip, self.r_clip)).detach()
 
                 with torch.no_grad():
                     # Deterministic zero-sync positive-only buffer update (immune to negative pos_idx collisions!)

@@ -41,7 +41,7 @@ dropout: 0.08
 optimizer:
   type: adamw_wsd_famo
   adamw_group:
-    lr: 2.0e-4
+    lr: 1.5e-4
     betas: [0.9, 0.98]
     weight_decay: 2.0e-2
     llrd_decay: 1.0
@@ -58,12 +58,20 @@ stage2_tail:
   use_s_base: false
   spectral_cap_head: true
   batch_size: 2048
-  epochs: 12
+  epochs: 4
+  eval_every_steps: 100
+  wsd_warmup_frac: 0.10
+  wsd_stable_frac: 0.40
+  sopa_bounded_score_mode: true
+  sopa_score_center: -0.3
+  sopa_score_temp: 1.5
+  sopa_margin: 0.25
   sopa_betas: [0.001, 0.01]
   sopa_band_weights: [0.55, 0.45]
-  sopa_band_lambdas: [0.35, 0.85]
+  sopa_band_lambdas: [0.04, 0.12]
   sopa_huber_delta: 2.0
-  sopa_gamma_s: 0.20
+  sopa_gamma_s: 1.0
+  anchor_mode: logit_l2
   martingale_g_cap: 5.5
   martingale_eta_tail: 0.25
   martingale_total_bg_mixture: true
@@ -72,10 +80,10 @@ stage2_tail:
   inferno_bandwidth_scale: 0.65
   inferno_scale_invariant: true
   inferno_tail_refined: true
-  lambda_sopa: 0.25
-  lambda_inferno: 0.15
-  lambda_mart: 0.50
-  lambda_kl: 1.00
+  lambda_sopa: 3.00
+  lambda_inferno: 0.60
+  lambda_mart: 0.10
+  lambda_anchor: 0.35
 schedule_wsd:
   phase1a_stable:
     dataset: gen6_oof_800k_k5
