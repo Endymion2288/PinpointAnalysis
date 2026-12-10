@@ -1,5 +1,8 @@
 # Pinpoint-Gen6 Research & Engineering Blueprint
 
+> [!IMPORTANT]
+> **2026-12-10 正式研究与投产主线切换至 `Gen7.3-Ultra`（`HEAD = 30a1d49`）**：经独立零上下文 `gemini-4-neon-xhigh` Line-1-to-EOF 终审（`#936` Group A + `#942` R2，`0` critical，`26/26` 核心文件签署 `pre_train_audit_signoff.json`）及双版本单测（`95/95` PyTorch `2.7.1` + `42/42` PyTorch `2.3.1`，`14/14` 历史 `config_sha256()` 比特一致），`Gen7.3-Ultra` 已正式合入主仓库并在未见 `r11_dev_val`（`N=252,667`）上于 **15/15 核心物理与顶点指标** 全面击败所有历史基线（含 `Gen7.2b`、`pilot_p0b`、`p0_clean_b16x8`、`pilot_a_ft`；`OOF_ECE = 0.0101–0.0127`），同时在 H100 NVL 上实测实现 **`67.3×` 训练 / `106.8×` 评估 / `31.0×` 端到端 8-epoch 加速**（`2h31m` vs `78.0h`，`0` NaN）。现行正式投产 Wave 1A–1D 矩阵、`Gen7.4` 物理前沿与封存解封阶梯请以 **[09_gen73_ultra_formal_research_plan.md](./09_gen73_ultra_formal_research_plan.md)** 为准（`seal_violations = 0`）。
+
 > **项目目标与 Priority #1 主线**：面向 **FASER Upgrade / PINPOINT** 混合靶中微子探测器（15 层（`6 Front + 6 Interm + 3 IPT`）`20.8000 × 22.8000 μm`、`10 μm` 厚无磁场 `G4_Si` ALICE ITS3 CMOS 硅像素径迹器 + 54 站钨/闪烁体量能器 + 3 通道 DAMPE 侧翼 + 95/100 mm 下游磁谱仪），将 **Priority #1 — 原生 `20.8 × 22.8 μm` 全像素分辨率完整利用（`Engine 0`，见 [08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md) 与 [fig5_full_pixel_resolution_pipeline.png](./figures/fig5_full_pixel_resolution_pipeline.png)）** 确立为最高优先级突破主线，并与粒子级跨模态关联、高吞吐无偏优化和零漂移尾部闭合（`Engines I–III`）并行推进，全面提升 `1%` 与 `0.1% FPR` 下的稀有 $\nu_\tau$ CC / $W^{184}$ Charm 鉴别与真实 2 吨 HL-LHC 无分箱发现显著度 $Z_{0,\text{sys}}^{2\text{t}}$，同时守住通用 4 类味校准、亚 `10–65 μm` 微顶点重建与 `Pinpoint_G4@48a9e3d` 物理迁移鲁棒性。
 >
 > **强制性训练前独立子代理逐行代码与物理审计红线（Hard Gate `G6-Audit` / `G1–G7`）**：自动化单元测试（6 套测试套件）是**必要条件，但绝非充分条件**。在向 HTCondor / Kubeflow 提交**任何**正式训练、预训练或大规模特征提取作业之前，所有新增或修改的 C++/Python 模块**必须**由一名**全新启动、零作者上下文（fresh subagent）**的独立审计代理执行 **Line 1 至 EOF 逐行审阅**，逐字交叉核验官方 `Pinpoint_G4` 源码、官方样本管线及仓库兄弟模块，全部通过 `G1–G7` 并签署 `pre_train_audit_signoff.json` 后方可投放算力（零豁免）。
@@ -8,12 +11,13 @@
 
 ---
 
-## 1. 交付物总索引（Deliverables `01`–`08` 与 5 幅英文技术图）
+## 1. 交付物总索引（Deliverables `01`–`09` 与 5 幅英文技术图）
 
-### 1.1 八大核心研究与工程文档（含 Priority #1 全像素专题 `08`）
+### 1.1 九大核心研究与工程文档（含现行 `Gen7.3-Ultra` 正式投产计划 `09` 与 Priority #1 全像素专题 `08`）
 
 | 编号 | 文件 | 定位与核心内容 |
 | :---: | :--- | :--- |
+| **09 (现行正式计划)** | **[09_gen73_ultra_formal_research_plan.md](./09_gen73_ultra_formal_research_plan.md)** | **`Gen7.3-Ultra` 正式研究与投产执行计划（`HEAD=30a1d49`）**：核验 `r11_dev_val` 15/15 全胜实测表与 H100 NVL 10-spec 吞吐/MFU（`67.3×` Train / `106.8×` Eval / `31.0×` E2E `2h31m`）；规定 **Wave 1A–1D** 精确投产运行矩阵与 Condor/Kubeflow 算力分配（`765k M=3` 去混杂、`2.55M` 全量 `12-ep` 旗舰、原生 `bf16` Phase-0C 与隔离 AMD `MI100` 压测、Phase-2 v3 零漂移尾部与冻结 `r10` 标定/异构集成）；明确 4 项基于 `Pinpoint_G4` 实证的 **`Gen7.4`** 物理前沿、去混杂守则与五阶封存解封阶梯。 |
 | **08 (P0)** | **[08_full_pixel_resolution_study.md](./08_full_pixel_resolution_study.md)** | **Priority #1 全像素分辨率深度专题研究（`Engine 0`）**：`Pinpoint_G4@dbbdb51/48a9e3d` 与 `r=0..9` 原始 ROOT 实测；证明 `>75%` $\tau$ 子体处于像素节距主导区（`61.3 GeV` $\to$ `7.3 μm` MCS、IP `8.7/5.8 μm`）；量化 E5-0B `16×–470×` 劣化与 `20.6%–74.7%` 截断；澄清 **`10 μm` 薄硅零单层倾角物理边界**；定型无损 `R3` 表示与 `Engine 0` 全像素前端及 `G1–G7` 训练前逐行审计规范。 |
 | **01** | [01_current_architecture_and_bottleneck_audit.md](./01_current_architecture_and_bottleneck_audit.md) | **现状架构、物理与历史统计深度审计**：逐行源码与 `Pinpoint_G4 (dbbdb51 → 48a9e3d)` 审计；新增 `20.8 × 22.8 μm` 全像素分辨率毁灭台账；系统回答 Q1–Q6；文档-代码不符表；Stage 97/328/329 历史失败根因复盘；`n=2` 预训练混杂与 Pass-1 `-12.1%` 偏置取证；全量数据治理账本。 |
 | **02** | [02_comprehensive_literature_review.md](./02_comprehensive_literature_review.md) | **2014–2026 前沿文献全景综述（重点 2024–2026）**：整合 **Priority #1 Direction P0（13 项新条目 + 交叉增强 `A17/C7/C11`）** 与 Direction A–E、Beyond-5 共 **83 组去重深度条目（120+ 篇实时核验文献）**；含英文 Mermaid 分类图谱、7 张主对比矩阵与 Pinpoint-Gen6 迁移风险矩阵。 |
