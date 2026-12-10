@@ -112,11 +112,17 @@ def extract_tail_features(
     fastmtt = _get_2d("fastmtt_v2_feat", 8)
     nomad_cos = _get_2d("nomad_cos_philH", 1)
 
-    # Translation-invariant 5D SV-PV flight vector
-    if "v_sv_mm" in stage1_out and "v_pv_mm" in stage1_out:
-        d_sv = stage1_out["v_sv_mm"].float() - stage1_out["v_pv_mm"].float()  # (B, 3)
+    # Translation-invariant 5D SV-PV flight vector (prefer direct dv_sv_mm when present to avoid z-cancellation)
+    if "dv_sv_mm" in stage1_out or ("v_sv_mm" in stage1_out and "v_pv_mm" in stage1_out):
+        d_sv = (
+            stage1_out["dv_sv_mm"].float()
+            if "dv_sv_mm" in stage1_out
+            else (stage1_out["v_sv_mm"].float() - stage1_out["v_pv_mm"].float())
+        )  # (B, 3)
         dist = torch.linalg.norm(d_sv, dim=-1).clamp(0.0, 1e4)
-        if "scale_pv_mm" in stage1_out:
+        if "scale_sv_mm" in stage1_out:
+            s_pv = stage1_out["scale_sv_mm"].float().clamp(1e-3, 1e3)
+        elif "scale_pv_mm" in stage1_out:
             s_pv = stage1_out["scale_pv_mm"].float().clamp(1e-3, 1e3)
         else:
             s_pv = torch.ones((bsz, 3), dtype=torch.float32, device=dev)
@@ -374,6 +380,11 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         nn.init.zeros_(self.tail_delta_head[-1].weight)
         nn.init.zeros_(self.tail_delta_head[-1].bias)
 
+    @property
+    def cfg(self) -> Any:
+        """Expose underlying frozen Stage-1 `Gen6Config` so evaluators inherit Gen7 routing/spec settings."""
+        return getattr(self.frozen_stage1_model, "cfg", getattr(self.frozen_stage1_model, "config", None))
+
     def wrapper_metadata(self) -> dict[str, Any]:
         """Return architecture metadata persisted in Phase-2 checkpoints for exact reload."""
         return {
@@ -457,7 +468,11 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
     def forward(self, batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """End-to-end inference/forward path with strict 0.0000 main-head drift guarantee."""
         with torch.no_grad():
-            main_out = self.frozen_stage1_model(batch)
+            main_out = (
+                self.frozen_stage1_model(batch, compute_lcag_logits=False)
+                if hasattr(self.frozen_stage1_model, "topodecay")
+                else self.frozen_stage1_model(batch)
+            )
             # Detach every Stage-1 output explicitly
             out: dict[str, torch.Tensor] = {
                 k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in main_out.items()
@@ -537,7 +552,15 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         s_nuis_list: list[torch.Tensor] = []
 
         shifts_dev = nu_det_shifts.to(dev, dtype=torch.float32) if nu_det_shifts is not None else None
+        shifts_cpu_rows = shifts_dev.detach().cpu().tolist() if shifts_dev is not None else []
         p_det = int(shifts_dev.shape[0]) if shifts_dev is not None else 0
+        supports_enc_cache = (
+            hasattr(self.frozen_stage1_model, "cal_encoder")
+            and hasattr(self.frozen_stage1_model, "spec_encoder")
+            and hasattr(self.frozen_stage1_model, "si_encoder")
+        )
+        supports_lcag_gate = hasattr(self.frozen_stage1_model, "topodecay")
+        use_fullpix_si = bool(getattr(self.frozen_stage1_model, "use_fullpix_si", False))
         t0 = time.perf_counter()
         batches_done = 0
 
@@ -554,8 +577,16 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             else:
                 nom_in = digitizer(batch, nu_det=None, eval_canonical=True)
 
+            want_nom_cache = supports_enc_cache and (shifts_dev is not None and p_det > 0) and (not raw_nom or digitizer is None)
             with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                nom_out = self.frozen_stage1_model(nom_in)
+                if want_nom_cache:
+                    nom_out = self.frozen_stage1_model(
+                        nom_in, compute_lcag_logits=False, _return_encoder_cache=True
+                    )
+                elif supports_lcag_gate:
+                    nom_out = self.frozen_stage1_model(nom_in, compute_lcag_logits=False)
+                else:
+                    nom_out = self.frozen_stage1_model(nom_in)
             h_nom_dev = self._extract_features(nom_out, nom_in).float()
             s_tau_dev = nom_out["s_tau"].float()
             h_nom_cpu = h_nom_dev.to(dtype=cache_dtype).cpu()
@@ -570,14 +601,75 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
             h_nuis_cpu: torch.Tensor | None = None
             s_nuis_cpu: torch.Tensor | None = None
             if shifts_dev is not None and p_det > 0:
+                # Build invariant dig(0) encoder cache (si_out, spec_out, cal_out) ONCE per batch
+                # so calorimeter-only shifts reuse invariant spec_out & (for centroid Si) si_out,
+                # and silicon-only shifts reuse invariant cal_out & spec_out with 0.0 bit diff!
+                dig0_cal_c: Mapping[str, torch.Tensor] | None = None
+                dig0_spec_c: Mapping[str, torch.Tensor] | None = None
+                dig0_si_c: Mapping[str, torch.Tensor] | None = None
+                if want_nom_cache:
+                    dig0_cal_c = nom_out.get("_cache_cal_out")
+                    dig0_spec_c = nom_out.get("_cache_spec_out")
+                    dig0_si_c = nom_out.get("_cache_si_out")
+
+                def _forward_with_inv_cache(b_in: Mapping[str, Any], sh_row: list[float]) -> dict[str, torch.Tensor]:
+                    # Guard against custom nuisance vectors with >6 columns (unknown perturbation axes)
+                    if not supports_enc_cache or dig0_spec_c is None or len(sh_row) > 6:
+                        return (
+                            self.frozen_stage1_model(b_in, compute_lcag_logits=False)
+                            if supports_lcag_gate
+                            else self.frozen_stage1_model(b_in)
+                        )
+                    # Indices 0..4 (birks, eh, escale, tts, dark) all perturb calorimeter bar_pe_sat/bar_time_ns!
+                    # Index 4 (dark) also perturbs silicon cl_morph_feat[:, 5]; index 5 (sct) perturbs spec (+ cal desat).
+                    cal_changed = any(abs(sh_row[idx_c]) > 0.0 for idx_c in range(min(5, len(sh_row))))
+                    si_changed = len(sh_row) > 4 and abs(sh_row[4]) > 0.0
+                    spec_changed = len(sh_row) > 5 and abs(sh_row[5]) > 0.0
+                    is_g7_spec = bool(getattr(self.frozen_stage1_model, "_is_g7_spec", False))
+                    pre_spec = (
+                        dig0_spec_c
+                        if ((not spec_changed) and ((not is_g7_spec) or (not cal_changed)))
+                        else None
+                    )
+                    pre_cal = dig0_cal_c if ((not cal_changed) and (not spec_changed)) else None
+                    # CleanDualSiEncoder does not read cal_coarse_axis / cal_front_bar_e -> si_out is
+                    # strictly invariant to calorimeter shifts; FullPixFrontend reads cal_out when cal changes.
+                    pre_si = (
+                        dig0_si_c
+                        if ((not si_changed) and (not spec_changed) and ((not use_fullpix_si) or (not cal_changed)))
+                        else None
+                    )
+                    return self.frozen_stage1_model(
+                        b_in,
+                        compute_lcag_logits=False,
+                        _precomputed_cal_out=pre_cal,
+                        _precomputed_spec_out=pre_spec,
+                        _precomputed_si_out=pre_si,
+                    )
+
                 if nuis_storage == "delta":
                     # Baseline dig(0) pass so dig(0) offset cancels identically in dh_k = h(dig(+e_k)) - h(dig(0))
                     if digitizer is not None:
-                        dig0_in = digitizer(batch, nu_det=None, eval_canonical=True)
-                        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                            out_dig0 = self.frozen_stage1_model(dig0_in)
-                        h_dig0 = self._extract_features(out_dig0, dig0_in).float()
-                        s_dig0 = out_dig0["s_tau"].float()
+                        if raw_nom:
+                            dig0_in = digitizer(batch, nu_det=None, eval_canonical=True)
+                            with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                                if supports_enc_cache:
+                                    out_dig0 = self.frozen_stage1_model(
+                                        dig0_in, compute_lcag_logits=False, _return_encoder_cache=True
+                                    )
+                                elif supports_lcag_gate:
+                                    out_dig0 = self.frozen_stage1_model(dig0_in, compute_lcag_logits=False)
+                                else:
+                                    out_dig0 = self.frozen_stage1_model(dig0_in)
+                            h_dig0 = self._extract_features(out_dig0, dig0_in).float()
+                            s_dig0 = out_dig0["s_tau"].float()
+                            if supports_enc_cache:
+                                dig0_cal_c = out_dig0.get("_cache_cal_out")
+                                dig0_spec_c = out_dig0.get("_cache_spec_out")
+                                dig0_si_c = out_dig0.get("_cache_si_out")
+                        else:
+                            h_dig0 = h_nom_dev
+                            s_dig0 = s_tau_dev
                     else:
                         h_dig0 = h_nom_dev
                         s_dig0 = s_tau_dev
@@ -588,7 +680,7 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                         sh = shifts_dev[k_idx].unsqueeze(0).expand(bsz, -1)
                         b_plus = digitizer(batch, nu_det=sh, eval_canonical=True) if digitizer is not None else batch
                         with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                            out_p = self.frozen_stage1_model(b_plus)
+                            out_p = _forward_with_inv_cache(b_plus, shifts_cpu_rows[k_idx])
                         h_p = self._extract_features(out_p, b_plus).float()
                         s_p = out_p["s_tau"].float()
                         dh_list.append((h_p - h_dig0).to(dtype=cache_dtype))
@@ -596,6 +688,16 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                     h_nuis_cpu = torch.stack(dh_list, dim=1).to(dtype=cache_dtype).cpu()  # (B, P_det, D)
                     s_nuis_cpu = torch.stack(ds_list, dim=1).float().cpu()  # (B, P_det)
                 else:
+                    if supports_enc_cache and dig0_spec_c is None and digitizer is not None:
+                        dig0_in = digitizer(batch, nu_det=None, eval_canonical=True)
+                        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+                            out_dig0 = self.frozen_stage1_model(
+                                dig0_in, compute_lcag_logits=False, _return_encoder_cache=True
+                            )
+                        dig0_cal_c = out_dig0.get("_cache_cal_out")
+                        dig0_spec_c = out_dig0.get("_cache_spec_out")
+                        dig0_si_c = out_dig0.get("_cache_si_out")
+
                     pm_h_pairs = []
                     pm_s_pairs = []
                     for k_idx in range(p_det):
@@ -607,8 +709,8 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                             b_plus = batch
                             b_minus = batch
                         with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                            out_p = self.frozen_stage1_model(b_plus)
-                            out_m = self.frozen_stage1_model(b_minus)
+                            out_p = _forward_with_inv_cache(b_plus, shifts_cpu_rows[k_idx])
+                            out_m = _forward_with_inv_cache(b_minus, shifts_cpu_rows[k_idx])
                         h_p = self._extract_features(out_p, b_plus).to(dtype=cache_dtype)
                         h_m = self._extract_features(out_m, b_minus).to(dtype=cache_dtype)
                         s_p = out_p["s_tau"].float()

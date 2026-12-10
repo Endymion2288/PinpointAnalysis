@@ -51,6 +51,11 @@ PIXEL_THR_MIP = PIXEL_THR_KEV / PIXEL_MIP_MEDIAN_KEV  # 0.360 / 3.08 = 0.1168831
 PIXEL_ELECTRONS_PER_MIP = PIXEL_MIP_MEDIAN_KEV / 0.0036  # ~855.5556 e-/MIP
 PIXEL_BASE_ENC_E_48A9E3D = 10.0
 
+# Exact Pinpoint_G4 two-magnet & Magnet-0 constants verified against MagneticField.hh (+0.57 T)
+SAGITTA_CONST_G7_GEV_MM = 100.8202
+MAGNET0_DY_G7_GEV_MM = 221.1295
+MAGNET0_DTY_G7_GEV_RAD = 0.256323
+
 
 def _make_torch_generator(device: torch.device, rng_seed: int | None) -> torch.Generator | None:
     if rng_seed is None:
@@ -150,6 +155,270 @@ def dedup_spectrometer_hits_0p1mm(
         merged_xy = torch.bmm(assign_w, xy) / denom
         out_xy = torch.where(new_valid.unsqueeze(-1), merged_xy, torch.zeros_like(xy))
     return out_xy.to(spec_xy_mm.dtype), spec_station, new_valid
+
+
+def dedup_spectrometer_hits_0p1mm_stratified(
+    spec_xy_mm: torch.Tensor,
+    spec_station: torch.Tensor,
+    spec_valid: torch.Tensor,
+    *,
+    radius_mm: float = 0.1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-station `(B*3, 32, 32)` vectorized `0.1 mm` spectrometer deduplication for `S=96` slots.
+
+    Partitions hits into `3` per-station blocks of `32` (`5` boolean squaring steps, `9x` smaller
+    than `96x96`) with ZERO host syncs. Falls back to `dedup_spectrometer_hits_0p1mm` when `S <= 32`.
+    """
+    bsz, n_slots, _ = spec_xy_mm.shape
+    if n_slots <= 32:
+        return dedup_spectrometer_hits_0p1mm(spec_xy_mm, spec_station, spec_valid, radius_mm=radius_mm)
+
+    dev = spec_xy_mm.device
+    xy = spec_xy_mm.to(torch.float32)
+    st = spec_station.to(torch.long).clamp(0, 2)
+    valid = spec_valid.to(torch.bool)
+    k_per_st = 32
+    r_bore = torch.hypot(xy[..., 0] - float(MAGNET_BORE_X_MM), xy[..., 1] - float(MAGNET_BORE_Y_MM))
+    big = torch.full_like(r_bore, 1e6)
+    b_ar = torch.arange(bsz, device=dev).unsqueeze(1)
+
+    xy_blocks: list[torch.Tensor] = []
+    st_blocks: list[torch.Tensor] = []
+    val_blocks: list[torch.Tensor] = []
+    k_eff = min(n_slots, k_per_st)
+    for s_id in (0, 1, 2):
+        m_s = valid & (st == s_id)
+        key_s = torch.where(m_s, r_bore, big)
+        _, top_idx = torch.topk(key_s, k=k_eff, dim=1, largest=False)
+        xy_s = xy[b_ar, top_idx]
+        val_s = m_s[b_ar, top_idx]
+        st_s = torch.full((bsz, k_eff), s_id, dtype=spec_station.dtype, device=dev)
+        if k_eff < k_per_st:
+            pad_n = k_per_st - k_eff
+            xy_s = torch.cat([xy_s, torch.zeros((bsz, pad_n, 2), dtype=xy_s.dtype, device=dev)], dim=1)
+            val_s = torch.cat([val_s, torch.zeros((bsz, pad_n), dtype=torch.bool, device=dev)], dim=1)
+            st_s = torch.cat([st_s, torch.full((bsz, pad_n), s_id, dtype=spec_station.dtype, device=dev)], dim=1)
+        xy_blocks.append(xy_s)
+        st_blocks.append(st_s)
+        val_blocks.append(val_s)
+
+    xy_3 = torch.stack(xy_blocks, dim=1).reshape(bsz * 3, k_per_st, 2)
+    st_3 = torch.stack(st_blocks, dim=1).reshape(bsz * 3, k_per_st)
+    val_3 = torch.stack(val_blocks, dim=1).reshape(bsz * 3, k_per_st)
+    d_xy, d_st, d_val = dedup_spectrometer_hits_0p1mm(xy_3, st_3, val_3, radius_mm=radius_mm)
+    return (
+        d_xy.view(bsz, 3 * k_per_st, 2).to(spec_xy_mm.dtype),
+        d_st.view(bsz, 3 * k_per_st),
+        d_val.view(bsz, 3 * k_per_st),
+    )
+
+
+def extract_top4_inbore_tracks_g7(
+    spec_xy_mm: torch.Tensor,
+    spec_station: torch.Tensor,
+    spec_valid: torch.Tensor,
+    *,
+    max_tracks: int = 4,
+) -> dict[str, torch.Tensor]:
+    """Gen7 Module C single-pass `max(p)` top-`K=4` disjoint in-bore spectrometer track finder.
+
+    Physics (verified verbatim against `Pinpoint_G4` `B_x = +0.57 T`):
+      - Per-station closest-to-bore (`r < 95.0 mm`) `K_s = 16` hits -> `16^3 = 4,096` triplets.
+      - Tight collinearity cut `dx < 3.0 mm` (`4.2 sigma` of `sigma_x = 0.58 mm`) with automatic
+        per-event `dx < 5.0 mm` fallback ONLY when zero triplets pass `< 3.0 mm`, and `|sy| < 35.0 mm`.
+      - Score `|sy| + 0.02 * dx` (`argmin` == `max(p)`!), fixing legacy `argmin(|dx|)` corruption.
+      - Exact 4-step greedy disjoint mask over `(i0, i1, i2)` (zero `.item()`/`.any()` syncs).
+      - `q_phys = -sign(sy)`, `p = clamp(100.8202 / max(|sy|, 0.042), 0.5, 2400.0)`.
+    """
+    bsz, n_slots, _ = spec_xy_mm.shape
+    dev = spec_xy_mm.device
+    k_trk = int(max_tracks)
+    if n_slots == 0:
+        z_f = torch.zeros((bsz,), dtype=torch.float32, device=dev)
+        return {
+            "trk_xy0": torch.zeros((bsz, k_trk, 2), dtype=torch.float32, device=dev),
+            "trk_dir": torch.zeros((bsz, k_trk, 3), dtype=torch.float32, device=dev),
+            "trk_txty": torch.zeros((bsz, k_trk, 2), dtype=torch.float32, device=dev),
+            "trk_p_gev": torch.zeros((bsz, k_trk), dtype=torch.float32, device=dev),
+            "trk_qp": torch.zeros((bsz, k_trk), dtype=torch.float32, device=dev),
+            "trk_q": torch.zeros((bsz, k_trk), dtype=torch.float32, device=dev),
+            "trk_sy_mm": torch.zeros((bsz, k_trk), dtype=torch.float32, device=dev),
+            "trk_valid": torch.zeros((bsz, k_trk), dtype=torch.bool, device=dev),
+            "n_inbore_trks": z_f,
+            "in_bore": torch.zeros((bsz, 0), dtype=torch.bool, device=dev),
+            "non_bore": torch.zeros((bsz, 0), dtype=torch.bool, device=dev),
+            "xy0_k": torch.zeros((bsz, 0, 2), dtype=torch.float32, device=dev),
+            "v0_k": torch.zeros((bsz, 0), dtype=torch.bool, device=dev),
+        }
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        xy = spec_xy_mm.to(torch.float32)
+        st = spec_station.to(torch.long).clamp(0, 2)
+        valid = spec_valid.to(torch.bool)
+
+        r_bore = torch.hypot(xy[..., 0] - float(MAGNET_BORE_X_MM), xy[..., 1] - float(MAGNET_BORE_Y_MM))
+        in_bore = valid & (r_bore < float(IN_BORE_R_MAX_MM))
+        non_bore = valid & (r_bore > 100.0)
+
+        k_cap = min(n_slots, 16)
+        big = torch.full_like(r_bore, 1e6)
+        b_ar = torch.arange(bsz, device=dev).unsqueeze(1)
+        st_xy: list[torch.Tensor] = []
+        st_val: list[torch.Tensor] = []
+        for s_id in (0, 1, 2):
+            m_s = in_bore & (st == s_id)
+            r_s = torch.where(m_s, r_bore, big)
+            _, top_idx = torch.topk(r_s, k=k_cap, dim=1, largest=False)
+            st_xy.append(xy[b_ar, top_idx])   # (B, K_s, 2)
+            st_val.append(m_s[b_ar, top_idx]) # (B, K_s)
+
+        xy0_k, xy1_k, xy2_k = st_xy[0], st_xy[1], st_xy[2]
+        v0_k, v1_k, v2_k = st_val[0], st_val[1], st_val[2]
+
+        z0, z1, z2 = TRACKER_Z_MM
+        alpha = float((z1 - z0) / (z2 - z0))  # 0.5
+        dz02 = float(z2 - z0)                 # 2380.0 mm
+        dz01 = float(z1 - z0)                 # 1190.0 mm
+
+        x0_g = xy0_k[:, :, None, None, 0]
+        y0_g = xy0_k[:, :, None, None, 1]
+        x1_g = xy1_k[:, None, :, None, 0]
+        y1_g = xy1_k[:, None, :, None, 1]
+        x2_g = xy2_k[:, None, None, :, 0]
+        y2_g = xy2_k[:, None, None, :, 1]
+
+        x1_pred = x0_g + alpha * (x2_g - x0_g)
+        y1_pred = y0_g + alpha * (y2_g - y0_g)
+        dx_mat = (x1_g - x1_pred).abs()
+        sy_mat = y1_g - y1_pred
+
+        base_ok = v0_k[:, :, None, None] & v1_k[:, None, :, None] & v2_k[:, None, None, :] & (sy_mat.abs() < 35.0)
+        trip_tight = base_ok & (dx_mat < 3.0)
+        trip_loose = base_ok & (dx_mat < 5.0)
+        has_tight = trip_tight.reshape(bsz, -1).sum(dim=1) > 0
+        trip_ok = torch.where(has_tight.view(bsz, 1, 1, 1), trip_tight, trip_loose)
+
+        # Gen7 max(p) leading-track score: |sy| + 0.02 * dx
+        score_base = sy_mat.abs() + 0.02 * dx_mat
+        inf_score = torch.full_like(score_base, 1e6)
+
+        used0 = torch.zeros((bsz, k_cap), dtype=torch.bool, device=dev)
+        used1 = torch.zeros((bsz, k_cap), dtype=torch.bool, device=dev)
+        used2 = torch.zeros((bsz, k_cap), dtype=torch.bool, device=dev)
+        k_ar = torch.arange(k_cap, device=dev, dtype=torch.long).unsqueeze(0)
+        b_idx = torch.arange(bsz, device=dev, dtype=torch.long)
+
+        t_xy0: list[torch.Tensor] = []
+        t_dir: list[torch.Tensor] = []
+        t_txty: list[torch.Tensor] = []
+        t_p: list[torch.Tensor] = []
+        t_qp: list[torch.Tensor] = []
+        t_q: list[torch.Tensor] = []
+        t_sy: list[torch.Tensor] = []
+        t_val: list[torch.Tensor] = []
+
+        for _ in range(k_trk):
+            avail = (
+                trip_ok
+                & (~used0[:, :, None, None])
+                & (~used1[:, None, :, None])
+                & (~used2[:, None, None, :])
+            )
+            has_k = avail.reshape(bsz, -1).sum(dim=1) > 0
+            sc_k = torch.where(avail, score_base, inf_score).reshape(bsz, -1)
+            best_flat = sc_k.argmin(dim=1)
+
+            i0 = torch.div(best_flat, k_cap * k_cap, rounding_mode="floor")
+            rem = best_flat % (k_cap * k_cap)
+            i1 = torch.div(rem, k_cap, rounding_mode="floor")
+            i2 = rem % k_cap
+
+            used0 = used0 | ((k_ar == i0.unsqueeze(1)) & has_k.unsqueeze(1))
+            used1 = used1 | ((k_ar == i1.unsqueeze(1)) & has_k.unsqueeze(1))
+            used2 = used2 | ((k_ar == i2.unsqueeze(1)) & has_k.unsqueeze(1))
+
+            p0 = xy0_k[b_idx, i0]
+            p1 = xy1_k[b_idx, i1]
+            p2 = xy2_k[b_idx, i2]
+
+            sy_k = p1[:, 1] - (p0[:, 1] + alpha * (p2[:, 1] - p0[:, 1]))
+            q_k = torch.where(sy_k >= 0.0, -1.0, 1.0)
+            p_k = torch.clamp(float(SAGITTA_CONST_G7_GEV_MM) / sy_k.abs().clamp_min(0.042), 0.5, 2400.0)
+            has_kf = has_k.float()
+            p_k = p_k * has_kf
+            qp_k = (q_k / p_k.clamp_min(4.0)) * has_kf
+
+            tx_k = ((p2[:, 0] - p0[:, 0]) / dz02).clamp(-0.5, 0.5) * has_kf
+            ty_k = ((-3.0 * p0[:, 1] + 4.0 * p1[:, 1] - p2[:, 1]) / (2.0 * dz01)).clamp(-0.5, 0.5) * has_kf
+            inv_n = torch.rsqrt(1.0 + tx_k * tx_k + ty_k * ty_k)
+            dir_k = torch.stack([tx_k * inv_n, ty_k * inv_n, inv_n], dim=-1) * has_kf.unsqueeze(-1)
+
+            t_xy0.append(torch.where(has_k.unsqueeze(-1), p0, torch.zeros_like(p0)))
+            t_dir.append(dir_k)
+            t_txty.append(torch.stack([tx_k, ty_k], dim=-1))
+            t_p.append(p_k)
+            t_qp.append(qp_k)
+            t_q.append(q_k * has_kf)
+            t_sy.append(sy_k * has_kf)
+            t_val.append(has_k)
+
+        trk_xy0 = torch.stack(t_xy0, dim=1)      # (B, K, 2)
+        trk_dir = torch.stack(t_dir, dim=1)      # (B, K, 3)
+        trk_txty = torch.stack(t_txty, dim=1)    # (B, K, 2)
+        trk_p = torch.stack(t_p, dim=1)          # (B, K)
+        trk_qp = torch.stack(t_qp, dim=1)        # (B, K)
+        trk_q = torch.stack(t_q, dim=1)          # (B, K)
+        trk_sy = torch.stack(t_sy, dim=1)        # (B, K)
+        trk_valid = torch.stack(t_val, dim=1)    # (B, K) bool
+        n_inbore_trks = trk_valid.float().sum(dim=1)
+
+        return {
+            "trk_xy0": trk_xy0,
+            "trk_dir": trk_dir,
+            "trk_txty": trk_txty,
+            "trk_p_gev": trk_p,
+            "trk_qp": trk_qp,
+            "trk_q": trk_q,
+            "trk_sy_mm": trk_sy,
+            "trk_valid": trk_valid,
+            "n_inbore_trks": n_inbore_trks,
+            "in_bore": in_bore,
+            "non_bore": non_bore,
+            "xy0_k": xy0_k,
+            "v0_k": v0_k,
+        }
+
+
+def recompute_spec_feat_clean_3d_g7(
+    spec_xy_mm: torch.Tensor,
+    spec_station: torch.Tensor,
+    spec_valid: torch.Tensor,
+) -> torch.Tensor:
+    """Gen7 Module C canonical 10D `spec_feat_clean` using exact `max(p)` leading-track selection."""
+    tr = extract_top4_inbore_tracks_g7(spec_xy_mm, spec_station, spec_valid, max_tracks=4)
+    has_trk = tr["trk_valid"][:, 0]
+    p_gev = tr["trk_p_gev"][:, 0]
+    q_over_p = tr["trk_qp"][:, 0]
+    u0 = tr["trk_dir"][:, 0]
+    pmu_x = p_gev * u0[:, 0]
+    pmu_y = p_gev * u0[:, 1]
+    n_in = tr["in_bore"].to(torch.float32).sum(dim=1) / 16.0
+    n_non = tr["non_bore"].to(torch.float32).sum(dim=1) / 16.0
+    return torch.stack(
+        [
+            has_trk.to(torch.float32),
+            n_in,
+            n_non,
+            torch.log1p(p_gev) / 8.0,
+            q_over_p,
+            u0[:, 0],
+            u0[:, 1],
+            u0[:, 2],
+            pmu_x / 100.0,
+            pmu_y / 100.0,
+        ],
+        dim=-1,
+    )
 
 
 def recompute_spec_feat_clean_3d(
@@ -298,6 +567,7 @@ class DifferentiablePinpointDigitizer(nn.Module):
         enable_renyi_time_cleanse: bool = True,
         input_already_saturated: bool = False,
         input_already_has_enc: bool = False,
+        gen7_spec_mode: str = "legacy_32",
     ) -> None:
         super().__init__()
         self.sipm_npix = float(sipm_npix)
@@ -311,6 +581,7 @@ class DifferentiablePinpointDigitizer(nn.Module):
         self.enable_renyi_time_cleanse = bool(enable_renyi_time_cleanse)
         self.input_already_saturated = bool(input_already_saturated)
         self.input_already_has_enc = bool(input_already_has_enc)
+        self.gen7_spec_mode = str(gen7_spec_mode)
 
     def _renyi_3rd_pe_time(
         self,
@@ -485,7 +756,9 @@ class DifferentiablePinpointDigitizer(nn.Module):
                 if "bar_cu_seqlens" in batch:
                     cu = batch["bar_cu_seqlens"].to(device=device, dtype=torch.long)
                     counts = (cu[1:] - cu[:-1]).clamp_min(0)
-                    ev_id = torch.repeat_interleave(torch.arange(bsz, device=device), counts)
+                    ev_id = torch.repeat_interleave(
+                        torch.arange(bsz, device=device), counts, output_size=n_bars
+                    )
                 else:
                     ev_id = torch.zeros(n_bars, device=device, dtype=torch.long)
                 prov_b = prov_ev[ev_id]
@@ -504,25 +777,40 @@ class DifferentiablePinpointDigitizer(nn.Module):
                 digitized_csr = True
 
         # 2. Calorimeter dense grid path: derive directly from digitized CSR if both present (zero RNG desync!)
-        if "scint_pe_grid" in batch and "scint_time_grid" in batch:
+        if "scint_pe_grid" in batch:
+            has_tm_grid = "scint_time_grid" in batch
             if digitized_csr and "bar_station" in batch and "bar_view_idx" in batch and "bar_cu_seqlens" in batch:
-                from analysis.flavour.gen6.data_pipeline import scatter_bar_csr_to_dense_3d
-
                 enc_mode = str(batch.get("bar_view_idx_encoding", "linear40"))
-                pe_g_new, tm_g_new, val_g_new = scatter_bar_csr_to_dense_3d(
-                    out["bar_pe_sat"],
-                    out["bar_time_ns"],
-                    batch["bar_station"],
-                    batch["bar_view_idx"],
-                    batch["bar_cu_seqlens"],
-                    view_idx_encoding="bit6" if enc_mode == "bit6" else "linear40",
-                )
-                out["scint_pe_grid"] = pe_g_new
-                out["scint_time_grid"] = tm_g_new
-                out["scint_valid_grid"] = val_g_new
+                enc_lit = "bit6" if enc_mode == "bit6" else "linear40"
+                if has_tm_grid:
+                    from analysis.flavour.gen6.data_pipeline import scatter_bar_csr_to_dense_3d
+
+                    pe_g_new, tm_g_new, val_g_new = scatter_bar_csr_to_dense_3d(
+                        out["bar_pe_sat"],
+                        out["bar_time_ns"],
+                        batch["bar_station"],
+                        batch["bar_view_idx"],
+                        batch["bar_cu_seqlens"],
+                        view_idx_encoding=enc_lit,
+                    )
+                    out["scint_pe_grid"] = pe_g_new
+                    out["scint_time_grid"] = tm_g_new
+                    out["scint_valid_grid"] = val_g_new
+                else:
+                    from analysis.flavour.gen6.data_pipeline import scatter_bar_csr_to_pe_valid_3d
+
+                    pe_g_new, val_g_new = scatter_bar_csr_to_pe_valid_3d(
+                        out["bar_pe_sat"],
+                        batch["bar_station"],
+                        batch["bar_view_idx"],
+                        batch["bar_cu_seqlens"],
+                        view_idx_encoding=enc_lit,
+                    )
+                    out["scint_pe_grid"] = pe_g_new
+                    out["scint_valid_grid"] = val_g_new
             else:
                 g_pe = batch["scint_pe_grid"]
-                g_tm = batch["scint_time_grid"]
+                g_tm = batch["scint_time_grid"] if has_tm_grid else torch.zeros_like(g_pe)
                 prov_g = prov_ev.view(bsz, 1, 1, 1).expand_as(g_pe)
                 sat_g = sat_ev.view(bsz, 1, 1, 1).expand_as(g_pe)
                 nb = nu[:, 0].view(bsz, 1, 1, 1).expand_as(g_pe) if nu is not None else None
@@ -538,7 +826,8 @@ class DifferentiablePinpointDigitizer(nn.Module):
                     pe_g_new = torch.where(v_g, pe_g_new, torch.zeros_like(pe_g_new))
                     tm_g_new = torch.where(v_g, tm_g_new, torch.full_like(tm_g_new, -10.0))
                 out["scint_pe_grid"] = pe_g_new
-                out["scint_time_grid"] = tm_g_new
+                if has_tm_grid:
+                    out["scint_time_grid"] = tm_g_new
 
         # 3. Silicon single-ENC guard + differentiable nu_det[:, 4] dark baseline modulation
         if "cl_morph_feat" in batch:
@@ -555,7 +844,9 @@ class DifferentiablePinpointDigitizer(nn.Module):
                     ev_ids_act = batch["active_si_idx"].to(device=device, dtype=torch.long)
                 else:
                     ev_ids_act = torch.arange(min(n_act, bsz), device=device, dtype=torch.long)
-                cl_ev = torch.repeat_interleave(ev_ids_act[:n_act], counts).clamp(0, max(bsz - 1, 0))
+                cl_ev = torch.repeat_interleave(
+                    ev_ids_act[:n_act], counts, output_size=n_cl
+                ).clamp(0, max(bsz - 1, 0))
                 if need_enc:
                     already_enc = enc_ev[cl_ev]
                     enc_mip = PIXEL_BASE_ENC_E_48A9E3D / PIXEL_ELECTRONS_PER_MIP
@@ -571,12 +862,23 @@ class DifferentiablePinpointDigitizer(nn.Module):
 
         # 4. Spectrometer 0.1 mm same-station dedup + 17/580 um SCT smearing + canonical 3D pmu_xyz update
         if "spec_xy_mm" in batch and "spec_station" in batch and "spec_valid" in batch:
-            s_xy, s_st, s_val = dedup_spectrometer_hits_0p1mm(
-                batch["spec_xy_mm"],
-                batch["spec_station"],
-                batch["spec_valid"],
-                radius_mm=self.sct_dedup_radius_mm,
+            use_g7_spec = (self.gen7_spec_mode == "stratified_96_multitrk") or (
+                int(batch["spec_xy_mm"].shape[1]) > 32
             )
+            if use_g7_spec:
+                s_xy, s_st, s_val = dedup_spectrometer_hits_0p1mm_stratified(
+                    batch["spec_xy_mm"],
+                    batch["spec_station"],
+                    batch["spec_valid"],
+                    radius_mm=self.sct_dedup_radius_mm,
+                )
+            else:
+                s_xy, s_st, s_val = dedup_spectrometer_hits_0p1mm(
+                    batch["spec_xy_mm"],
+                    batch["spec_station"],
+                    batch["spec_valid"],
+                    radius_mm=self.sct_dedup_radius_mm,
+                )
             if self.enforce_sct_smearing:
                 sct_mult = torch.exp(0.15 * nu[:, 5]).view(bsz, 1, 1) if nu is not None else 1.0
                 if eval_canonical and gen is None:
@@ -594,7 +896,43 @@ class DifferentiablePinpointDigitizer(nn.Module):
             out["spec_xy_mm"] = s_xy
             out["spec_station"] = s_st
             out["spec_valid"] = s_val
-            out["spec_feat_clean"] = recompute_spec_feat_clean_3d(s_xy, s_st, s_val)
+            if use_g7_spec:
+                out["spec_feat_clean"] = recompute_spec_feat_clean_3d_g7(s_xy, s_st, s_val)
+            else:
+                out["spec_feat_clean"] = recompute_spec_feat_clean_3d(s_xy, s_st, s_val)
+
+            # Sync post-smearing spectrometer columns in global_feat_clean & Gen7 o_route/regime_obs_id
+            is_g7_routed = ("first_real_st" in out) or ("has_vtx_si_obs" in out)
+            if use_g7_spec or is_g7_routed:
+                sf_new = out["spec_feat_clean"].to(torch.float32)
+                if "global_feat_clean" in out:
+                    gf = out["global_feat_clean"].clone()
+                    gf[:, 18] = sf_new[:, 0]
+                    gf[:, 19] = sf_new[:, 3]
+                    gf[:, 20] = sf_new[:, 4]
+                    out["global_feat_clean"] = gf
+                if is_g7_routed and "o_route" in out:
+                    o_r = out["o_route"].clone()
+                    has_f30 = o_r[:, 0] > 0.5
+                    has_interm = o_r[:, 1] > 0.5
+                    has_inb = sf_new[:, 0] > 0.5
+                    has_scint_only = (~has_f30) & (~has_interm) & (~has_inb)
+                    o_r[:, 2] = has_scint_only.to(o_r.dtype)
+                    o_r[:, 3] = has_inb.to(o_r.dtype)
+                    out["o_route"] = o_r
+                    out["regime_obs_id"] = torch.where(
+                        has_f30,
+                        torch.zeros((bsz,), device=device, dtype=torch.int64),
+                        torch.where(
+                            has_inb,
+                            torch.full((bsz,), 3, device=device, dtype=torch.int64),
+                            torch.where(
+                                has_interm,
+                                torch.ones((bsz,), device=device, dtype=torch.int64),
+                                torch.full((bsz,), 2, device=device, dtype=torch.int64),
+                            ),
+                        ),
+                    )
 
         return out  # type: ignore[return-value]
 
@@ -769,8 +1107,10 @@ class DiffCMOSSensorAugmentor(nn.Module):
                     act_ev = batch["active_si_idx"].to(device=device, dtype=torch.long)[:n_act]
                 else:
                     act_ev = torch.arange(n_act, device=device, dtype=torch.long).clamp_max(max(bsz - 1, 0))
-                cl_ev = torch.repeat_interleave(act_ev, counts)
-                cl_slot_ev = torch.repeat_interleave(torch.arange(n_act, device=device, dtype=torch.long), counts)
+                cl_ev = torch.repeat_interleave(act_ev, counts, output_size=n_cl)
+                cl_slot_ev = torch.repeat_interleave(
+                    torch.arange(n_act, device=device, dtype=torch.long), counts, output_size=n_cl
+                )
             else:
                 n_act = bsz
                 cl_ev = torch.zeros(n_cl, device=device, dtype=torch.long)
@@ -925,31 +1265,58 @@ class DiffCMOSSensorAugmentor(nn.Module):
                 cl_idx9 = torch.arange(n_cl, device=device, dtype=torch.int64).unsqueeze(-1).expand(n_cl, 9)
                 act_sp_owner = cl_idx9[act_mask9]
 
-                # Inactive clusters keep their exact original raw_subpix_rcq slices verbatim
-                old_counts = (old_cl_ptr[1:] - old_cl_ptr[:-1]).clamp_min(0)
-                if int(old_sp.shape[0]) > 0:
-                    old_owner = torch.repeat_interleave(torch.arange(n_cl, device=device, dtype=torch.int64), old_counts)
-                    n_sp_old = min(int(old_owner.shape[0]), int(old_sp.shape[0]))
-                    old_owner = old_owner[:n_sp_old]
-                    keep_old = ~active_any[old_owner]
-                    inact_sp_vals = old_sp[:n_sp_old][keep_old]
-                    inact_sp_owner = old_owner[keep_old]
+                if int(act_sp_vals.shape[0]) == 0:
+                    # Strictly zero new multi-pixel subpixels created (active_any is a subset of 1-pix clusters):
+                    # raw_subpix_rcq, ev_raw_ptr, and CPU-precomputed vtx_si_* remain 100% bit-identical!
+                    out["raw_subpix_rcq"] = old_sp
+                    out["cl_raw_ptr"] = old_cl_ptr
+                    if "ev_raw_ptr" not in batch:
+                        if "batch_cl_ptr" in batch:
+                            out["ev_raw_ptr"] = old_cl_ptr[batch["batch_cl_ptr"].to(device=device, dtype=torch.long)]
+                        else:
+                            out["ev_raw_ptr"] = torch.stack(
+                                [torch.zeros((), device=device, dtype=torch.int64), old_cl_ptr[-1]]
+                            )
                 else:
-                    inact_sp_vals = torch.empty((0, 3), device=device, dtype=old_sp.dtype)
-                    inact_sp_owner = torch.empty((0,), device=device, dtype=torch.int64)
+                    # Inactive clusters keep their exact original raw_subpix_rcq slices verbatim
+                    old_counts = (old_cl_ptr[1:] - old_cl_ptr[:-1]).clamp_min(0)
+                    if int(old_sp.shape[0]) > 0:
+                        old_owner = torch.repeat_interleave(
+                            torch.arange(n_cl, device=device, dtype=torch.int64), old_counts
+                        )
+                        n_sp_old = min(int(old_owner.shape[0]), int(old_sp.shape[0]))
+                        old_owner = old_owner[:n_sp_old]
+                        keep_old = ~active_any[old_owner]
+                        inact_sp_vals = old_sp[:n_sp_old][keep_old]
+                        inact_sp_owner = old_owner[keep_old]
+                    else:
+                        inact_sp_vals = torch.empty((0, 3), device=device, dtype=old_sp.dtype)
+                        inact_sp_owner = torch.empty((0,), device=device, dtype=torch.int64)
 
-                all_vals = torch.cat([inact_sp_vals, act_sp_vals], dim=0)
-                all_owner = torch.cat([inact_sp_owner, act_sp_owner], dim=0)
-                if int(all_vals.shape[0]) > 0:
-                    perm_sp = torch.argsort(all_owner, stable=True)
-                    out["raw_subpix_rcq"] = all_vals[perm_sp]
-                else:
-                    out["raw_subpix_rcq"] = torch.empty((0, 3), device=device, dtype=old_sp.dtype)
-                out["cl_raw_ptr"] = new_cl_ptr
-                if "batch_cl_ptr" in batch:
-                    out["ev_raw_ptr"] = new_cl_ptr[batch["batch_cl_ptr"].to(device=device, dtype=torch.long)]
-                else:
-                    out["ev_raw_ptr"] = torch.stack([torch.zeros((), device=device, dtype=torch.int64), new_cl_ptr[-1]])
+                    all_vals = torch.cat([inact_sp_vals, act_sp_vals], dim=0)
+                    all_owner = torch.cat([inact_sp_owner, act_sp_owner], dim=0)
+                    if int(all_vals.shape[0]) > 0:
+                        perm_sp = torch.argsort(all_owner, stable=True)
+                        out["raw_subpix_rcq"] = all_vals[perm_sp]
+                    else:
+                        out["raw_subpix_rcq"] = torch.empty((0, 3), device=device, dtype=old_sp.dtype)
+                    out["cl_raw_ptr"] = new_cl_ptr
+                    if "batch_cl_ptr" in batch:
+                        out["ev_raw_ptr"] = new_cl_ptr[batch["batch_cl_ptr"].to(device=device, dtype=torch.long)]
+                    else:
+                        out["ev_raw_ptr"] = torch.stack(
+                            [torch.zeros((), device=device, dtype=torch.int64), new_cl_ptr[-1]]
+                        )
+                    # Subpixel table grew -> invalidate CPU-precomputed vtx_si_sp_idx/vtx_si_ev_raw_ptr
+                    for _pk in (
+                        "vtx_si_act_idx",
+                        "vtx_si_cl_idx",
+                        "vtx_si_cl_mask",
+                        "vtx_si_cl_ptr",
+                        "vtx_si_sp_idx",
+                        "vtx_si_ev_raw_ptr",
+                    ):
+                        out.pop(_pk, None)
             elif "cl_raw_ptr" in batch:
                 out["cl_raw_ptr"] = _derive_cl_raw_ptr_local(new_morph)
 
@@ -1044,7 +1411,9 @@ def inject_pixdark_and_hot_columns(
     out_morph = torch.zeros((total_cl, 8), device=device, dtype=cl_morph.dtype)
 
     if n_orig > 0:
-        ev_orig = torch.repeat_interleave(torch.arange(n_act, device=device, dtype=torch.int64), orig_counts)
+        ev_orig = torch.repeat_interleave(
+            torch.arange(n_act, device=device, dtype=torch.int64), orig_counts, output_size=n_orig
+        )
         loc_orig = torch.arange(n_orig, device=device, dtype=torch.int64) - cl_ptr.to(device=device, dtype=torch.int64)[ev_orig]
         dst_orig = new_ptr[ev_orig] + loc_orig
         out_pl[dst_orig] = cl_plane
@@ -1106,6 +1475,8 @@ def inject_pixdark_and_hot_columns(
     out["cl_morph_feat"] = out_morph
     out["batch_cl_ptr"] = new_ptr
     out["cl_raw_ptr"] = _derive_cl_raw_ptr_local(out_morph)
+    for _pk in ("vtx_si_act_idx", "vtx_si_cl_idx", "vtx_si_cl_mask", "vtx_si_cl_ptr", "vtx_si_sp_idx", "vtx_si_ev_raw_ptr"):
+        out.pop(_pk, None)
     return out  # type: ignore[return-value]
 
 
@@ -1123,6 +1494,7 @@ class StressGen6Realistic(nn.Module):
         n_hot_columns: int = 10,
         sigma_diff_um: float = 3.0,
         enc_electrons: float = 10.0,
+        gen7_spec_mode: str = "legacy_32",
     ) -> None:
         super().__init__()
         if mode == "realistic_1x":
@@ -1137,9 +1509,11 @@ class StressGen6Realistic(nn.Module):
         self.n_hot_columns = int(n_hot_columns)
         self.sigma_diff_um = float(sigma_diff_um)
         self.enc_electrons = float(enc_electrons)
+        self.gen7_spec_mode = str(gen7_spec_mode)
         self.digitizer = DifferentiablePinpointDigitizer(
             enforce_sct_smearing=True,
             enable_renyi_time_cleanse=True,
+            gen7_spec_mode=self.gen7_spec_mode,
         )
         self.cmos_aug = DiffCMOSSensorAugmentor()
 

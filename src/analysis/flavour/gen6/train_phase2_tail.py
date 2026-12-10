@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -42,6 +43,7 @@ from analysis.flavour.gen6.config import (
 )
 from analysis.flavour.gen6.data_pipeline import (
     Gen6MmapR3Dataset,
+    _PrecollatedGen6Batch,
     collate_gen6_r3_varlen,
     make_synthetic_gen6_batch,
 )
@@ -258,6 +260,7 @@ class Phase2TailTrainer:
         self.anchor_mode = str(anchor_mode)
         self.grad_clip_norm = float(grad_clip_norm)
         self.step_count = 0
+        self.nonfinite_grad_skips = 0
 
         # Train ONLY the unfrozen HydraLoRA + aux_proj + tail head parameters (Stage-1 W0 has requires_grad=False!)
         trainable = [p for p in self.wrapper.parameters() if p.requires_grad]
@@ -343,12 +346,25 @@ class Phase2TailTrainer:
             + self.lambda_anchor * l_kl
         )
         total.backward()
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            [p for p in self.wrapper.parameters() if p.requires_grad],
-            self.grad_clip_norm,
+        trainable_params = [p for p in self.wrapper.parameters() if p.requires_grad]
+        grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, self.grad_clip_norm)
+        gn_t = (
+            grad_norm.detach().float()
+            if isinstance(grad_norm, torch.Tensor)
+            else torch.tensor(float(grad_norm), dtype=torch.float32, device=dev)
         )
         self.scheduler.step(self.step_count)
-        self.optimizer.step()
+        if torch.isfinite(gn_t):
+            self.optimizer.step()
+        else:
+            self.optimizer.zero_grad(set_to_none=True)
+            self.nonfinite_grad_skips += 1
+            if self.nonfinite_grad_skips <= 5 or (self.nonfinite_grad_skips % 50 == 0):
+                print(
+                    f"[WARN][Phase2] Skipping optimizer step at step={self.step_count}: "
+                    f"non-finite grad norm (skips={self.nonfinite_grad_skips}).",
+                    flush=True,
+                )
         self.step_count += 1
 
         with torch.no_grad():
@@ -397,9 +413,9 @@ def _seed_everything(seed: int) -> None:
 
 
 def _collate_phase2_varlen(
-    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]] | _PrecollatedGen6Batch,
 ) -> tuple[Any, dict[str, torch.Tensor]]:
-    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True)
+    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=False)
 
 
 def _materialize_phase2_metrics(step_out: Mapping[str, torch.Tensor]) -> dict[str, float]:
@@ -552,6 +568,19 @@ def _save_phase2_checkpoint(
     last_metrics: Mapping[str, float],
     val_metrics: Mapping[str, float] | None = None,
 ) -> str:
+    loss_val = float(last_metrics.get("total_loss", 0.0)) if last_metrics else 0.0
+    trainable_ok = all(
+        bool(torch.isfinite(p).all().item())
+        for p in trainer.wrapper.parameters()
+        if p.requires_grad
+    )
+    if not math.isfinite(loss_val) or not trainable_ok:
+        print(
+            f"[WARN][Phase2] Refusing to overwrite {ckpt_file}: "
+            f"non-finite trainable weights or total_loss={loss_val}!",
+            flush=True,
+        )
+        return str(ckpt_file)
     ckpt_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_ckpt = ckpt_file.with_suffix(ckpt_file.suffix + ".tmp")
     lora_sd = {
@@ -882,12 +911,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             inferno_scale_invariant=inferno_scale_inv,
             inferno_tail_refined=inferno_tail_ref,
         )
-        digitizer = DifferentiablePinpointDigitizer().to(dev)
+        digitizer = DifferentiablePinpointDigitizer(
+            gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32"))
+        ).to(dev)
 
         ds: Gen6MmapR3Dataset | None = None
         pair_stream: Iterable[tuple[Mapping[str, Any], Mapping[str, Any]]] | None = None
         if args.train_shards:
-            ds = Gen6MmapR3Dataset(args.train_shards, include_truth=True)
+            ds = Gen6MmapR3Dataset(
+                args.train_shards,
+                include_truth=True,
+                gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
+                gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+            )
             if len(ds) > 0:
                 n_workers = int(args.num_workers)
                 pair_stream = DataLoader(
@@ -969,7 +1005,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             val_meta: dict[str, torch.Tensor] = {}
             if args.val_shards:
                 t_val0 = time.perf_counter()
-                val_ds = Gen6MmapR3Dataset(args.val_shards, include_truth=True)
+                val_ds = Gen6MmapR3Dataset(
+                    args.val_shards,
+                    include_truth=True,
+                    gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
+                    gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                )
                 if len(val_ds) > 0:
                     n_workers_v = int(args.num_workers)
                     val_loader = DataLoader(
@@ -1335,6 +1376,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     json.dumps(
                         {
                             "step": trainer.step_count,
+                            "nonfinite_grad_skips": trainer.nonfinite_grad_skips,
                             "config_sha256": cfg.config_sha256(),
                             "wrapper_metadata": trainer.wrapper.wrapper_metadata(),
                             "nuis_storage": nuis_storage,

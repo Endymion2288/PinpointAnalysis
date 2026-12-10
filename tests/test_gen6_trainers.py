@@ -257,13 +257,24 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
             self.assertEqual(int(meta0["is_labeled_mc"].sum().item()), 2)
             # Second epoch on persistent worker pool with updated sampler epoch -> MUST produce distinct permutation!
             def _batch_sig(batches: list[tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]]) -> list[tuple[list[int], list[int]]]:
-                return [
-                    (
-                        meta["sig44_label"].long().tolist(),
-                        torch.round(obs["scint_pe_grid"].float().sum(dim=(1, 2, 3)) * 100.0).long().tolist(),
+                sigs: list[tuple[list[int], list[int]]] = []
+                for obs, meta in batches:
+                    if "scint_pe_grid" in obs:
+                        pe_ev = obs["scint_pe_grid"].float().sum(dim=(1, 2, 3))
+                    else:
+                        cu = obs["bar_cu_seqlens"].long()
+                        bsz_b = int(cu.shape[0]) - 1
+                        pe_ev = torch.zeros((bsz_b,), dtype=torch.float32)
+                        bar_pe = obs["bar_pe_sat"].float()
+                        for bi in range(bsz_b):
+                            pe_ev[bi] = bar_pe[int(cu[bi]) : int(cu[bi + 1])].sum()
+                    sigs.append(
+                        (
+                            meta["sig44_label"].long().tolist(),
+                            torch.round(pe_ev * 100.0).long().tolist(),
+                        )
                     )
-                    for obs, meta in batches
-                ]
+                return sigs
 
             ep0_sig = _batch_sig(p0c_batches)
             sampler.set_epoch(1)
@@ -2248,6 +2259,418 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
             self.assertEqual(res["anchor_mode"], "logit_l2")
             self.assertTrue(bool(res["best_r10_metrics"]["is_healthy"]))
             self.assertTrue((out_dir / "phase2_hydralora_best_r10.pt").is_file())
+
+    def test_gen72b_no_dv_phantom_gradient_and_maskformer_step0_active(self) -> None:
+        """Gen7.2b regression guard:
+        (a) Production `Phase1WSDTrainer.compute_four_losses` MUST produce exact `0.0` diff in
+            `grad(l4[1], out["v_pv_mm"])` between `has_true_sv=0` and `has_true_sv=1` for BOTH
+            (i) `true_sv_xyz_mm` + `vertex_xyz_mm` (incl. `trk_mask=all-False` finite `best5_slots`)
+            AND (ii) `tau_decay_L3d_mm` without `true_sv_xyz_mm`, permanently blocking BOTH forward
+            and reverse-sign phantom PV gradients;
+        (b) Fresh Step-0 `_Gen7MaskFormerTrackHead` + `Gen7BilloirNDIVE` MUST produce active
+            multi-plane tracks (`has_2pl=True`, `trk_mask.sum(dim=1) >= 2`) with zero cold-start deadlock.
+        """
+        from analysis.flavour.gen6.encoders.silicon_gen7 import Gen7VertexSiFrontend
+
+        torch.manual_seed(7201)
+        cfg = Gen6Config(
+            tier="small_8m_centroid",
+            d_si=64,
+            d_cal=64,
+            d_fuse=128,
+            n_trk_slots=16,
+            n_vtx_slots=9,
+            n_cal_subclusters=16,
+            n_spec_slots=8,
+            n_particle_slots=16,
+            mtl_head_mode="observable_film_ple",
+            gen7_anchor_routing=True,
+            gen7_si_mode="split_path_g7",
+            gen7_spec_mode="stratified_96_multitrk",
+            gen7_cal_mode="sparse_2d_bar_desat_g7",
+            gen7_fusion_mode="static_mipart_32",
+            gen7_head_invcov_sv_scale=True,
+            enable_torch_compile=False,
+        )
+        model = PinpointGen6UnifiedNet(cfg).eval()
+        trainer = train_phase1_wsd.Phase1WSDTrainer(
+            model, cfg, total_steps=10, enable_late_sam=False, amp_dtype=torch.float32
+        )
+        obs_b = make_synthetic_gen6_batch(
+            batch_size=4, clusters_per_event=20, bars_per_event=16, device="cpu", seed=7202, scatter_cal_grid=True
+        )
+        obs_b["has_vtx_si_obs"] = torch.ones((4,), dtype=torch.bool)
+        obs_b["has_downstream_si_obs"] = torch.ones((4,), dtype=torch.bool)
+        obs_b["first_real_st"] = torch.tensor([1, 1, 12, 12], dtype=torch.int64)
+        obs_b["o_route"] = torch.zeros((4, 8), dtype=torch.float32)
+        obs_b["o_route"][:2, 0] = 1.0  # Front30
+        obs_b["o_route"][2:, 1] = 1.0  # Interm150
+
+        out = model(obs_b)
+        self.assertIn("dv_sv_mm", out)
+        pv_tgt = obs_b["v_anchor_mm"].float() + torch.tensor([0.5, -0.3, 4.0])
+        sv_tgt = pv_tgt + torch.tensor([0.1, 0.05, 8.0])
+
+        base_meta: dict[str, torch.Tensor] = {
+            "label_4": torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            "label_7": torch.tensor([0, 1, 3, 6], dtype=torch.int64),
+            "bg_proc_id": torch.tensor([0, 1, 2, 4], dtype=torch.int64),
+            "charm_flag": torch.tensor([0, 1, 0, 0], dtype=torch.int64),
+            "vertex_xyz_mm": pv_tgt,
+            "true_e_vis_gev": torch.full((4,), 100.0, dtype=torch.float32),
+            "init_e_gev": torch.full((4,), 150.0, dtype=torch.float32),
+            "sig44_label": torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            "rn_log_u7": torch.zeros((4, 7), dtype=torch.float32),
+        }
+
+        # (a-i) Production Phase1WSDTrainer.compute_four_losses with true_sv_xyz_mm + vertex_xyz_mm
+        meta_sv0 = dict(base_meta, has_true_sv=torch.zeros((4,), dtype=torch.bool), true_sv_xyz_mm=sv_tgt)
+        meta_sv1 = dict(base_meta, has_true_sv=torch.ones((4,), dtype=torch.bool), true_sv_xyz_mm=sv_tgt)
+        l4_sv0, _, _ = trainer.compute_four_losses(out, obs_b, meta_sv0)
+        l4_sv1, _, _ = trainer.compute_four_losses(out, obs_b, meta_sv1)
+        g_pv_sv0 = torch.autograd.grad(l4_sv0[1], out["v_pv_mm"], retain_graph=True)[0]
+        g_pv_sv1 = torch.autograd.grad(l4_sv1[1], out["v_pv_mm"], retain_graph=True)[0]
+        self.assertEqual(
+            float((g_pv_sv1 - g_pv_sv0).abs().max().item()),
+            0.0,
+            "Phantom PV gradient leaked from true_sv_xyz_mm SV loss in Phase1WSDTrainer.compute_four_losses!",
+        )
+        # Verify SV head still receives non-zero finite gradient when has_true_sv=1
+        g_sv_w = torch.autograd.grad(l4_sv1[1] - l4_sv0[1], model.heads.sv_head[0].weight, retain_graph=True)[0]
+        self.assertTrue(torch.isfinite(g_sv_w).all().item())
+        self.assertGreater(float(g_sv_w.abs().max().item()), 0.0)
+
+        # Verify best5_slots is finite when trk_mask is all-False (n_trk_sv == 0)
+        out_notrk = dict(out)
+        out_notrk["trk_mask"] = torch.zeros_like(out["trk_mask"])
+        l4_notrk, _, _ = trainer.compute_four_losses(out_notrk, obs_b, meta_sv1)
+        self.assertTrue(torch.isfinite(l4_notrk[1]).item())
+
+        # (a-ii) Production Phase1WSDTrainer.compute_four_losses with tau_decay_L3d_mm WITHOUT true_sv_xyz_mm
+        meta_l3d0 = dict(
+            base_meta,
+            has_true_sv=torch.zeros((4,), dtype=torch.bool),
+            tau_decay_L3d_mm=torch.full((4,), 6.5, dtype=torch.float32),
+        )
+        meta_l3d1 = dict(
+            base_meta,
+            has_true_sv=torch.ones((4,), dtype=torch.bool),
+            tau_decay_L3d_mm=torch.full((4,), 6.5, dtype=torch.float32),
+        )
+        l4_l3d0, _, _ = trainer.compute_four_losses(out, obs_b, meta_l3d0)
+        l4_l3d1, _, _ = trainer.compute_four_losses(out, obs_b, meta_l3d1)
+        g_pv_l3d0 = torch.autograd.grad(l4_l3d0[1], out["v_pv_mm"], retain_graph=True)[0]
+        g_pv_l3d1 = torch.autograd.grad(l4_l3d1[1], out["v_pv_mm"], retain_graph=True)[0]
+        self.assertEqual(
+            float((g_pv_l3d1 - g_pv_l3d0).abs().max().item()),
+            0.0,
+            "Reverse-sign phantom PV gradient leaked from tau_decay_L3d_mm in Phase1WSDTrainer.compute_four_losses!",
+        )
+
+        # (b) Step-0 MaskFormer + BilloirNDIVE multi-plane track activation (no cold-start deadlock)
+        torch.manual_seed(7203)
+        si_fe = Gen7VertexSiFrontend(d_si=64, n_trk_slots=16, n_ptv3_blocks=2).eval()
+        bsz = 2
+        n_per_ev = 20  # 4 clusters/plane across planes 0..4
+        planes_1 = torch.arange(5, dtype=torch.uint8).repeat_interleave(4)
+        cl_plane = torch.cat([planes_1, planes_1], dim=0)
+        tid_off = torch.arange(4, dtype=torch.int64).repeat(5 * bsz)
+        cl_col = (4800 + 200 * tid_off).to(torch.uint16)
+        cl_row = (4800 + 150 * tid_off).to(torch.uint16)
+        cl_morph = torch.zeros((bsz * n_per_ev, 8), dtype=torch.float32)
+        cl_morph[:, 0] = 1.0
+        cl_morph[:, 1] = 1.0
+        cl_morph[:, 5] = 1.2  # MIP deposit
+        cl_morph[:, 6] = 1.0
+        cl_morph[:, 7] = 1.0
+        si_batch = {
+            "batch_cl_ptr": torch.tensor([0, n_per_ev, bsz * n_per_ev], dtype=torch.int64),
+            "cl_plane": cl_plane,
+            "cl_peak_col": cl_col,
+            "cl_peak_row": cl_row,
+            "cl_morph_feat": cl_morph,
+            "raw_subpix_rcq": torch.empty((0, 3), dtype=torch.float32),
+            "v_anchor_mm": torch.tensor([[0.0, 0.0, -2970.825], [0.0, 0.0, -2970.825]], dtype=torch.float32),
+        }
+        cal_axis = torch.tensor([[0.0, 0.0, -2970.825, 0.0, 0.0], [0.0, 0.0, -2970.825, 0.0, 0.0]], dtype=torch.float32)
+        with torch.no_grad():
+            si_out = si_fe(si_batch, cal_coarse_axis=cal_axis)
+        self.assertTrue(bool(si_out["trk_mask"].any().item()), "Step-0 MaskFormer produced 0 active tracks!")
+        self.assertTrue(
+            bool((si_out["trk_mask"].sum(dim=1) >= 2).all().item()),
+            f"Step-0 MaskFormer cold-start deadlock: trk_mask counts={si_out['trk_mask'].sum(dim=1).tolist()}",
+        )
+
+    def test_phase1_nonfinite_grad_skips_optimizer_step_no_scaler(self) -> None:
+        """Gen7.2c hardening (#876): non-finite grad under use_scaler=False (BF16/FP32) skips
+        optimizer.step() (both non-SAM & SAM) leaving all weights finite & unchanged, and Phase-1
+        DataLoader drop_last drops <B tail batches while preserving tiny len < B runs."""
+        dev_str = self._test_device_str()
+        dev = torch.device(dev_str)
+        # Pick BF16 on Ampere+/Hopper CUDA (use_scaler=False) or FP32 elsewhere (also use_scaler=False)
+        amp_dt = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            cfg_path = _write_micro_yaml(tmp_p / "micro_nan_guard.yaml")
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+            obs_b = make_synthetic_gen6_batch(
+                batch_size=4, clusters_per_event=16, bars_per_event=16, device=dev, seed=876, scatter_cal_grid=True
+            )
+            y4_s = torch.arange(4, dtype=torch.int64, device=dev) % 4
+            meta_b = {
+                "is_labeled_mc": torch.ones((4,), dtype=torch.bool, device=dev),
+                "label_4": y4_s,
+                "label_7": torch.where(
+                    y4_s == 2, torch.full_like(y4_s, 3), torch.where(y4_s == 3, torch.full_like(y4_s, 6), y4_s)
+                ),
+                "bg_proc_id": torch.where(y4_s == 3, torch.full_like(y4_s, 4), y4_s.clamp(0, 3)),
+                "charm_flag": (y4_s == 1).long(),
+                "has_true_sv": (y4_s == 2).bool(),
+                "tau_decay_L3d_mm": torch.where(
+                    y4_s == 2, torch.full((4,), 4.5, device=dev), torch.zeros((4,), device=dev)
+                ),
+                "vertex_xyz_mm": obs_b["v_anchor_mm"].float() + 0.5,
+                "true_p_vis_gev": torch.tensor([[1.0, -0.5, 80.0]], device=dev).expand(4, 3),
+                "init_e_gev": torch.full((4,), 150.0, device=dev),
+                "sig44_label": torch.arange(4, dtype=torch.int64, device=dev) % 44,
+                "rn_log_u7": torch.zeros((4, 7), dtype=torch.float32, device=dev),
+            }
+
+            # 1. Non-SAM and SAM use_scaler=False branches: injected NaN grad MUST skip step & keep weights bit-exact
+            for enable_sam in (False, True):
+                torch.manual_seed(8760 + int(enable_sam))
+                model = PinpointGen6UnifiedNet(cfg).to(dev)
+                trainer = train_phase1_wsd.Phase1WSDTrainer(
+                    model,
+                    cfg,
+                    total_steps=4,
+                    enable_late_sam=enable_sam,
+                    sam_start_frac=0.0,
+                    enable_lupi_step=False,
+                    amp_dtype=amp_dt,
+                )
+                self.assertFalse(trainer.scaler.is_enabled())
+                before = {k: v.detach().clone() for k, v in model.named_parameters()}
+                handle = model.heads.proj_logits7.weight.register_hook(
+                    lambda g: torch.full_like(g, float("nan"))
+                )
+                try:
+                    trainer.train_step(obs_b, meta_b, amp_dtype=amp_dt)
+                finally:
+                    handle.remove()
+
+                self.assertEqual(trainer.nonfinite_grad_skips, 1, f"enable_sam={enable_sam}: skip counter not incremented")
+                for name, p in model.named_parameters():
+                    self.assertTrue(torch.isfinite(p).all().item(), f"enable_sam={enable_sam}: non-finite {name}")
+                    self.assertTrue(
+                        torch.equal(p.detach(), before[name]),
+                        f"enable_sam={enable_sam}: parameter {name} modified despite NaN grad!",
+                    )
+                    self.assertIsNone(p.grad, f"enable_sam={enable_sam}: stale grad on {name}")
+
+                # Subsequent clean step MUST succeed with finite updated weights
+                trainer.train_step(obs_b, meta_b, amp_dtype=amp_dt)
+                self.assertEqual(trainer.nonfinite_grad_skips, 1)
+                self.assertTrue(all(torch.isfinite(p).all().item() for p in model.parameters()))
+
+            # 2. DataLoader drop_last: 9 events w/ bsz=4 -> 2 steps (drops 1-event tail); 3 events w/ bsz=4 -> 1 step
+            sh_9 = _write_tiny_r3_shard(tmp_p / "r00_n9", n_events=9, is_pure_ssl=False, seed=8761)
+            res_9 = train_phase1_wsd.main(
+                [
+                    "--config", str(cfg_path),
+                    "--smoke-test-only",
+                    "--train-shards", str(sh_9),
+                    "--out-dir", str(tmp_p / "p1_n9"),
+                    "--device", dev_str,
+                    "--batch-size", "4",
+                    "--num-workers", "0",
+                    "--epochs-stable", "1",
+                    "--epochs-cooldown", "0",
+                    "--log-every", "100",
+                    "--seed", "876",
+                ]
+            )
+            self.assertEqual(res_9["steps_executed"], 2)
+            ck_9 = torch.load(tmp_p / "p1_n9" / "latest.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(ck_9["scheduler_state_dict"]["total_steps"], 2)
+
+            sh_3 = _write_tiny_r3_shard(tmp_p / "r00_n3", n_events=3, is_pure_ssl=False, seed=8762)
+            res_3 = train_phase1_wsd.main(
+                [
+                    "--config", str(cfg_path),
+                    "--smoke-test-only",
+                    "--train-shards", str(sh_3),
+                    "--out-dir", str(tmp_p / "p1_n3"),
+                    "--device", dev_str,
+                    "--batch-size", "4",
+                    "--num-workers", "0",
+                    "--epochs-stable", "1",
+                    "--epochs-cooldown", "0",
+                    "--log-every", "100",
+                    "--seed", "876",
+                ]
+            )
+            self.assertEqual(res_3["steps_executed"], 1)
+
+    def test_gen73_final_merge_audit_c1_c2_c3_m2_regressions(self) -> None:
+        """Final pre-merge audit regressions (#937):
+        - C1: Phase-1 `--pretrain-ckpt` filters shape-mismatched keys (e.g. Gen7.2b->Gen7.3 vtx_expert) without crashing.
+        - C2: `GEN6_CORE_AUDIT_FILES` includes all 3 Gen7 core source files and all exist on disk.
+        - C3: Phase-2 `train_step_from_cache` skips `optimizer.step()` on non-finite grads & `_save_phase2_checkpoint`
+          refuses to overwrite on non-finite loss or non-finite trainable weights.
+        - M2: `Phase1WSDTrainer.compute_four_losses` stays 100% finite when `bar_true_edep_mev` or
+          `true_nomad_cos_philH` contains `NaN` / `Inf` (zero `NaN * 0.0 == NaN` propagation).
+        """
+        from analysis.flavour.gen6.seal_and_governance import GEN6_CORE_AUDIT_FILES
+
+        dev_str = self._test_device_str()
+        dev = torch.device(dev_str)
+
+        # C2: All 3 Gen7 core files MUST be in GEN6_CORE_AUDIT_FILES and exist on disk
+        repo_root = Path(__file__).resolve().parents[1]
+        for gen7_core in (
+            "src/analysis/flavour/gen6/encoders/silicon_gen7.py",
+            "src/analysis/flavour/gen6/encoders/calorimeter_gen7.py",
+            "src/analysis/flavour/gen6/fusion/gen7_fusion.py",
+        ):
+            self.assertIn(gen7_core, GEN6_CORE_AUDIT_FILES)
+            self.assertTrue((repo_root / gen7_core).is_file(), f"Missing core file: {gen7_core}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            cfg_path = _write_micro_yaml(tmp_p / "micro_c1_c3.yaml")
+            cfg, _ = load_gen6_yaml_bundle(cfg_path)
+
+            # C1: Shape-mismatched pretrain checkpoint loads matched weights cleanly without RuntimeError
+            sh_c1 = _write_tiny_r3_shard(tmp_p / "r00_c1", n_events=4, is_pure_ssl=False, seed=9371)
+            ref_model = PinpointGen6UnifiedNet(cfg)
+            bad_sd = {k: v.clone() for k, v in ref_model.state_dict().items()}
+            # Corrupt shape of one parameter (simulating Gen7.2b vtx_expert 160 -> Gen7.3 256) + add unexpected key
+            first_param_k = next(iter(bad_sd.keys()))
+            bad_sd[first_param_k] = torch.zeros((1, 1, 1, 1, 1), dtype=bad_sd[first_param_k].dtype)
+            bad_sd["legacy_unexpected.weight"] = torch.ones((4, 4), dtype=torch.float32)
+            pretrain_p = tmp_p / "pretrain_mismatch.pt"
+            torch.save({"model_state_dict": bad_sd}, pretrain_p)
+
+            res_c1 = train_phase1_wsd.main(
+                [
+                    "--config", str(cfg_path),
+                    "--smoke-test-only",
+                    "--train-shards", str(sh_c1),
+                    "--pretrain-ckpt", str(pretrain_p),
+                    "--out-dir", str(tmp_p / "p1_c1"),
+                    "--device", dev_str,
+                    "--batch-size", "4",
+                    "--num-workers", "0",
+                    "--epochs-stable", "1",
+                    "--epochs-cooldown", "0",
+                    "--log-every", "100",
+                    "--seed", "937",
+                ]
+            )
+            self.assertEqual(res_c1["steps_executed"], 1)
+            self.assertTrue(np.isfinite(float(res_c1["last_metrics"]["total_loss"])))
+
+            # C3: Phase-2 non-finite grad skip & checkpoint save guard
+            torch.manual_seed(9372)
+            base_m = PinpointGen6UnifiedNet(cfg).to(dev)
+            p2_trainer = train_phase2_tail.Phase2TailTrainer(
+                base_m, total_steps=4, rank=4, n_top_blocks=1, n_nuis=2, lr=1e-3, grad_clip_norm=5.0
+            )
+            wrapper = p2_trainer.wrapper
+            bsz_p2 = 8
+            h_nom = torch.randn((bsz_p2, int(wrapper.d_feat_total)), dtype=torch.float32, device=dev)
+            s_tau_f = torch.randn((bsz_p2,), dtype=torch.float32, device=dev)
+            reg_id = torch.arange(bsz_p2, dtype=torch.int64, device=dev) % 4
+            y4_p2 = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int64, device=dev)
+            meta_p2 = {
+                "label_4": y4_p2,
+                "bg_proc_id": torch.where(y4_p2 == 3, torch.full_like(y4_p2, 4), y4_p2.clamp(0, 3)),
+                "charm_flag": (y4_p2 == 1).long(),
+            }
+            trainable_named = [(n, p) for n, p in wrapper.named_parameters() if p.requires_grad]
+            before_p2 = {n: p.detach().clone() for n, p in trainable_named}
+            hook_param = trainable_named[0][1]
+            h_nan = hook_param.register_hook(lambda g: torch.full_like(g, float("nan")))
+            try:
+                p2_trainer.train_step_from_cache(h_nom, s_tau_f, reg_id, meta_p2)
+            finally:
+                h_nan.remove()
+            self.assertEqual(p2_trainer.nonfinite_grad_skips, 1)
+            for n, p in trainable_named:
+                self.assertTrue(torch.isfinite(p).all().item(), f"Phase-2 non-finite {n}")
+                self.assertTrue(torch.equal(p.detach(), before_p2[n]), f"Phase-2 modified {n} on NaN grad!")
+                self.assertIsNone(p.grad, f"Phase-2 stale grad on {n}")
+
+            # `_save_phase2_checkpoint` refuses to write on non-finite total_loss OR non-finite trainable weight
+            ckpt_p2 = tmp_p / "p2_guard.pt"
+            train_phase2_tail._save_phase2_checkpoint(
+                ckpt_p2, trainer=p2_trainer, cfg=cfg, epoch=0, last_metrics={"total_loss": float("nan")}
+            )
+            self.assertFalse(ckpt_p2.exists(), "_save_phase2_checkpoint wrote despite NaN total_loss!")
+            train_phase2_tail._save_phase2_checkpoint(
+                ckpt_p2, trainer=p2_trainer, cfg=cfg, epoch=0, last_metrics={"total_loss": 0.5}
+            )
+            self.assertTrue(ckpt_p2.is_file())
+            orig_bytes = ckpt_p2.read_bytes()
+            with torch.no_grad():
+                hook_param.fill_(float("nan"))
+            train_phase2_tail._save_phase2_checkpoint(
+                ckpt_p2, trainer=p2_trainer, cfg=cfg, epoch=1, last_metrics={"total_loss": 0.4}
+            )
+            self.assertEqual(ckpt_p2.read_bytes(), orig_bytes, "_save_phase2_checkpoint overwrote with NaN weight!")
+
+            # M2: NaN/Inf in bar_true_edep_mev & true_nomad_cos_philH MUST NOT produce NaN l2_kin or NaN grads
+            import dataclasses
+
+            cfg_g7 = dataclasses.replace(
+                Gen6Config.from_yaml(repo_root / "roadmap/gen6/configs/gen7_small_g7f.yaml"),
+                d_si=64,
+                d_cal=64,
+                d_fuse=64,
+                n_trk_slots=16,
+                n_cal_subclusters=16,
+                n_particle_slots=16,
+                enable_torch_compile=False,
+            )
+            m_g7 = PinpointGen6UnifiedNet(cfg_g7).to(dev)
+            t_g7 = train_phase1_wsd.Phase1WSDTrainer(
+                m_g7, cfg_g7, total_steps=4, enable_late_sam=False, amp_dtype=torch.float32
+            )
+            obs_g7 = make_synthetic_gen6_batch(
+                batch_size=4, clusters_per_event=12, bars_per_event=16, n_spec_slots=96,
+                device=dev, seed=9373, scatter_cal_grid=True,
+            )
+            y4_g7 = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=dev)
+            n_bars_g7 = int(obs_g7["bar_station"].shape[0])
+            bar_true_nan = torch.full((n_bars_g7,), 5.0, dtype=torch.float32, device=dev)
+            bar_true_nan[0] = float("nan")
+            bar_true_nan[1] = float("inf")
+            cos_nan = torch.tensor([0.5, -0.3, float("nan"), float("nan")], dtype=torch.float32, device=dev)
+            meta_g7 = {
+                "is_labeled_mc": torch.ones((4,), dtype=torch.bool, device=dev),
+                "label_4": y4_g7,
+                "label_7": torch.tensor([0, 1, 3, 6], dtype=torch.int64, device=dev),
+                "bg_proc_id": torch.tensor([0, 1, 2, 4], dtype=torch.int64, device=dev),
+                "charm_flag": torch.tensor([0, 1, 0, 0], dtype=torch.int64, device=dev),
+                "has_true_sv": torch.tensor([False, False, True, False], device=dev),
+                "vertex_xyz_mm": obs_g7["v_anchor_mm"].float() + 0.5,
+                "true_e_vis_gev": torch.full((4,), 100.0, device=dev),
+                "true_e_had_gev": torch.full((4,), 60.0, device=dev),
+                "bar_true_edep_mev": bar_true_nan,
+                "true_nomad_cos_philH": cos_nan,
+                "rn_log_u7": torch.zeros((4, 7), dtype=torch.float32, device=dev),
+            }
+            out_g7 = m_g7(obs_g7)
+            l4_g7, _, _ = t_g7.compute_four_losses(out_g7, obs_g7, meta_g7)
+            self.assertTrue(torch.isfinite(l4_g7).all().item(), f"M2 NaN leaked into losses_4: {l4_g7}")
+            l4_g7[2].backward()
+            bad_grads = [
+                n for n, p in m_g7.named_parameters()
+                if p.grad is not None and not bool(torch.isfinite(p.grad).all().item())
+            ]
+            self.assertEqual(bad_grads, [], f"M2 NaN grad leaked into: {bad_grads[:5]}")
 
 
 if __name__ == "__main__":

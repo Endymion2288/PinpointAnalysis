@@ -23,13 +23,124 @@ Implements all Stage-0/1/2 objectives and optimizers specified in `roadmap/gen6/
 
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import itertools
 import math
+import re
+import warnings
 from typing import Any, Iterable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.optim._functional as _opt_functional
+
+_ADAMW_SUPPORTS_FUSED: bool = "fused" in inspect.signature(_opt_functional.adamw).parameters
+_MUON_PAD_BANDS: tuple[tuple[int, int], ...] = ((128, 384), (128, 1024), (256, 1536))
+_COMPILED_MUON_NS5_FN: Any = None
+_COMPILED_MUON_NS5_DISABLED: bool = False
+_NS5_BF16_CACHE: dict[torch.device, bool] = {}
+
+
+def _device_supports_native_bf16(dev: torch.device) -> bool:
+    cached = _NS5_BF16_CACHE.get(dev)
+    if cached is not None:
+        return cached
+    ok = False
+    if dev.type == "cuda" and getattr(torch.version, "hip", None) is None:
+        try:
+            ok = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            ok = torch.cuda.get_device_capability(dev)[0] >= 8
+    _NS5_BF16_CACHE[dev] = ok
+    return ok
+
+
+def _muon_ns5_cautious_batched_eager(
+    u_stack: torch.Tensor,
+    g_stack: torch.Tensor | None,
+    elem_cnt: torch.Tensor | None,
+    rms_t: torch.Tensor | None,
+    ns_steps: int,
+    cautious: bool,
+    use_bf16: bool,
+) -> torch.Tensor:
+    """Batched Newton-Schulz-5 + optional active-element-exact Cautious Muon + RMS scale (0 graph breaks)."""
+    p_dtype = u_stack.dtype
+    work_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x_fp32 = u_stack.float()
+    transposed = x_fp32.shape[-2] > x_fp32.shape[-1]
+    if transposed:
+        x_fp32 = x_fp32.transpose(-2, -1)
+    norms = torch.linalg.vector_norm(x_fp32, dim=(-2, -1), keepdim=True)
+    x = (x_fp32 / (norms + 1e-7)).to(dtype=work_dtype)
+    for _ in range(int(ns_steps)):
+        a_mat = torch.bmm(x, x.transpose(-2, -1))
+        a2_mat = torch.bmm(a_mat, a_mat)
+        b_mat = b * a_mat + c * a2_mat
+        x = a * x + torch.bmm(b_mat, x)
+    if transposed:
+        x = x.transpose(-2, -1)
+    orth = x.to(dtype=p_dtype)
+    if cautious and g_stack is not None:
+        phi = (orth * g_stack > 0).to(dtype=torch.float32)
+        if elem_cnt is not None:
+            phi_mean = phi.sum(dim=(-2, -1), keepdim=True) / elem_cnt
+        else:
+            phi_mean = phi.mean(dim=(-2, -1), keepdim=True)
+        # Preserve exact Frobenius step norm (||orth * phi||_F ~= sqrt(phi_mean) * ||orth||_F)
+        phi_scale = torch.rsqrt(phi_mean.clamp_min(1e-2)).to(dtype=p_dtype)
+        orth = orth * phi.to(dtype=p_dtype) * phi_scale
+    if rms_t is not None:
+        orth = orth * rms_t
+    return orth
+
+
+def _get_muon_ns5_runner(device: torch.device, *, enable_torch_compile: bool = False) -> Any:
+    """Return lazily compiled batched Muon NS5 runner strictly when `enable_torch_compile=True`,
+    non-ROCm CUDA capability >= 7.0, and `triton` is importable; eager fallback otherwise.
+    """
+    global _COMPILED_MUON_NS5_FN, _COMPILED_MUON_NS5_DISABLED
+    if (
+        not enable_torch_compile
+        or _COMPILED_MUON_NS5_DISABLED
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+        or getattr(torch.version, "hip", None) is not None
+        or not hasattr(torch, "compile")
+    ):
+        return _muon_ns5_cautious_batched_eager
+    try:
+        cap_major, _ = torch.cuda.get_device_capability(device)
+    except Exception:
+        cap_major = 0
+    if cap_major < 7:
+        return _muon_ns5_cautious_batched_eager
+    if _COMPILED_MUON_NS5_FN is None:
+        if importlib.util.find_spec("triton") is None:
+            _COMPILED_MUON_NS5_FN = _muon_ns5_cautious_batched_eager
+        else:
+            try:
+                import triton  # noqa: F401
+            except Exception:
+                _COMPILED_MUON_NS5_FN = _muon_ns5_cautious_batched_eager
+            else:
+                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                    try:
+                        cur_lim = getattr(torch._dynamo.config, "cache_size_limit", 8)
+                        if isinstance(cur_lim, int) and not isinstance(cur_lim, bool):
+                            torch._dynamo.config.cache_size_limit = max(cur_lim, 32)
+                    except Exception:
+                        pass
+                try:
+                    _COMPILED_MUON_NS5_FN = torch.compile(
+                        _muon_ns5_cautious_batched_eager, mode="default", dynamic=True
+                    )
+                except Exception:
+                    _COMPILED_MUON_NS5_FN = _muon_ns5_cautious_batched_eager
+    return _COMPILED_MUON_NS5_FN
 
 # ---------------------------------------------------------------------------
 # 1. Single-Backward O(1) Primary-Floored Stratified EMA-FAMO
@@ -138,6 +249,69 @@ class PrimaryFlooredEMAFAMO(nn.Module):
             "famo_xi": self.xi.detach(),
         }
 
+    def compute_weighted_loss(
+        self,
+        losses: Sequence[torch.Tensor] | torch.Tensor,
+        n_valid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Read-only FAMO weighted loss for macro-batch gradient accumulation (does NOT mutate EMA/xi)."""
+        loss_vec = losses.float() if isinstance(losses, torch.Tensor) else torch.stack([l.float() for l in losses], dim=0)
+        dev = loss_vec.device
+        finite_mask = torch.isfinite(loss_vec.detach())
+        if n_valid is None:
+            valid_mask = finite_mask
+        else:
+            valid_mask = (n_valid.to(device=dev, dtype=torch.float32) >= 1.0) & finite_mask
+        w = self.weights().detach()
+        cur_det = torch.where(finite_mask, loss_vec.detach(), self.ema_loss.clamp_min(1e-4)).clamp_min(1e-4)
+        scale = torch.where(self.initialized, self.ema_loss.detach(), cur_det).clamp_min(1e-4)
+        active = valid_mask.float()
+        safe_loss_vec = torch.where(valid_mask, loss_vec, torch.zeros_like(loss_vec))
+        total_loss = ((w / scale) * safe_loss_vec * active).sum()
+        return total_loss, {
+            "famo_weights": w,
+            "famo_ema_loss": self.ema_loss.detach(),
+            "famo_xi": self.xi.detach(),
+        }
+
+    @torch.no_grad()
+    def update_from_macro_stats(
+        self,
+        loss_weighted_sum: torch.Tensor,  # (K,) sum_mb (L_k_mb * n_valid_k_mb)
+        n_valid_sum: torch.Tensor,        # (K,) sum_mb (n_valid_k_mb)
+    ) -> dict[str, torch.Tensor]:
+        """Exact macro-batch sufficient-statistic FAMO state update (called strictly ONCE per opt step)."""
+        n_v = n_valid_sum.to(device=self.ema_loss.device, dtype=torch.float32)
+        macro_loss = loss_weighted_sum.to(device=self.ema_loss.device, dtype=torch.float32) / n_v.clamp_min(1.0)
+        finite_mask = torch.isfinite(macro_loss)
+        valid_mask = (n_v >= self.min_valid_count) & finite_mask
+
+        cur_det = torch.where(finite_mask, macro_loss, self.ema_loss.clamp_min(1e-4)).clamp_min(1e-4)
+        prev_ema = self.ema_loss.clone()
+        new_ema = torch.where(
+            self.initialized,
+            self.beta_loss * prev_ema + (1.0 - self.beta_loss) * cur_det,
+            cur_det,
+        )
+        upd_ema = torch.where(valid_mask, new_ema, prev_ema)
+        log_ratio = torch.log(prev_ema.clamp_min(1e-4) / upd_ema.clamp_min(1e-4)).clamp(-2.0, 2.0)
+        new_delta = self.beta_delta * self.ema_log_ratio + (1.0 - self.beta_delta) * log_ratio
+        upd_delta = torch.where(valid_mask & self.initialized, new_delta, self.ema_log_ratio)
+
+        p = F.softmax(self.xi, dim=-1)
+        mean_d = (p * upd_delta).sum()
+        grad_xi = (1.0 - self.primary_floor) * p * (upd_delta - mean_d) + self.gamma_xi * self.xi
+        new_xi = (self.xi - self.lr_xi * grad_xi).clamp(-4.0, 4.0)
+        self.xi.copy_(torch.where(valid_mask, new_xi, self.xi))
+        self.ema_loss.copy_(upd_ema)
+        self.ema_log_ratio.copy_(upd_delta)
+        self.initialized.copy_(self.initialized | valid_mask)
+        return {
+            "famo_weights": self.weights().detach(),
+            "famo_ema_loss": self.ema_loss.detach(),
+            "famo_xi": self.xi.detach(),
+        }
+
 
 def student_t_vtx_nll_positive(
     pred_mm: torch.Tensor,
@@ -192,6 +366,8 @@ MUON_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "charm",
     "pv_head",
     "sv_head",
+    "sv_scale_head",
+    "sv_blend_scale_head",
     "tail_head",
     "tail_delta",
     "lora",
@@ -202,32 +378,63 @@ MUON_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
 
 
 def newton_schulz_orthogonalize_5(g: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """5-step quintic Newton-Schulz polar-factor orthogonalization (Jordan 2024; Moonlight 2025)."""
+    """5-step quintic Newton-Schulz polar-factor orthogonalization (Jordan 2024; Moonlight 2025).
+
+    Supports both single 2D `(m, n)` matrices and batched 3D `(K, m, n)` same-shape buckets.
+    Uses hardware-native BF16 TensorCores on sm_80+ CUDA devices (matching Jordan 2024 / Moonlight
+    2025), and exact FP32 on Turing T4 (`sm_75`), ROCm, and CPU.
+    """
     a, b, c = 3.4445, -4.7750, 2.0315
-    x = g.float()
-    transposed = x.shape[0] > x.shape[1]
+    dev = g.device
+    use_bf16 = False
+    if dev.type == "cuda" and getattr(torch.version, "hip", None) is None:
+        try:
+            use_bf16 = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            use_bf16 = torch.cuda.get_device_capability(dev)[0] >= 8
+    work_dtype = torch.bfloat16 if use_bf16 else torch.float32
+
+    # Normalize in FP32 BEFORE casting to work_dtype (prevents BF16 underflow on small-norm grads)
+    x_fp32 = g.float()
+    transposed = x_fp32.shape[-2] > x_fp32.shape[-1]
     if transposed:
-        x = x.transpose(-2, -1)
-    x = x / (x.norm() + eps)
+        x_fp32 = x_fp32.transpose(-2, -1)
+    norms = torch.linalg.vector_norm(x_fp32, dim=(-2, -1), keepdim=True)
+    x = (x_fp32 / (norms + eps)).to(dtype=work_dtype)
+    is_batched = x.ndim == 3
     for _ in range(int(steps)):
-        a_mat = x @ x.transpose(-2, -1)
-        b_mat = b * a_mat + c * (a_mat @ a_mat)
-        x = a * x + b_mat @ x
+        a_mat = torch.bmm(x, x.transpose(-2, -1)) if is_batched else (x @ x.transpose(-2, -1))
+        a2_mat = torch.bmm(a_mat, a_mat) if is_batched else (a_mat @ a_mat)
+        b_mat = b * a_mat + c * a2_mat
+        x = a * x + (torch.bmm(b_mat, x) if is_batched else (b_mat @ x))
     if transposed:
         x = x.transpose(-2, -1)
-    return x
+    return x.to(dtype=g.dtype)
 
 
 def _infer_llrd_depth(name: str) -> int:
-    """Infer shallow->deep layer depth index for gentle LLRD=0.85."""
+    """Infer shallow->deep layer depth index for gentle LLRD=0.85 using token-boundary matching
+    (fixes `"ple" in "triplet"` mis-routing `triplet_gnn` to depth=0 -> now exact depth=3!).
+    """
     lower = name.lower()
-    if any(k in lower for k in ("head", "ple", "moe", "proj_logits", "proj_proc", "proj_charm", "tail_")):
+    first_tok = lower.split(".", 1)[0]
+    tokens = set(re.split(r"[._]", lower))
+    if (
+        first_tok in ("heads", "head", "top_tail_blocks", "tail_head", "delta_head", "aux_proj", "aux_norm")
+        or first_tok.startswith("tail_")
+        or bool(tokens & {"heads", "ple", "moe", "tail", "logits7", "proc5", "charm", "sophon44"})
+        or any(k in lower for k in ("proj_logits", "proj_proc", "proj_charm", "tail_"))
+    ):
         return 0
-    if any(k in lower for k in ("topo", "lcag", "fastmtt", "fmpe")):
+    if bool(tokens & {"topo", "topodecay", "lcag", "fastmtt", "fmpe"}) or any(
+        k in lower for k in ("topodecay", "fastmtt", "taushell")
+    ):
         return 1
-    if any(k in lower for k in ("fusion", "uot", "surprise", "lupi")):
+    if bool(tokens & {"fusion", "uot", "surprise", "lupi", "varsurprise"}) or "varsurprise" in lower:
         return 2
-    if any(k in lower for k in ("ndive", "triplet", "kalman", "ipt", "nexus", "hydra")):
+    if bool(tokens & {"ndive", "billoir", "triplet", "kalman", "ipt", "nexus", "hydra", "ptv3"}) or any(
+        k in lower for k in ("ndive", "triplet", "kalman", "nexus", "hydra")
+    ):
         return 3
     return 4
 
@@ -255,6 +462,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         llrd_decay: float = 0.85,
         cal_desat_lr_mult: float = 0.25,
         use_muon: bool = True,
+        enable_cautious_muon: bool = False,
+        enable_torch_compile: bool = False,
     ) -> None:
         muon_params: list[nn.Parameter] = []
         adamw_groups: dict[tuple[float, float], list[nn.Parameter]] = {}
@@ -290,6 +499,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     "momentum": float(muon_momentum),
                     "ns_steps": int(muon_ns_steps),
                     "weight_decay": float(muon_weight_decay),
+                    "cautious": bool(enable_cautious_muon),
                 }
             )
         for (lr_val, wd_val), plist in adamw_groups.items():
@@ -309,6 +519,37 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             param_groups.append({"params": [], "group_type": "adamw", "lr": float(adamw_lr), "betas": adamw_betas, "eps": float(adamw_eps), "weight_decay": 0.0})
 
         super().__init__(param_groups, {})
+        self.enable_torch_compile: bool = bool(enable_torch_compile)
+        self._compiled_muon_failed: bool = False
+        self._muon_bucket_cache: dict[Any, Any] = {}
+
+    def _run_muon_ns5(
+        self,
+        dev: torch.device,
+        u_stack: torch.Tensor,
+        g_stack: torch.Tensor | None,
+        elem_cnt: torch.Tensor | None,
+        rms_t: torch.Tensor | None,
+        ns_steps: int,
+        cautious: bool,
+        use_bf16: bool,
+    ) -> torch.Tensor:
+        global _COMPILED_MUON_NS5_DISABLED
+        use_comp = self.enable_torch_compile and (not self._compiled_muon_failed) and (not _COMPILED_MUON_NS5_DISABLED)
+        runner = _get_muon_ns5_runner(dev, enable_torch_compile=use_comp)
+        if runner is _muon_ns5_cautious_batched_eager:
+            return _muon_ns5_cautious_batched_eager(u_stack, g_stack, elem_cnt, rms_t, ns_steps, cautious, use_bf16)
+        try:
+            return runner(u_stack, g_stack, elem_cnt, rms_t, ns_steps, cautious, use_bf16)
+        except Exception as exc:
+            _COMPILED_MUON_NS5_DISABLED = True
+            self._compiled_muon_failed = True
+            warnings.warn(
+                f"Compiled Muon NS5 execution failed ({exc}); permanently falling back to eager Muon NS5.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return _muon_ns5_cautious_batched_eager(u_stack, g_stack, elem_cnt, rms_t, ns_steps, cautious, use_bf16)
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> torch.Tensor | None:
@@ -325,6 +566,11 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             if gtype == "muon":
                 beta = group["momentum"]
                 ns_steps = group["ns_steps"]
+                # Collect active Muon params and batch same-(device, shape, dtype) buckets into
+                # vectorized `_foreach_*` momentum/WD/step + batched Newton-Schulz GEMMs!
+                active_params: list[nn.Parameter] = []
+                active_grads: list[torch.Tensor] = []
+                active_bufs: list[torch.Tensor] = []
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -332,29 +578,282 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     st = self.state[p]
                     if "momentum_buffer" not in st:
                         st["momentum_buffer"] = torch.zeros_like(g)
-                    buf = st["momentum_buffer"]
-                    buf.mul_(beta).add_(g)
-                    # Nesterov lookahead + 5-step Newton-Schulz + Moonlight RMS scale 0.2 * sqrt(max(m, n))
-                    u = g + beta * buf
-                    orth = newton_schulz_orthogonalize_5(u, steps=ns_steps).to(p.dtype)
-                    rms_scale = 0.2 * math.sqrt(max(p.shape[0], p.shape[1]))
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(orth, alpha=-lr * rms_scale)
+                    elif st["momentum_buffer"].device != g.device or st["momentum_buffer"].dtype != g.dtype:
+                        st["momentum_buffer"] = st["momentum_buffer"].to(device=g.device, dtype=g.dtype)
+                    active_params.append(p)
+                    active_grads.append(g)
+                    active_bufs.append(st["momentum_buffer"])
+
+                if not active_params:
+                    continue
+
+                # Group by (device, dtype) for safe `_foreach_*` momentum & Nesterov lookahead
+                dev_dtype_groups: dict[tuple[torch.device, torch.dtype], list[int]] = {}
+                for idx_i, (p, g) in enumerate(zip(active_params, active_grads)):
+                    dev_dtype_groups.setdefault((g.device, g.dtype), []).append(idx_i)
+
+                u_tensors: list[torch.Tensor | None] = [None] * len(active_params)
+                for idxs in dev_dtype_groups.values():
+                    b_sub = [active_bufs[i] for i in idxs]
+                    g_sub = [active_grads[i] for i in idxs]
+                    torch._foreach_mul_(b_sub, beta)
+                    torch._foreach_add_(b_sub, g_sub)
+                    u_sub = torch._foreach_add(g_sub, b_sub, alpha=beta)
+                    for i, u_t in zip(idxs, u_sub):
+                        u_tensors[i] = u_t
+
+                # Tight-bucket Muon NS5 (Gen7.1-Ultra):
+                # - High-multiplicity exact shapes (`count >= 3`) run unpadded (zero FLOP bloat).
+                # - Singleton/tail shapes (`count < 3`) zero-pad into <=3 canonical (r <= c) tight bands
+                #   (0-ULP exact NS5 algebra; Cautious Muon denominator divides by exact active `m*n`!).
+                cautious = bool(group.get("cautious", False))
+                dd_buckets: dict[tuple[torch.device, torch.dtype, torch.dtype], list[int]] = {}
+                for idx_i, (p, g) in enumerate(zip(active_params, active_grads)):
+                    dd_buckets.setdefault((p.device, p.dtype, g.dtype), []).append(idx_i)
+
+                for (dev, p_dtype, g_dtype), sub_idxs in dd_buckets.items():
+                    cache_key = (
+                        id(group),
+                        dev,
+                        p_dtype,
+                        g_dtype,
+                        cautious,
+                        tuple(sub_idxs),
+                        tuple((id(active_params[i]), tuple(active_params[i].shape)) for i in sub_idxs),
+                    )
+                    plan = self._muon_bucket_cache.get(cache_key)
+                    if plan is None:
+                        shape_counts: dict[tuple[int, int], list[int]] = {}
+                        for i in sub_idxs:
+                            shp = (int(active_params[i].shape[0]), int(active_params[i].shape[1]))
+                            shape_counts.setdefault(shp, []).append(i)
+
+                        exact_entries: list[tuple[tuple[int, int], list[int], float]] = []
+                        pad_bands: dict[int, list[int]] = {}
+                        for shp, idxs_s in shape_counts.items():
+                            if len(idxs_s) >= 3:
+                                exact_entries.append((shp, idxs_s, 0.2 * math.sqrt(max(shp[0], shp[1]))))
+                            else:
+                                r_s, c_s = min(shp[0], shp[1]), max(shp[0], shp[1])
+                                bid = len(_MUON_PAD_BANDS)
+                                for bi, (br_lim, bc_lim) in enumerate(_MUON_PAD_BANDS):
+                                    if r_s <= br_lim and c_s <= bc_lim:
+                                        bid = bi
+                                        break
+                                pad_bands.setdefault(bid, []).extend(idxs_s)
+
+                        padded_entries: list[tuple[int, int, list[int], torch.Tensor, torch.Tensor]] = []
+                        for idxs_b in pad_bands.values():
+                            br = max(min(int(active_params[i].shape[0]), int(active_params[i].shape[1])) for i in idxs_b)
+                            bc = max(max(int(active_params[i].shape[0]), int(active_params[i].shape[1])) for i in idxs_b)
+                            ec_t = torch.tensor(
+                                [float(active_params[i].shape[0] * active_params[i].shape[1]) for i in idxs_b],
+                                dtype=torch.float32,
+                                device=dev,
+                            ).view(len(idxs_b), 1, 1)
+                            rms_t = torch.tensor(
+                                [0.2 * math.sqrt(max(int(active_params[i].shape[0]), int(active_params[i].shape[1]))) for i in idxs_b],
+                                dtype=p_dtype,
+                                device=dev,
+                            ).view(len(idxs_b), 1, 1)
+                            padded_entries.append((br, bc, idxs_b, ec_t, rms_t))
+
+                        plan = (exact_entries, padded_entries)
+                        if len(self._muon_bucket_cache) > 16:
+                            self._muon_bucket_cache.clear()
+                        self._muon_bucket_cache[cache_key] = plan
+
+                    exact_entries, padded_entries = plan
+                    use_bf16 = _device_supports_native_bf16(dev)
+
+                    # 1. Exact high-multiplicity buckets (zero padding overhead)
+                    for shp, idxs_e, rms_scale in exact_entries:
+                        p_bkt = [active_params[i] for i in idxs_e]
+                        u_stack = torch.stack([u_tensors[i].to(dtype=p_dtype) for i in idxs_e], dim=0)  # type: ignore[union-attr]
+                        g_stack = (
+                            torch.stack([active_grads[i].to(dtype=p_dtype) for i in idxs_e], dim=0)
+                            if cautious
+                            else None
+                        )
+                        orth_stack = self._run_muon_ns5(dev, u_stack, g_stack, None, None, ns_steps, cautious, use_bf16)
+                        orth_list = list(orth_stack.unbind(dim=0))
+                        if wd != 0.0:
+                            torch._foreach_mul_(p_bkt, 1.0 - lr * wd)
+                        torch._foreach_add_(p_bkt, orth_list, alpha=-lr * rms_scale)
+
+                    # 2. Tight zero-padded buckets (<=3 bands for all singleton/tail shapes)
+                    for br, bc, idxs_p, ec_t, rms_t in padded_entries:
+                        k_b = len(idxs_p)
+                        p_bkt = [active_params[i] for i in idxs_p]
+                        if k_b == 1:
+                            i0 = idxs_p[0]
+                            u0 = u_tensors[i0].to(dtype=p_dtype).unsqueeze(0)  # type: ignore[union-attr]
+                            g0 = active_grads[i0].to(dtype=p_dtype).unsqueeze(0) if cautious else None
+                            o0 = self._run_muon_ns5(dev, u0, g0, ec_t, rms_t, ns_steps, cautious, use_bf16).squeeze(0)
+                            orth_list = [o0]
+                        else:
+                            u_buf = torch.zeros((k_b, br, bc), dtype=p_dtype, device=dev)
+                            g_buf = torch.zeros((k_b, br, bc), dtype=p_dtype, device=dev) if cautious else None
+                            for pos, i in enumerate(idxs_p):
+                                ui = u_tensors[i].to(dtype=p_dtype)  # type: ignore[union-attr]
+                                m_i, n_i = int(ui.shape[0]), int(ui.shape[1])
+                                if m_i > n_i:
+                                    u_buf[pos, :n_i, :m_i].copy_(ui.transpose(0, 1))
+                                    if g_buf is not None:
+                                        g_buf[pos, :n_i, :m_i].copy_(active_grads[i].to(dtype=p_dtype).transpose(0, 1))
+                                else:
+                                    u_buf[pos, :m_i, :n_i].copy_(ui)
+                                    if g_buf is not None:
+                                        g_buf[pos, :m_i, :n_i].copy_(active_grads[i].to(dtype=p_dtype))
+                            orth_b = self._run_muon_ns5(dev, u_buf, g_buf, ec_t, rms_t, ns_steps, cautious, use_bf16)
+                            orth_list = []
+                            for pos, i in enumerate(idxs_p):
+                                m_i, n_i = int(active_params[i].shape[0]), int(active_params[i].shape[1])
+                                if m_i > n_i:
+                                    orth_list.append(orth_b[pos, :n_i, :m_i].transpose(0, 1).contiguous())
+                                else:
+                                    orth_list.append(orth_b[pos, :m_i, :n_i].contiguous())
+                        if wd != 0.0:
+                            torch._foreach_mul_(p_bkt, 1.0 - lr * wd)
+                        torch._foreach_add_(p_bkt, orth_list, alpha=-lr)
             else:
                 beta1, beta2 = group["betas"]
                 eps = group["eps"]
+                # Gen7.1-Ultra: `fused=True` single-kernel CUDA AdamW on non-ROCm CUDA (12 kernels vs 186!),
+                # with exact `foreach=True` fallback on CPU / ROCm 2.3.1 / unsupported dtypes!
+                is_non_rocm = getattr(torch.version, "hip", None) is None
+                fused_by_dev: dict[
+                    tuple[torch.device, torch.dtype],
+                    tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+                ] = {}
+                fe_params: list[torch.Tensor] = []
+                fe_grads: list[torch.Tensor] = []
+                fe_exp_avgs: list[torch.Tensor] = []
+                fe_exp_avg_sqs: list[torch.Tensor] = []
+                fe_state_steps: list[torch.Tensor] = []
+                fallback_params: list[nn.Parameter] = []
+
                 for p in group["params"]:
                     if p.grad is None:
                         continue
                     g = p.grad
                     st = self.state[p]
+                    has_exp_state = "exp_avg" in st and "exp_avg_sq" in st
+                    strides_match = (p.stride() == g.stride()) and (
+                        (not has_exp_state)
+                        or (
+                            st["exp_avg"].stride() == p.stride()
+                            and st["exp_avg_sq"].stride() == p.stride()
+                        )
+                    )
+                    can_fuse = (
+                        _ADAMW_SUPPORTS_FUSED
+                        and is_non_rocm
+                        and p.device.type == "cuda"
+                        and not p.is_complex()
+                        and not g.is_sparse
+                        and g.device == p.device
+                        and p.dtype == g.dtype
+                        and p.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                        and strides_match
+                    )
                     if "step" not in st:
-                        st["step"] = 0
+                        st["step"] = torch.tensor(
+                            0.0, dtype=torch.float32, device=(p.device if can_fuse else torch.device("cpu"))
+                        )
                         st["exp_avg"] = torch.zeros_like(p)
                         st["exp_avg_sq"] = torch.zeros_like(p)
-                    st["step"] += 1
-                    t = st["step"]
+                    elif not isinstance(st["step"], torch.Tensor):
+                        st["step"] = torch.tensor(
+                            float(st["step"]),
+                            dtype=torch.float32,
+                            device=(p.device if can_fuse else torch.device("cpu")),
+                        )
+                    elif can_fuse:
+                        if st["step"].device != p.device or st["step"].dtype != torch.float32 or st["step"].ndim != 0:
+                            st["step"] = st["step"].detach().reshape(-1)[0].to(device=p.device, dtype=torch.float32)
+                    elif (
+                        st["step"].device.type != "cpu"
+                        or st["step"].dtype != torch.float32
+                        or st["step"].ndim != 0
+                    ):
+                        st["step"] = torch.tensor(float(st["step"].detach().reshape(-1)[0].item()), dtype=torch.float32)
+
+                    if (
+                        p.is_complex()
+                        or g.is_sparse
+                        or g.device != p.device
+                        or p.dtype != g.dtype
+                        or st["exp_avg"].device != p.device
+                        or st["exp_avg"].dtype != p.dtype
+                        or st["exp_avg_sq"].device != p.device
+                        or st["exp_avg_sq"].dtype != p.dtype
+                    ):
+                        fallback_params.append(p)
+                    elif can_fuse:
+                        bkt = fused_by_dev.setdefault((p.device, p.dtype), ([], [], [], [], []))
+                        bkt[0].append(p)
+                        bkt[1].append(g)
+                        bkt[2].append(st["exp_avg"])
+                        bkt[3].append(st["exp_avg_sq"])
+                        bkt[4].append(st["step"])
+                    else:
+                        fe_params.append(p)
+                        fe_grads.append(g)
+                        fe_exp_avgs.append(st["exp_avg"])
+                        fe_exp_avg_sqs.append(st["exp_avg_sq"])
+                        fe_state_steps.append(st["step"])
+
+                for fp_l, fg_l, fm_l, fv_l, fs_l in fused_by_dev.values():
+                    _opt_functional.adamw(
+                        fp_l,
+                        fg_l,
+                        fm_l,
+                        fv_l,
+                        [],
+                        fs_l,
+                        amsgrad=False,
+                        beta1=beta1,
+                        beta2=beta2,
+                        lr=lr,
+                        weight_decay=wd,
+                        eps=eps,
+                        maximize=False,
+                        foreach=False,
+                        capturable=False,
+                        differentiable=False,
+                        fused=True,
+                        grad_scale=None,
+                        found_inf=None,
+                    )
+
+                if fe_params:
+                    _opt_functional.adamw(
+                        fe_params,
+                        fe_grads,
+                        fe_exp_avgs,
+                        fe_exp_avg_sqs,
+                        [],
+                        fe_state_steps,
+                        amsgrad=False,
+                        beta1=beta1,
+                        beta2=beta2,
+                        lr=lr,
+                        weight_decay=wd,
+                        eps=eps,
+                        maximize=False,
+                        foreach=True,
+                        capturable=False,
+                        differentiable=False,
+                    )
+
+                for p in fallback_params:
+                    g = p.grad
+                    if g is None:
+                        continue
+                    st = self.state[p]
+                    st["step"] = st["step"] + 1.0
+                    t = int(st["step"].item())
                     m = st["exp_avg"]
                     v = st["exp_avg_sq"]
                     m.mul_(beta1).add_(g, alpha=1.0 - beta1)

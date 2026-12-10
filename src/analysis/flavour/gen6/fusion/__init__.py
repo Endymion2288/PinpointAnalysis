@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from analysis.flavour.gen6.fusion.gen7_fusion import (
+    Gen7CrossModalFlexFusion,
+    Gen7FlashLGATr,
+    Gen7StaticBiasMIParT,
+    Gen7TopoDecayReasoner,
+    compute_pairwise_invariants_18d_fp32,
+)
 from analysis.flavour.gen6.fusion.mcs_hgpf_uot import (
     CleanGlobalGatedFusion,
     MCSHGPFUOTAssociation,
@@ -30,4 +37,9 @@ __all__ = [
     "CleanFastMTTv2",
     "compute_pairwise_skew_dca_fp64",
     "lightcone_minkowski_inner_fp32",
+    "Gen7CrossModalFlexFusion",
+    "Gen7StaticBiasMIParT",
+    "Gen7FlashLGATr",
+    "Gen7TopoDecayReasoner",
+    "compute_pairwise_invariants_18d_fp32",
 ]

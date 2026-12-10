@@ -16,11 +16,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
 import hashlib
+import importlib.util
 import json
+import warnings
 from pathlib import Path
 from typing import Any, Literal, Mapping, TypedDict
 
 import torch
+import torch.nn as nn
 import yaml
 
 TierName = Literal[
@@ -141,6 +144,22 @@ class Gen6Config:
     enable_torch_compile: bool = True
     compile_mode: str = "reduce-overhead"
     dropout: float = 0.08
+    # Gen6-Turbo mathematically-equivalent systems flags (backward-compatible defaults)
+    compact_active_si_train: bool = False     # Eval always compacts active-Si; False keeps strict bit-exact train parity
+    stamp_fast_single_pixel: bool = False     # Explicit opt-in fast single-pixel path; False keeps exact checkpoint parity
+    compute_lcag_logits: bool = True          # Default True preserves live Phase-1 ultrametric_penalty; callers skip where unused
+
+    # Gen7 First-Principles Physics & Hardware-Native Opt-In Architecture Flags (100% legacy-compatible defaults)
+    gen7_anchor_routing: bool = False
+    gen7_si_mode: Literal["legacy", "split_path_g7"] = "legacy"
+    gen7_spec_mode: Literal["legacy_32", "stratified_96_multitrk"] = "legacy_32"
+    gen7_cal_mode: Literal["legacy_1d_sub", "sparse_2d_bar_desat_g7"] = "legacy_1d_sub"
+    gen7_fusion_mode: Literal["legacy", "static_mipart_32", "flash_lgatr_32"] = "legacy"
+    gen7_head_invcov_sv_scale: bool = False
+    famo_macro_step: bool = False
+    famo_primary_floor: float = 0.45
+    jepa_2pass_asymmetric: bool = False
+    enable_cautious_muon: bool = False
 
     def __post_init__(self) -> None:
         if self.tier not in TIER_PRESETS:
@@ -154,6 +173,24 @@ class Gen6Config:
             raise ValueError(f"Gen6 canonical vertex/kink slot count is 9 (1 PV + 5 SV + 3 Kink), got {self.n_vtx_slots}.")
         if self.n_cal_subclusters <= 0 or self.n_particle_slots <= 0:
             raise ValueError("n_cal_subclusters and n_particle_slots must be positive.")
+        if self.gen7_si_mode not in ("legacy", "split_path_g7"):
+            raise ValueError(
+                f"Unknown gen7_si_mode {self.gen7_si_mode!r}; expected 'legacy' or 'split_path_g7'."
+            )
+        if self.gen7_spec_mode not in ("legacy_32", "stratified_96_multitrk"):
+            raise ValueError(
+                f"Unknown gen7_spec_mode {self.gen7_spec_mode!r}; expected 'legacy_32' or 'stratified_96_multitrk'."
+            )
+        if self.gen7_cal_mode not in ("legacy_1d_sub", "sparse_2d_bar_desat_g7"):
+            raise ValueError(
+                f"Unknown gen7_cal_mode {self.gen7_cal_mode!r}; expected 'legacy_1d_sub' or 'sparse_2d_bar_desat_g7'."
+            )
+        if self.gen7_fusion_mode not in ("legacy", "static_mipart_32", "flash_lgatr_32"):
+            raise ValueError(
+                f"Unknown gen7_fusion_mode {self.gen7_fusion_mode!r}; expected 'legacy', 'static_mipart_32', or 'flash_lgatr_32'."
+            )
+        if not (0.0 <= float(self.famo_primary_floor) < 1.0):
+            raise ValueError(f"famo_primary_floor must be in [0, 1), got {self.famo_primary_floor}.")
 
     @property
     def tier_depths(self) -> tuple[int, int, int, int]:
@@ -173,7 +210,33 @@ class Gen6Config:
         return asdict(self)
 
     def config_sha256(self) -> str:
-        payload = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        d = self.to_dict()
+        # Preserve exact HEAD=e14bd13 config_sha256 when Gen6-Turbo & Gen7 flags are at their default values
+        for k_opt in (
+            "compact_active_si_train",
+            "stamp_fast_single_pixel",
+            "gen7_anchor_routing",
+            "gen7_head_invcov_sv_scale",
+            "famo_macro_step",
+            "jepa_2pass_asymmetric",
+            "enable_cautious_muon",
+        ):
+            if d.get(k_opt) is False:
+                d.pop(k_opt, None)
+        if d.get("compute_lcag_logits") is True:
+            d.pop("compute_lcag_logits", None)
+        _gen7_default_str = {
+            "gen7_si_mode": "legacy",
+            "gen7_spec_mode": "legacy_32",
+            "gen7_cal_mode": "legacy_1d_sub",
+            "gen7_fusion_mode": "legacy",
+        }
+        for k_str, def_val in _gen7_default_str.items():
+            if d.get(k_str) == def_val:
+                d.pop(k_str, None)
+        if abs(float(d.get("famo_primary_floor", 0.45)) - 0.45) <= 1e-12:
+            d.pop("famo_primary_floor", None)
+        payload = json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
     def with_overrides(self, **overrides: Any) -> "Gen6Config":
@@ -190,13 +253,17 @@ class Gen6Config:
             sec = raw.get(section_key)
             if isinstance(sec, Mapping):
                 for k, v in sec.items():
-                    if k in valid_names:
+                    if k == "enable_lcag_head" and "compute_lcag_logits" not in sec and "compute_lcag_logits" not in flat:
+                        flat["compute_lcag_logits"] = bool(v)
+                    elif k in valid_names:
                         flat[k] = v
 
         for k, v in raw.items():
             if k == "optimizer" and isinstance(v, Mapping):
                 if "type" in v:
                     flat["optimizer"] = v["type"]
+            elif k == "enable_lcag_head" and "compute_lcag_logits" not in flat and "compute_lcag_logits" not in raw:
+                flat["compute_lcag_logits"] = bool(v)
             elif k in valid_names:
                 flat[k] = v
 
@@ -266,6 +333,9 @@ class Gen6ObservableBatch(TypedDict, total=False):
     v_anchor_mm: torch.Tensor         # (B, 3)        float32 [mm; online-recomputed when masked]
     regime_obs_id: torch.Tensor       # (B,)          int64   [0:F30, 1:Interm, 2:Scint, 3:InBore]
     has_si_obs: torch.Tensor          # (B,)          bool
+    has_vtx_si_obs: torch.Tensor      # (B,)          bool    [Gen7 Module A: Front30 | Interm150]
+    has_downstream_si_obs: torch.Tensor  # (B,)       bool    [Gen7 Module A: any Si cluster in planes 6..14]
+    first_real_st: torch.Tensor       # (B,)          int64   [Gen7 Module A: backsplash-free shower start 0..54]
     mc_provenance_id: torch.Tensor    # (B,)          uint8   [0:dbbdb51, 1:48a9e3d]
     # Provenance & encoding guards (prevent double SiPM saturation / double ENC on cached R3 shards)
     bar_pe_is_saturated: torch.Tensor # (B,)          bool    [True for all R3 cache shards & 48a9e3d]
@@ -285,6 +355,8 @@ class Gen6Output(TypedDict, total=False):
     v_pv_mm: torch.Tensor                  # (B, 3)       float32 [mm]
     scale_pv_mm: torch.Tensor              # (B, 3)       float32 [mm]
     v_sv_mm: torch.Tensor                  # (B, 3)       float32 [mm]
+    dv_sv_mm: torch.Tensor                 # (B, 3)       float32 [mm] (Gen7 direct PV-detached SV displacement)
+    scale_sv_mm: torch.Tensor              # (B, 3)       float32 [mm] (Gen7 dedicated quadrature SV scale)
     # Engine 0 full-pixel silicon, vertex & kink outputs
     w_phys: torch.Tensor                   # (N_tot_cl,)  float32
     clean_cl_mask: torch.Tensor            # (N_tot_cl,)  bool
@@ -298,6 +370,15 @@ class Gen6Output(TypedDict, total=False):
     sv_slots_mm: torch.Tensor              # (B, 5, 3)    float64 [mm]
     kink_slots_feat: torch.Tensor          # (B, 3, 10)   float32
     ipt_spec_stitched_feat: torch.Tensor   # (B, 4, 8)    float32
+    ipt_nonbore_mu_feat: torch.Tensor      # (B, 8)       float32 (Gen7 Path 1 non-bore exiting muon tag)
+    spec_multitrk_feat_g7: torch.Tensor    # (B, 14)      float32 (Gen7 Module C multi-track spectrometer)
+    cos_phi_eH: torch.Tensor               # (B,)         float32 (Gen7 Module D generalized EM-hadron acoplanarity)
+    cos_phi_mipH: torch.Tensor             # (B,)         float32 (Gen7 Module D generalized MIP-hadron acoplanarity)
+    rear_mip_trail_st_frac: torch.Tensor   # (B,)         float32 (Gen7 Module D rear MIP trail fraction)
+    trk_mask_logits: torch.Tensor          # (N_cl_act, M_trk) float32 (Gen7 Module B Hungarian supervision)
+    trk_exist_logits: torch.Tensor         # (B, M_trk)   float32 (Gen7 Module B slot existence supervision)
+    ndive_pv_mm: torch.Tensor              # (B, 3)       float32 (Gen7 Module B direct NDIVE PV supervision)
+    ndive_scale_pv_mm: torch.Tensor        # (B, 3)       float32 (Gen7 Module B direct NDIVE PV scale)
     cl_kink_surprise: torch.Tensor         # (N_tot_cl, 6) float32
     # Calorimeter & cross-modal UOT/LUPI outputs
     e_hat_grid: torch.Tensor               # (B, 2, 54, 40) float32 [MeV]
@@ -391,6 +472,13 @@ GEN6_PURE_OBS_KEYS: frozenset[str] = frozenset(Gen6ObservableBatch.__annotations
     "bar_flank_far_pe",
     "bar_flank_long_pe",
     "bar_view_idx_encoding",
+    # Gen7.1-Ultra CPU-precomputed active-Si compaction indices (derived strictly from has_vtx_si_obs & CSR ptrs)
+    "vtx_si_act_idx",
+    "vtx_si_cl_idx",
+    "vtx_si_cl_mask",
+    "vtx_si_cl_ptr",
+    "vtx_si_sp_idx",
+    "vtx_si_ev_raw_ptr",
 })
 
 GEN6_FORBIDDEN_TRUTH_KEYS: frozenset[str] = frozenset({
@@ -520,3 +608,132 @@ def select_gen6_amp_dtype(device: torch.device) -> torch.dtype | None:
     if bf16_ok:
         return torch.bfloat16
     return torch.float16
+
+
+def maybe_compile_gen6_submodules(
+    model: nn.Module,
+    cfg: Gen6Config,
+    device: torch.device,
+) -> list[str]:
+    """Selectively compile fixed-tensor-interface hot Gen6 sub-modules (`cal_encoder`, `topodecay`)
+    in place via `nn.Module.compile(mode="default", dynamic=True)` (preserving 100% identical
+    `state_dict` keys with ZERO `_orig_mod.` prefix, and avoiding CUDAGraph output-overwrite
+    crashes across multi-call Phase-0C / LUPI passes and variable active-Si batch sizes!) ONLY
+    when `cfg.enable_torch_compile` is True, CUDA capability >= 7.0 (non-ROCm), and `triton` is
+    importable. Falls back cleanly to eager mode with a warning otherwise.
+    """
+    if not bool(getattr(cfg, "enable_torch_compile", False)):
+        return []
+    if device.type != "cuda" or not torch.cuda.is_available() or not hasattr(torch, "compile"):
+        return []
+    if getattr(torch.version, "hip", None) is not None:
+        warnings.warn(
+            "enable_torch_compile=True skipped on ROCm/HIP backend; falling back cleanly to eager mode.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
+    try:
+        cap_major, _ = torch.cuda.get_device_capability(device)
+    except Exception:
+        cap_major = 0
+    if cap_major < 7:
+        warnings.warn(
+            f"enable_torch_compile=True requires CUDA capability >= 7.0 (got {cap_major}.x); using eager mode.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
+    if importlib.util.find_spec("triton") is None:
+        warnings.warn(
+            "enable_torch_compile=True requested but `triton` is not installed; falling back cleanly to eager mode.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
+    try:
+        import triton  # noqa: F401
+    except Exception as exc:
+        warnings.warn(
+            f"enable_torch_compile=True requested but importing `triton` failed ({exc}); falling back to eager mode.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
+
+    # Force mode="default" + dynamic=True (NEVER CUDAGraphs "reduce-overhead"!) so multi-call
+    # passes (Phase-0C full/ctx/LUPI, Phase-1 main/LUPI) and dynamic batch sizes (N_act) cannot
+    # trigger CUDAGraph output-overwrite crashes or cache_size_limit recompilation storms.
+    is_gen7 = (
+        getattr(cfg, "gen7_si_mode", "legacy") != "legacy"
+        or getattr(cfg, "gen7_spec_mode", "legacy_32") != "legacy_32"
+        or getattr(cfg, "gen7_cal_mode", "legacy_1d_sub") != "legacy_1d_sub"
+        or getattr(cfg, "gen7_fusion_mode", "legacy") != "legacy"
+    )
+    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+        try:
+            cur_lim = getattr(torch._dynamo.config, "cache_size_limit", 8)
+            if isinstance(cur_lim, int) and not isinstance(cur_lim, bool):
+                torch._dynamo.config.cache_size_limit = max(cur_lim, 64 if is_gen7 else 32)
+        except Exception:
+            pass
+    compiled_names: list[str] = []
+    if is_gen7:
+        # Gen7.1-Ultra: compile ONLY clean tensor-only / slim-dict zero-break submodules in-place
+        # (preserves 100% identical state_dict keys, ZERO raw 30-key batch dicts, ZERO uint16 Triton codegen,
+        # and strictly gates per-module compilation on each Gen7 feature flag for partial-Gen7 ablations!)
+        target_specs: list[tuple[str, nn.Module | None]] = [
+            ("cal_encoder", getattr(model, "cal_encoder", None)),
+            ("spec_encoder", getattr(model, "spec_encoder", None)),
+            ("topodecay", getattr(model, "topodecay", None)),
+            ("heads", getattr(model, "heads", None)),
+        ]
+        # Gate `fusion` and `si_encoder.billoir_ndive` strictly on `cap_major >= 8` (BF16 sm_80+ with FP32
+        # exponent range & no GradScaler); skip those 2 on FP16-only sm_70/sm_75 GPUs to prevent Inductor
+        # FP16 GradScaler backward NaNs (15 submodules compiled on sm_80+, 13 on sm_75)!
+        if getattr(cfg, "gen7_fusion_mode", "legacy") != "legacy" and cap_major >= 8:
+            target_specs.append(("fusion", getattr(model, "fusion", None)))
+        if getattr(cfg, "gen7_si_mode", "legacy") == "split_path_g7":
+            si_exit = getattr(model, "si_exit_encoder", None)
+            if isinstance(si_exit, nn.Module):
+                for exit_attr in ("_ipt_core", "exit_mlp", "ipt_tok_proj"):
+                    sub_ex = getattr(si_exit, exit_attr, None)
+                    if isinstance(sub_ex, nn.Module):
+                        target_specs.append((f"si_exit_encoder.{exit_attr}", sub_ex))
+            si_enc = getattr(model, "si_encoder", None)
+            if isinstance(si_enc, nn.Module):
+                si_sub_attrs = (
+                    ("ptv3", "trk_mask_head", "billoir_ndive", "vtx_xattn")
+                    if cap_major >= 8
+                    else ("ptv3", "trk_mask_head", "vtx_xattn")
+                )
+                for sub_attr in si_sub_attrs:
+                    sub_m = getattr(si_enc, sub_attr, None)
+                    if isinstance(sub_m, nn.Module):
+                        target_specs.append((f"si_encoder.{sub_attr}", sub_m))
+                stamp_m = getattr(si_enc, "stamp_net", None)
+                if isinstance(stamp_m, nn.Module):
+                    for st_attr in ("single_pix_mlp", "mp_conv", "mp_head"):
+                        st_sub = getattr(stamp_m, st_attr, None)
+                        if isinstance(st_sub, nn.Module):
+                            target_specs.append((f"si_encoder.stamp_net.{st_attr}", st_sub))
+    else:
+        target_specs = [
+            ("cal_encoder", getattr(model, "cal_encoder", None)),
+            ("topodecay", getattr(model, "topodecay", None)),
+        ]
+    for attr_name, submod in target_specs:
+        if submod is None or not isinstance(submod, nn.Module):
+            continue
+        if not hasattr(submod, "compile"):
+            continue
+        try:
+            submod.compile(mode="default", dynamic=True)
+            compiled_names.append(attr_name)
+        except Exception as exc:
+            warnings.warn(
+                f"Selective torch.compile failed for `{attr_name}` ({exc}); continuing in eager mode.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return compiled_names

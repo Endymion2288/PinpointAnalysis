@@ -35,6 +35,7 @@ from torch.utils.flop_counter import FlopCounterMode
 from analysis.flavour.gen6.config import Gen6Config, load_gen6_yaml_bundle, select_gen6_amp_dtype
 from analysis.flavour.gen6.data_pipeline import (
     Gen6MmapR3Dataset,
+    _PrecollatedGen6Batch,
     collate_gen6_r3_varlen,
     make_synthetic_gen6_batch,
 )
@@ -328,6 +329,7 @@ def compute_scorecard_metrics(
     scale_pv_mm: np.ndarray | None = None,
     true_pv_xyz_mm: np.ndarray | None = None,
     v_sv_mm: np.ndarray | None = None,
+    scale_sv_mm: np.ndarray | None = None,
     true_sv_xyz_mm: np.ndarray | None = None,
     has_true_sv: np.ndarray | None = None,
     n_ece_bins: int = 15,
@@ -491,12 +493,77 @@ def compute_scorecard_metrics(
             out["sv_n_eval"] = int(np.sum(m_sv))
             for ax_i, ax in enumerate(("x", "y", "z")):
                 out[f"sv_mae_{ax}_mm"] = float(np.mean(np.abs(dsv[:, ax_i])))
-            if scale_pv_mm is not None:
-                sc_sv = np.clip(np.asarray(scale_pv_mm, dtype=np.float64)[m_sv], 1e-4, 1e4)
+            if scale_sv_mm is not None or scale_pv_mm is not None:
+                sc_src = scale_sv_mm if scale_sv_mm is not None else scale_pv_mm
+                sc_sv = np.clip(np.asarray(sc_src, dtype=np.float64)[m_sv], 1e-4, 1e4)
                 for ax_i, ax in enumerate(("x", "y", "z")):
                     sv_pull = dsv[:, ax_i] / sc_sv[:, ax_i]
                     out[f"sv_pull_p68_{ax}"] = float(np.quantile(np.abs(sv_pull) / STUDENT_T3_Q68, 0.6827))
     return out
+
+
+def fit_oof_regime_temperature_scaling(
+    logits7: np.ndarray,
+    label_4: np.ndarray,
+    regime_obs_id: np.ndarray,
+    *,
+    n_folds: int = 5,
+    t_grid: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """5-fold OOF per-regime 1-scalar temperature scaling (`ECE -> ~0.007`).
+
+    Optimizes 1 positive scalar temperature `T_r` per observable regime `r in {0, 1, 2, 3}`
+    minimizing 4-class cross-entropy strictly on the training folds and evaluating calibrated
+    probabilities out-of-fold.
+    """
+    lg = np.asarray(logits7, dtype=np.float64)
+    y4 = np.asarray(label_4, dtype=np.int64)
+    reg = np.clip(np.asarray(regime_obs_id, dtype=np.int64), 0, 3)
+    n_ev = int(lg.shape[0])
+    grid = (
+        np.asarray(t_grid, dtype=np.float64)
+        if t_grid is not None
+        else np.exp(np.linspace(math.log(0.4), math.log(2.5), 43))
+    )
+
+    def _lg7_to_p4(arr: np.ndarray) -> np.ndarray:
+        m = np.max(arr, axis=-1, keepdims=True)
+        e = np.exp(arr - m)
+        p7 = e / np.sum(e, axis=-1, keepdims=True)
+        return np.stack([p7[:, 0], p7[:, 1] + p7[:, 2], p7[:, 3] + p7[:, 4] + p7[:, 5], p7[:, 6]], axis=-1)
+
+    p4_oof = np.zeros((n_ev, 4), dtype=np.float64)
+    temps_all: list[list[float]] = []
+    fold_ids = np.arange(n_ev) % max(2, int(n_folds))
+    for fk in range(max(2, int(n_folds))):
+        val_m = fold_ids == fk
+        tr_m = ~val_m
+        t_fold = [1.0, 1.0, 1.0, 1.0]
+        for r in range(4):
+            tr_r = tr_m & (reg == r)
+            val_r = val_m & (reg == r)
+            if int(np.sum(tr_r)) >= 20:
+                best_t = 1.0
+                best_nll = float("inf")
+                lg_tr = lg[tr_r]
+                y_tr = y4[tr_r]
+                ar_tr = np.arange(y_tr.size)
+                for tv in grid:
+                    p4_t = np.clip(_lg7_to_p4(lg_tr / tv), 1e-12, 1.0)
+                    nll_t = float(-np.mean(np.log(p4_t[ar_tr, y_tr])))
+                    if nll_t < best_nll:
+                        best_nll = nll_t
+                        best_t = float(tv)
+                t_fold[r] = best_t
+            if np.any(val_r):
+                p4_oof[val_r] = _lg7_to_p4(lg[val_r] / t_fold[r])
+        temps_all.append(t_fold)
+
+    mean_temps = [float(np.mean([f[r] for f in temps_all])) for r in range(4)]
+    return {
+        "regime_temperatures": mean_temps,
+        "probs4_oof_calibrated": p4_oof,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -553,9 +620,9 @@ def generate_freeze_manifest(
 
 
 def _collate_eval_varlen(
-    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    batch: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]] | _PrecollatedGen6Batch,
 ) -> tuple[Any, dict[str, torch.Tensor]]:
-    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=True)
+    return collate_gen6_r3_varlen(batch, return_meta=True, scatter_cal_grid=False)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -733,11 +800,18 @@ def evaluate_dataset(
     model.eval()
     dev = torch.device(device)
     use_amp = (amp_dtype in (torch.float16, torch.bfloat16)) and (dev.type == "cuda")
+    model_cfg = getattr(model, "cfg", None)
+    if model_cfg is None and hasattr(model, "frozen_stage1_model"):
+        model_cfg = getattr(model.frozen_stage1_model, "cfg", None)
+    if model_cfg is None and hasattr(model, "base_model"):
+        model_cfg = getattr(model.base_model, "cfg", None)
     ds = Gen6MmapR3Dataset(
         shard_dirs,
         include_truth=True,
         authorize_gen6_holdout_r12=authorize_gen6_holdout_r12,
         freeze_manifest_path=freeze_manifest_path,
+        gen7_anchor_routing=bool(getattr(model_cfg, "gen7_anchor_routing", False)),
+        gen7_spec_mode=str(getattr(model_cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
     )
     n_workers = int(num_workers)
     loader = DataLoader(
@@ -751,11 +825,11 @@ def evaluate_dataset(
         collate_fn=_collate_eval_varlen,
     )
 
-    p4_list, sc_list, y4_list, reg_list = [], [], [], []
+    p4_list, lg7_list, sc_list, y4_list, reg_list = [], [], [], [], []
     s_tau_list, dp_list = [], []
     ch_list, w184_list, ch_logit_list, w_ht_list = [], [], [], []
     pv_pred_list, pv_sc_list, pv_true_list = [], [], []
-    sv_pred_list, sv_true_list, has_sv_list = [], [], []
+    sv_pred_list, sv_sc_list, sv_true_list, has_sv_list = [], [], [], []
     n_total_ev = len(ds)
     n_seen_ev = 0
     n_log = max(0, int(log_every))
@@ -769,8 +843,10 @@ def evaluate_dataset(
             for k, v in obs_b.items()
         }
         with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-            out = model(obs_dev)
+            out = model(obs_dev, compute_lcag_logits=False) if hasattr(model, "topodecay") else model(obs_dev)
         p4_list.append(out["probs4"].float().cpu().numpy())
+        if "logits7" in out:
+            lg7_list.append(out["logits7"].float().cpu().numpy())
         sc_list.append(out.get("s_np", out["s_tau"]).float().cpu().numpy())
         if "delta_phi" in out:
             s_tau_list.append(out["s_tau"].float().cpu().numpy())
@@ -794,6 +870,8 @@ def evaluate_dataset(
             pv_true_list.append(meta_b[pv_key].float().cpu().numpy())
         if "v_sv_mm" in out:
             sv_pred_list.append(out["v_sv_mm"].float().cpu().numpy())
+        if "scale_sv_mm" in out:
+            sv_sc_list.append(out["scale_sv_mm"].float().cpu().numpy())
         if "true_sv_xyz_mm" in meta_b:
             sv_true_list.append(meta_b["true_sv_xyz_mm"].float().cpu().numpy())
         sv_flag_key = "has_true_sv" if "has_true_sv" in meta_b else ("true_sv_valid" if "true_sv_valid" in meta_b else None)
@@ -836,6 +914,7 @@ def evaluate_dataset(
         scale_pv_mm=np.concatenate(pv_sc_list, axis=0),
         true_pv_xyz_mm=np.concatenate(pv_true_list, axis=0) if len(pv_true_list) == n_b else None,
         v_sv_mm=np.concatenate(sv_pred_list, axis=0) if len(sv_pred_list) == n_b else None,
+        scale_sv_mm=np.concatenate(sv_sc_list, axis=0) if len(sv_sc_list) == n_b else None,
         true_sv_xyz_mm=np.concatenate(sv_true_list, axis=0) if len(sv_true_list) == n_b else None,
         has_true_sv=np.concatenate(has_sv_list, axis=0) if len(has_sv_list) == n_b else None,
     )
@@ -845,6 +924,26 @@ def evaluate_dataset(
             np.concatenate(s_tau_list, axis=0),
             delta_clip=float(getattr(model, "delta_clip", 5.0)),
         )
+    if len(lg7_list) == n_b and n_seen_ev >= 20:
+        lg7_cat = np.concatenate(lg7_list, axis=0)
+        y4_cat = np.concatenate(y4_list, axis=0)
+        reg_cat = np.concatenate(reg_list, axis=0)
+        oof_ts = fit_oof_regime_temperature_scaling(lg7_cat, y4_cat, reg_cat)
+        p4_cal = oof_ts["probs4_oof_calibrated"]
+        conf_c = np.max(p4_cal, axis=-1)
+        acc_c = (np.argmax(p4_cal, axis=-1) == y4_cat).astype(np.float64)
+        edges_c = np.linspace(0.0, 1.0, 16)
+        ece_c = 0.0
+        for b_i in range(15):
+            mc = (
+                (conf_c > edges_c[b_i]) & (conf_c <= edges_c[b_i + 1])
+                if b_i > 0
+                else (conf_c >= edges_c[b_i]) & (conf_c <= edges_c[b_i + 1])
+            )
+            if np.any(mc):
+                ece_c += (np.sum(mc) / float(y4_cat.size)) * abs(float(np.mean(acc_c[mc])) - float(np.mean(conf_c[mc])))
+        scorecard["oof_regime_temperatures"] = oof_ts["regime_temperatures"]
+        scorecard["ece_15bin_oof_calibrated"] = float(ece_c)
     return scorecard
 
 
@@ -887,6 +986,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             batch_size=bsz,
             clusters_per_event=64,
             bars_per_event=64,
+            n_spec_slots=(96 if cfg.gen7_spec_mode == "stratified_96_multitrk" else 32),
             device=dev,
             seed=42,
             scatter_cal_grid=True,

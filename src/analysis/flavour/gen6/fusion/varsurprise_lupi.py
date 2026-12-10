@@ -26,18 +26,22 @@ import torch.nn.functional as F
 from analysis.flavour.gen6.data_pipeline import (
     N_STATIONS_GEN6,
     SIPM_SAT_FLAG_PE,
-    _BAR_X_CENTERS_MM_NP,
-    _BAR_Y_CENTERS_MM_NP,
-    _STATION_Z_MM_NP,
     apply_zero_leakage_online_mask,
+    compute_gen7_anchor_and_routing,
 )
 from analysis.flavour.gen6.fusion.mcs_hgpf_uot import RMSNorm
 
-_SILICON_PREFIXES: tuple[str, ...] = ("cl_", "raw_subpix", "ev_raw_ptr", "batch_cl_ptr", "pix_")
-_SILICON_EXACT_KEYS: frozenset[str] = frozenset({"active_si_idx"})
+_SILICON_PREFIXES: tuple[str, ...] = ("cl_", "raw_subpix", "ev_raw_ptr", "batch_cl_ptr", "pix_", "vtx_si_")
+_SILICON_EXACT_KEYS: frozenset[str] = frozenset(
+    {"active_si_idx", "has_vtx_si_obs", "has_downstream_si_obs"}
+)
 
 
-def strip_silicon_observables(batch: Mapping[str, torch.Tensor]) -> dict[str, Any]:
+def strip_silicon_observables(
+    batch: Mapping[str, torch.Tensor],
+    *,
+    gen7_anchor_routing: bool | None = None,
+) -> dict[str, Any]:
     """Physically strip ALL silicon observables from a batch for LUPI ScintOnly student pass.
 
     Guarantees that corrupting or modifying ANY silicon tensor OR ANY silicon-derived column of
@@ -79,6 +83,7 @@ def strip_silicon_observables(batch: Mapping[str, torch.Tensor]) -> dict[str, An
     stripped["cl_peak_col"] = torch.zeros((0,), dtype=torch.uint16, device=dev)
     stripped["cl_peak_row"] = torch.zeros((0,), dtype=torch.uint16, device=dev)
     stripped["cl_morph_feat"] = torch.zeros((0, 8), dtype=torch.float32, device=dev)
+    stripped["cl_raw_ptr"] = torch.zeros((1,), dtype=torch.int64, device=dev)
     stripped["batch_cl_ptr"] = torch.zeros((bsz + 1,), dtype=torch.int64, device=dev)
     stripped["raw_subpix_rcq"] = torch.zeros((0, 3), dtype=torch.float32, device=dev)
     stripped["ev_raw_ptr"] = torch.zeros((bsz + 1,), dtype=torch.int64, device=dev)
@@ -91,6 +96,12 @@ def strip_silicon_observables(batch: Mapping[str, torch.Tensor]) -> dict[str, An
     if "o_route" not in stripped:
         stripped["o_route"] = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
 
+    use_g7_ar = (
+        bool(gen7_anchor_routing)
+        if gen7_anchor_routing is not None
+        else (("first_real_st" in batch) or ("has_vtx_si_obs" in batch))
+    )
+
     # Canonical path: delegate to data_pipeline.apply_zero_leakage_online_mask (exact Pinpoint_G4 geometry!)
     if "bar_pe_sat" in stripped and "bar_cu_seqlens" in stripped:
         enc = stripped.get("bar_view_idx_encoding", "linear40")
@@ -102,6 +113,7 @@ def strip_silicon_observables(batch: Mapping[str, torch.Tensor]) -> dict[str, An
                 masked_si_planes=None,
                 masked_cal_stations=None,
                 view_idx_encoding=enc,  # type: ignore[arg-type]
+                gen7_anchor_routing=use_g7_ar,
             )
         )
 
@@ -117,9 +129,34 @@ def strip_silicon_observables(batch: Mapping[str, torch.Tensor]) -> dict[str, An
         pe_grid = torch.zeros((bsz, 2, N_STATIONS_GEN6, 40), dtype=torch.float32, device=dev)
         val_grid = torch.zeros((bsz, 2, N_STATIONS_GEN6, 40), dtype=torch.bool, device=dev)
 
-    st_z_t = torch.tensor(_STATION_Z_MM_NP, device=dev, dtype=torch.float32)
-    bar_x_t = torch.tensor(_BAR_X_CENTERS_MM_NP, device=dev, dtype=torch.float32)
-    bar_y_t = torch.tensor(_BAR_Y_CENTERS_MM_NP, device=dev, dtype=torch.float32)
+    if use_g7_ar:
+        g7_ar = compute_gen7_anchor_and_routing(
+            pe_grid,
+            val_grid,
+            stripped["cl_plane"],
+            stripped["cl_peak_col"],
+            stripped["cl_peak_row"],
+            stripped["cl_morph_feat"],
+            torch.empty((0,), dtype=torch.int64, device=dev),
+            stripped["spec_feat_clean"],
+            sim_diffusion_um=stripped.get("sim_diffusion_um"),
+            mc_provenance_id=stripped.get("mc_provenance_id"),
+        )
+        stripped["v_anchor_mm"] = g7_ar["v_anchor_mm"]
+        stripped["o_route"] = g7_ar["o_route"]
+        stripped["regime_obs_id"] = g7_ar["regime_obs_id"]
+        stripped["has_si_obs"] = g7_ar["has_vtx_si_obs"]
+        stripped["has_vtx_si_obs"] = g7_ar["has_vtx_si_obs"]
+        stripped["has_downstream_si_obs"] = g7_ar["has_downstream_si_obs"]
+        stripped["first_real_st"] = g7_ar["first_real_st"]
+        stripped["global_feat_clean"] = g7_ar["global_feat_clean"]
+        return stripped
+
+    # When Gen7 anchor routing is explicitly disabled, drop any stale Gen7 routing key
+    stripped.pop("first_real_st", None)
+
+    from analysis.flavour.gen6.data_pipeline import _get_geom_tensors
+    _, st_z_t, bar_x_t, bar_y_t, _ = _get_geom_tensors(dev)
 
     st_pe = pe_grid.sum(dim=(1, 3))
     pe_sum = st_pe.sum(dim=1)
@@ -194,6 +231,75 @@ def strip_silicon_observables(batch: Mapping[str, torch.Tensor]) -> dict[str, An
         dim=-1,
     )
     return stripped
+
+
+def slice_obs_batch_for_lupi(
+    batch: Mapping[str, Any],
+    act_idx: torch.Tensor,
+) -> dict[str, Any]:
+    """Slice non-silicon pure observables in `batch` to indices `act_idx` (arbitrary order/duplicates safe)
+    so LUPI student forward runs ONLY on `has_si_obs == True` events (`~8.6%` of batch; 100% exact!).
+    """
+    bsz = int(batch["o_route"].shape[0])
+    dev = batch["o_route"].device
+    idx = act_idx.to(device=dev, dtype=torch.int64).reshape(-1)
+    n_act = int(idx.shape[0])
+    sub: dict[str, Any] = {}
+
+    bar_varlen_keys = {
+        "bar_pe_sat",
+        "bar_time_ns",
+        "bar_station",
+        "bar_view_idx",
+        "bar_flank_near_pe",
+        "bar_flank_far_pe",
+        "bar_flank_long_pe",
+    }
+    for k, v in batch.items():
+        if k in _SILICON_EXACT_KEYS or any(k.startswith(p) for p in _SILICON_PREFIXES):
+            continue
+        if k in bar_varlen_keys or k == "bar_cu_seqlens":
+            continue
+        if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == bsz:
+            sub[k] = v.index_select(0, idx)
+        else:
+            sub[k] = v
+
+    if "bar_cu_seqlens" in batch and "bar_pe_sat" in batch:
+        cu = batch["bar_cu_seqlens"].to(device=dev, dtype=torch.int64)
+        counts_b = (cu[1:] - cu[:-1]).clamp_min(0)
+        sel_starts = cu.index_select(0, idx)
+        sel_counts = counts_b.index_select(0, idx)
+        new_cu = torch.zeros((n_act + 1,), dtype=torch.int32, device=dev)
+        if n_act > 0:
+            torch.cumsum(sel_counts.to(torch.int32), dim=0, out=new_cu[1:])
+        n_bars = int(batch["bar_pe_sat"].shape[0])
+        if n_bars > 0 and n_act > 0:
+            # Order-preserving & duplicate-safe CSR gather matching `idx` order verbatim
+            sel_ev = torch.repeat_interleave(
+                torch.arange(n_act, device=dev, dtype=torch.int64), sel_counts
+            )
+            n_sel = int(sel_ev.shape[0])
+            if n_sel > 0:
+                new_cu_64 = new_cu.to(torch.int64)
+                local_pos = torch.arange(n_sel, device=dev, dtype=torch.int64) - new_cu_64[sel_ev]
+                bar_gather_idx = (sel_starts[sel_ev] + local_pos).clamp(0, n_bars - 1)
+                for bk in bar_varlen_keys:
+                    if bk in batch and isinstance(batch[bk], torch.Tensor):
+                        sub[bk] = batch[bk].index_select(0, bar_gather_idx)
+            else:
+                empty_i = torch.empty((0,), dtype=torch.int64, device=dev)
+                for bk in bar_varlen_keys:
+                    if bk in batch and isinstance(batch[bk], torch.Tensor):
+                        sub[bk] = batch[bk].index_select(0, empty_i)
+        else:
+            empty_i = torch.empty((0,), dtype=torch.int64, device=dev)
+            for bk in bar_varlen_keys:
+                if bk in batch and isinstance(batch[bk], torch.Tensor):
+                    sub[bk] = batch[bk].index_select(0, empty_i)
+        sub["bar_cu_seqlens"] = new_cu
+
+    return sub
 
 
 class _ThreeModeGaussianPredictor(nn.Module):

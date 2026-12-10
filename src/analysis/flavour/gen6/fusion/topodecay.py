@@ -485,82 +485,84 @@ class BrokenCl13GATr(nn.Module):
         pair_feat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns updated particle embeddings (B, M, d_out) and spatial d0_sq_mm2 (B, M)."""
+        # Strictly FP32 from top to bottom; caller (`PinpointGen6UnifiedNet.forward`) disables autocast
+        # OUTSIDE compiled `self.topodecay(...)` when `decay_equiv == "broken_plucker_gatr"` so
+        # TorchInductor traces pure IEEE-FP32 with ZERO nested autocast toggle around `nn.Linear`.
         dev = part_feat.device
         bsz, n_p, _ = part_feat.shape
-        with torch.amp.autocast(device_type=dev.type, enabled=False):
-            p4 = part_p4_gev.float()
-            xyz = part_xyz_mm.float()
-            pv = v_pv_mm.float()
-            dr = xyz - pv.unsqueeze(1)  # (B, M, 3) [mm]
+        p4 = part_p4_gev.float()
+        xyz = part_xyz_mm.float()
+        pv = v_pv_mm.float()
+        dr = xyz - pv.unsqueeze(1)  # (B, M, 3) [mm]
 
-            # Cancellation-free mass & 4-momentum embedding (FP64 (E-|p|)(E+|p|) avoids TeV FP32 cancellation)
-            p4_64 = part_p4_gev.to(torch.float64)
-            e_64 = p4_64[..., 0].clamp_min(0.0)
-            p3_64 = p4_64[..., 1:4]
-            p_norm_64 = torch.sqrt((p3_64 * p3_64).sum(dim=-1) + 1e-12)
-            m_sq_64 = ((e_64 - p_norm_64).clamp_min(0.0) * (e_64 + p_norm_64)).clamp_min(0.0)
-            m_est = torch.sqrt(m_sq_64 + 1e-12).float()
-            e_f = p4[..., 0].clamp_min(0.0)
-            p3 = p4[..., 1:4]
-            p_norm = p_norm_64.float()
-            p_lc = make_lightcone_4vec_fp32(p3[..., 0], p3[..., 1], p3[..., 2], m_est)
-            m_lc_sq = lightcone_minkowski_inner_fp32(p_lc, p_lc).clamp_min(0.0)
+        # Cancellation-free mass & 4-momentum embedding (FP64 (E-|p|)(E+|p|) avoids TeV FP32 cancellation)
+        p4_64 = part_p4_gev.to(torch.float64)
+        e_64 = p4_64[..., 0].clamp_min(0.0)
+        p3_64 = p4_64[..., 1:4]
+        p_norm_64 = torch.sqrt((p3_64 * p3_64).sum(dim=-1) + 1e-12)
+        m_sq_64 = ((e_64 - p_norm_64).clamp_min(0.0) * (e_64 + p_norm_64)).clamp_min(0.0)
+        m_est = torch.sqrt(m_sq_64 + 1e-12).float()
+        e_f = p4[..., 0].clamp_min(0.0)
+        p3 = p4[..., 1:4]
+        p_norm = p_norm_64.float()
+        p_lc = make_lightcone_4vec_fp32(p3[..., 0], p3[..., 1], p3[..., 2], m_est)
+        m_lc_sq = lightcone_minkowski_inner_fp32(p_lc, p_lc).clamp_min(0.0)
 
-            # Lab-projected spatial Plücker bivector M_spatial = dr ^ p and exact d0^2
-            mv_biv, d0_sq_mm2 = cl13_spatial_bivector_d0_sq_fp32(dr, p3)
-            scale_p = torch.log1p(e_f).unsqueeze(-1) / e_f.clamp_min(1e-3).unsqueeze(-1)
-            scale_l = 1.0 / (p_norm.clamp_min(1.0) * 10.0)  # ~10 mm scale
+        # Lab-projected spatial Plücker bivector M_spatial = dr ^ p and exact d0^2
+        mv_biv, d0_sq_mm2 = cl13_spatial_bivector_d0_sq_fp32(dr, p3)
+        scale_p = torch.log1p(e_f).unsqueeze(-1) / e_f.clamp_min(1e-3).unsqueeze(-1)
+        scale_l = 1.0 / (p_norm.clamp_min(1.0) * 10.0)  # ~10 mm scale
 
-            # Build 2 input multivector channels per particle: [p4 + M_spatial, dr + lightcone]
-            mv_ch0 = torch.zeros((bsz, n_p, 16), dtype=torch.float32, device=dev)
-            mv_ch0[..., 0] = torch.log1p(torch.sqrt(m_lc_sq + 1e-8))
-            mv_ch0[..., 1:5] = p4 * scale_p
-            mv_ch0[..., 8:11] = mv_biv[..., 8:11] * scale_l.unsqueeze(-1)
+        # Build 2 input multivector channels per particle: [p4 + M_spatial, dr + lightcone]
+        mv_ch0 = torch.zeros((bsz, n_p, 16), dtype=torch.float32, device=dev)
+        mv_ch0[..., 0] = torch.log1p(torch.sqrt(m_lc_sq + 1e-8))
+        mv_ch0[..., 1:5] = p4 * scale_p
+        mv_ch0[..., 8:11] = mv_biv[..., 8:11] * scale_l.unsqueeze(-1)
 
-            mv_ch1 = torch.zeros((bsz, n_p, 16), dtype=torch.float32, device=dev)
-            mv_ch1[..., 0] = torch.log1p(d0_sq_mm2.clamp_max(1e4))
-            mv_ch1[..., 2:5] = dr / 100.0
+        mv_ch1 = torch.zeros((bsz, n_p, 16), dtype=torch.float32, device=dev)
+        mv_ch1[..., 0] = torch.log1p(d0_sq_mm2.clamp_max(1e4))
+        mv_ch1[..., 2:5] = dr / 100.0
 
-            mv_part = torch.stack([mv_ch0, mv_ch1], dim=2)  # (B, M, 2, 16)
+        mv_part = torch.stack([mv_ch0, mv_ch1], dim=2)  # (B, M, 2, 16)
 
-            # Append 2 global symmetry-breaking reference tokens: R_beam and R_mag (B_x * gamma_2 gamma_3)
-            r_beam = torch.zeros((bsz, 1, 2, 16), dtype=torch.float32, device=dev)
-            r_beam[:, :, 0, 1] = 1.0  # gamma_0
-            r_beam[:, :, 0, 4] = 1.0  # gamma_3
+        # Append 2 global symmetry-breaking reference tokens: R_beam and R_mag (B_x * gamma_2 gamma_3)
+        r_beam = torch.zeros((bsz, 1, 2, 16), dtype=torch.float32, device=dev)
+        r_beam[:, :, 0, 1] = 1.0  # gamma_0
+        r_beam[:, :, 0, 4] = 1.0  # gamma_3
 
-            si_margin_x = (133.0 - pv[:, 0].abs()) / 133.0
-            # Silicon active Y window is centered at y = -12.0 mm (Pinpoint_G4 geom.mac)
-            si_margin_y = (98.0 - (pv[:, 1] + 12.0).abs()) / 98.0
-            si_margin = torch.minimum(si_margin_x, si_margin_y).clamp(-1.0, 1.0)
-            r_mag = torch.zeros((bsz, 1, 2, 16), dtype=torch.float32, device=dev)
-            r_mag[:, :, 0, CL13_IDX_G23] = MAGNET_BX_TESLA  # Exact B_x * gamma_2 gamma_3!
-            r_mag[:, :, 0, 0] = si_margin[:, None]          # margin_Si(v_PV) * 1
+        si_margin_x = (133.0 - pv[:, 0].abs()) / 133.0
+        # Silicon active Y window is centered at y = -12.0 mm (Pinpoint_G4 geom.mac)
+        si_margin_y = (98.0 - (pv[:, 1] + 12.0).abs()) / 98.0
+        si_margin = torch.minimum(si_margin_x, si_margin_y).clamp(-1.0, 1.0)
+        r_mag = torch.zeros((bsz, 1, 2, 16), dtype=torch.float32, device=dev)
+        r_mag[:, :, 0, CL13_IDX_G23] = MAGNET_BX_TESLA  # Exact B_x * gamma_2 gamma_3!
+        r_mag[:, :, 0, 0] = si_margin[:, None]          # margin_Si(v_PV) * 1
 
-            mv_all = self.mv_in_lift(torch.cat([mv_part, r_beam, r_mag], dim=1))  # (B, M+2, Cmv, 16)
+        mv_all = self.mv_in_lift(torch.cat([mv_part, r_beam, r_mag], dim=1))  # (B, M+2, Cmv, 16)
 
-            sc_extra = torch.stack(
-                [
-                    torch.log1p(d0_sq_mm2.clamp_max(1e4)) / 9.0,
-                    torch.log1p(m_lc_sq.clamp_max(1e4)) / 9.0,
-                    torch.log1p(p_norm) / 8.0,
-                ],
-                dim=-1,
-            )
-            sc_part = self.in_sc_proj(torch.cat([part_feat.float(), sc_extra], dim=-1))
-            sc_ref = self.ref_sc_emb.unsqueeze(0).expand(bsz, -1, -1)
-            sc_all = torch.cat([sc_part, sc_ref], dim=1)  # (B, M+2, d_out)
+        sc_extra = torch.stack(
+            [
+                torch.log1p(d0_sq_mm2.clamp_max(1e4)) / 9.0,
+                torch.log1p(m_lc_sq.clamp_max(1e4)) / 9.0,
+                torch.log1p(p_norm) / 8.0,
+            ],
+            dim=-1,
+        )
+        sc_part = self.in_sc_proj(torch.cat([part_feat.float(), sc_extra], dim=-1))
+        sc_ref = self.ref_sc_emb.unsqueeze(0).expand(bsz, -1, -1)
+        sc_all = torch.cat([sc_part, sc_ref], dim=1)  # (B, M+2, d_out)
 
-            ref_mask = torch.ones((bsz, 2), dtype=torch.bool, device=dev)
-            all_mask = torch.cat([part_mask.to(torch.bool), ref_mask], dim=1)
+        ref_mask = torch.ones((bsz, 2), dtype=torch.bool, device=dev)
+        all_mask = torch.cat([part_mask.to(torch.bool), ref_mask], dim=1)
 
-            edge_b = self.edge_bias_proj(pair_feat.float()).squeeze(-1)  # (B, M, M)
-            edge_b_pad = F.pad(edge_b, (0, 2, 0, 2), value=0.0)
+        edge_b = self.edge_bias_proj(pair_feat.float()).squeeze(-1)  # (B, M, M)
+        edge_b_pad = F.pad(edge_b, (0, 2, 0, 2), value=0.0)
 
-            for blk in self.blocks:
-                mv_all, sc_all = blk(mv_all, sc_all, all_mask, edge_bias=edge_b_pad)
+        for blk in self.blocks:
+            mv_all, sc_all = blk(mv_all, sc_all, all_mask, edge_bias=edge_b_pad)
 
-            out_sc = self.out_norm(sc_all[:, :n_p, :]) * part_mask.float().unsqueeze(-1)
-            return out_sc, d0_sq_mm2
+        out_sc = self.out_norm(sc_all[:, :n_p, :]) * part_mask.float().unsqueeze(-1)
+        return out_sc, d0_sq_mm2
 
 
 # ---------------------------------------------------------------------------
@@ -629,11 +631,15 @@ class _MIParTBlock(nn.Module):
         e_in = self.edge_in_norm(e)
 
         # QK-Norm attention logits + edge bias strictly in FP32 (eliminates MI100 fp16 65,504 overflow!)
+        # Evaluate RMSNorm & Linear outside nested `autocast(enabled=False)` (PyTorch 2.7.1 sm_90 guard).
+        q_n = self.q_norm(qkv[:, :, 0])
+        k_n = self.k_norm(qkv[:, :, 1])
+        e_bias_raw = self.edge_to_bias(e_in)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            q_f = self.q_norm(qkv[:, :, 0].float()).transpose(1, 2)  # (B, H, M, Dh)
-            k_f = self.k_norm(qkv[:, :, 1].float()).transpose(1, 2)
+            q_f = q_n.float().transpose(1, 2)  # (B, H, M, Dh)
+            k_f = k_n.float().transpose(1, 2)
             scores = torch.matmul(q_f, k_f.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            e_bias = self.edge_to_bias(e_in.float()).permute(0, 3, 1, 2).clamp(-30.0, 30.0)  # (B, H, M, M)
+            e_bias = e_bias_raw.float().permute(0, 3, 1, 2).clamp(-30.0, 30.0)  # (B, H, M, M)
             scores = scores + e_bias
 
             eye = torch.eye(seq_len, dtype=torch.bool, device=x.device)[None, None, :, :]
@@ -653,17 +659,21 @@ class _MIParTBlock(nn.Module):
         x = x + self.res_scale_ffn.to(x.dtype) * self.drop(self.ffn_post_norm(self.ffn(self.norm2(x))))
         x = x * mask.to(x.dtype).unsqueeze(-1)
 
-        # Symmetric edge co-evolution on RMSNorm(x) strictly in FP32
+        # Symmetric edge co-evolution on RMSNorm(x) (keep Linear/Norm outside nested autocast(False))
+        x_e = self.edge_node_norm(x)
+        el_raw = self.node_to_edge_l(x_e)
+        er_raw = self.node_to_edge_r(x_e)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x_e = self.edge_node_norm(x).float()
-            el = self.node_to_edge_l(x_e)
-            er = self.node_to_edge_r(x_e)
+            el = el_raw.float()
+            er = er_raw.float()
             e_upd = (
                 0.5 * (el[:, :, None, :] * er[:, None, :, :] + er[:, :, None, :] * el[:, None, :, :])
                 / math.sqrt(float(dim))
             )
-            e_delta = self.edge_post_norm(self.edge_mlp(self.edge_norm(e.float() + e_upd)))
-            e = (e.float() + self.res_scale_edge.float() * self.drop(e_delta)).to(e.dtype)
+            e_pre = (e.float() + e_upd).to(e.dtype)
+        e_delta = self.edge_post_norm(self.edge_mlp(self.edge_norm(e_pre)))
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            e = (e.float() + self.res_scale_edge.float() * self.drop(e_delta.float())).to(e.dtype)
         pair_m = (mask[:, :, None] & mask[:, None, :]).to(e.dtype).unsqueeze(-1)
         e = e * pair_m
         return x, e
@@ -839,12 +849,14 @@ class TopoDecayReasoner(nn.Module):
         n_heads: int = 8,
         decay_equiv: str = "mipart",
         decay_mode: str = "topodecay_mipart",
+        compute_lcag_logits: bool = True,
         dropout: float = 0.08,
     ) -> None:
         super().__init__()
         self.d_fuse = d_fuse
         self.decay_equiv = decay_equiv
         self.decay_mode = decay_mode
+        self.compute_lcag_logits = bool(compute_lcag_logits)
 
         self.edge_in_mlp = nn.Sequential(
             nn.Linear(18, edge_dim),
@@ -957,6 +969,8 @@ class TopoDecayReasoner(nn.Module):
         vtx_dict: Mapping[str, torch.Tensor],
         cal_out: Mapping[str, torch.Tensor],
         spec_out: Mapping[str, torch.Tensor],
+        *,
+        compute_lcag_logits: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         part_feat = part_dict["part_feat"]  # (B, M, d_fuse)
         part_p4 = part_dict["part_p4_gev"].float()  # (B, M, 4)
@@ -998,38 +1012,52 @@ class TopoDecayReasoner(nn.Module):
                 part_xyz - v_pv_mm.unsqueeze(1), part_p4[..., 1:4]
             )
 
-        # 3. Ultrametric 7-class symmetric True-LCAG logits
-        with torch.amp.autocast(device_type=dev.type, enabled=False):
-            n_edge = self.lcag_node_proj(h_part).float()
-            e_sym = edge_h.float() + 0.5 * (
+        # 3. Ultrametric 7-class symmetric True-LCAG logits (gated behind compute_lcag_logits; state_dict intact!)
+        # Keep Linear/Norm projections outside nested `autocast(enabled=False)` (PyTorch 2.7.1 sm_90 guard).
+        eff_compute_lcag = self.compute_lcag_logits if compute_lcag_logits is None else bool(compute_lcag_logits)
+        if eff_compute_lcag:
+            n_edge = self.lcag_node_proj(h_part)
+            e_sym_amp = edge_h.to(n_edge.dtype) + 0.5 * (
                 n_edge[:, :, None, :] + n_edge[:, None, :, :]
             )
-            e_sym = 0.5 * (e_sym + e_sym.transpose(1, 2))
-            true_lcag_logits = self.lcag_head(e_sym)  # (B, M, M, 7)
-            true_lcag_logits = 0.5 * (true_lcag_logits + true_lcag_logits.transpose(1, 2))
-            ultrametric_penalty = self.compute_ultrametric_penalty(true_lcag_logits, part_mask)
+            e_sym_amp = 0.5 * (e_sym_amp + e_sym_amp.transpose(1, 2))
+            lcag_raw = self.lcag_head(e_sym_amp)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                lcag_f = lcag_raw.float()
+                true_lcag_logits = 0.5 * (lcag_f + lcag_f.transpose(1, 2))
+                ultrametric_penalty = self.compute_ultrametric_penalty(true_lcag_logits, part_mask)
+        else:
+            # Zero-stride view preserves exact (B, M, M, 7) Gen6Output contract with 0 extra allocation
+            true_lcag_logits = torch.zeros((1, 1, 1, 7), dtype=torch.float32, device=dev).expand(
+                bsz, n_p, n_p, 7
+            )
+            ultrametric_penalty = torch.zeros((), dtype=torch.float32, device=dev)
 
-            # 4. 7-Node Topographs bipartite soft assignment (2 refinement rounds)
-            q_par = self.parent_queries.expand(bsz, -1, -1).float()  # (B, 7, d_fuse)
-            p_key = F.normalize(self.topo_part_proj(h_part).float(), dim=-1, eps=1e-6)
-            for _ in range(2):
-                par_q = F.normalize(self.topo_parent_proj(q_par), dim=-1, eps=1e-6)
+        # 4. 7-Node Topographs bipartite soft assignment (2 refinement rounds)
+        q_par = self.parent_queries.expand(bsz, -1, -1).float()  # (B, 7, d_fuse)
+        p_key_raw = self.topo_part_proj(h_part)
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            p_key = F.normalize(p_key_raw.float(), dim=-1, eps=1e-6)
+        for _ in range(2):
+            par_q_raw = self.topo_parent_proj(q_par.to(dtype))
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                par_q = F.normalize(par_q_raw.float(), dim=-1, eps=1e-6)
                 assign_logits = torch.einsum("bmd,bad->bma", p_key, par_q) * 5.0  # (B, M, 7)
                 topograph_assign = F.softmax(assign_logits, dim=-1)  # sum_alpha A_{i,alpha} == 1
                 a_masked = topograph_assign * part_mask.float().unsqueeze(-1)
                 a_col = a_masked / a_masked.sum(dim=1, keepdim=True).clamp_min(1e-5)
                 agg_par = torch.einsum("bma,bmd->bad", a_col, h_part.float())
-                q_par = q_par + self.topo_parent_ffn(self.topo_parent_norm(q_par + agg_par))
+                par_in = q_par + agg_par
+            q_par_delta = self.topo_parent_ffn(self.topo_parent_norm(par_in.to(dtype)))
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                q_par = q_par + q_par_delta.float()
 
-            # 5. Track-subtracted multi-prong asymmetric Jacobian CleanFastMTT-v2 + 3D NOMAD
+        # 5. Track-subtracted multi-prong asymmetric Jacobian CleanFastMTT-v2 + 3D NOMAD
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
             fastmtt_v2_feat, nomad_cos_phil_h = self.fastmtt_v2(
                 part_p4, part_charge, part_mask, topograph_assign, cal_out, spec_out
             )
-            z_kin = self.kin_proj(
-                torch.cat([self.kin_par_compress(q_par).reshape(bsz, -1), fastmtt_v2_feat], dim=-1)
-            )  # (B, 128)
-
-            # 6. Anti-Drowning Isolation-Gated Orthogonal Readout [z_iso || z_bulk || z_kin]
+            # 6. Anti-Drowning Isolation-Gated Orthogonal Readout geometry (strict FP32)
             # IP significance proxy S_IP from exact d0 / 0.015 mm (+1e-12 prevents SqrtBackward0 NaN at d0=0!)
             s_ip = torch.sqrt(d0_sq_mm2.clamp_min(0.0) + 1e-12) / 0.015
             # Angular distance from PV-hadron recoil axis
@@ -1039,26 +1067,39 @@ class TopoDecayReasoner(nn.Module):
             dtheta_had = torch.acos(cos_to_had.clamp(-1.0 + 1e-6, 1.0 - 1e-6))
             p_weak = (topograph_assign[:, :, 2] + topograph_assign[:, :, 3] + topograph_assign[:, :, 4]).clamp(1e-4, 1.0 - 1e-4)
             logit_weak = torch.log(p_weak / (1.0 - p_weak))
-
             gate_in = torch.stack([torch.log1p(s_ip.clamp_max(1e3)), dtheta_had, logit_weak], dim=-1)
-            rho = torch.sigmoid(self.iso_gate_params(gate_in).squeeze(-1)) * part_mask.float()  # (B, M)
 
-            h_f = self.pre_pool_norm(h_part).float() * part_mask.float().unsqueeze(-1)
-            q_score = self.iso_query(h_f).squeeze(-1).clamp(-15.0, 15.0)
+        z_kin = self.kin_proj(
+            torch.cat(
+                [self.kin_par_compress(q_par.to(dtype)).reshape(bsz, -1), fastmtt_v2_feat.to(dtype)],
+                dim=-1,
+            )
+        )  # (B, 128)
+        rho_logits = self.iso_gate_params(gate_in.to(dtype)).squeeze(-1)
+        h_normed = self.pre_pool_norm(h_part)
+        q_score_raw = self.iso_query(h_normed).squeeze(-1)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            rho = torch.sigmoid(rho_logits.float()) * part_mask.float()  # (B, M)
+            h_f = h_normed.float() * part_mask.float().unsqueeze(-1)
+            q_score = q_score_raw.float().clamp(-15.0, 15.0)
             q_masked = torch.where(part_mask, q_score, torch.full_like(q_score, -1e4))
             q_max = q_masked.max(dim=-1, keepdim=True).values
             w_iso_unnorm = rho * torch.exp((q_masked - q_max).clamp_max(0.0))
             w_iso = w_iso_unnorm / w_iso_unnorm.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-            z_iso = self.iso_norm(torch.einsum("bm,bmd->bd", w_iso, self.p_iso(h_f)))
+            pooled_iso = torch.einsum("bm,bmd->bd", w_iso, h_f)
 
             e_w = (1.0 - rho) * part_p4[..., 0].clamp_min(0.05) * part_mask.float()
             w_bulk = e_w / e_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-            z_bulk = self.bulk_norm(torch.einsum("bm,bmd->bd", w_bulk, self.p_bulk(h_f)))
+            pooled_bulk = torch.einsum("bm,bmd->bd", w_bulk, h_f)
 
             # Explicit row orthogonality penalty ||P_iso P_bulk^T||_F^2 (normalized by D^2)
             w_i_n = F.normalize(self.p_iso.weight.float(), dim=-1, eps=1e-6)
             w_b_n = F.normalize(self.p_bulk.weight.float(), dim=-1, eps=1e-6)
             orth_penalty = torch.matmul(w_i_n, w_b_n.transpose(0, 1)).pow(2).mean()
+
+        z_iso = self.iso_norm(self.p_iso(pooled_iso.to(dtype)))
+        z_bulk = self.bulk_norm(self.p_bulk(pooled_bulk.to(dtype)))
 
         return {
             "z_iso": z_iso.to(dtype),

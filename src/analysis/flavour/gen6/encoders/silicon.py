@@ -40,8 +40,21 @@ from analysis.flavour.gen6.encoders.silicon_fullpix import (
     _decode_n_pix_from_morph,
     _derive_ev_idx_from_ptr,
     _exact_cluster_xyz_fp64,
+    _segmented_slot_pool_bmm,
 )
 from analysis.flavour.gen6.encoders.spectrometer import _RMSNorm
+
+_PIXEL_Z_15_FP64_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_pixel_z_15_fp64(dev: torch.device) -> torch.Tensor:
+    dev = torch.device(dev)
+    t = _PIXEL_Z_15_FP64_CACHE.get(dev)
+    if t is None:
+        with torch.inference_mode(False), torch.no_grad():
+            t = torch.tensor(_PIXEL_Z_15_NP, dtype=torch.float64, device=dev)
+        _PIXEL_Z_15_FP64_CACHE[dev] = t
+    return t
 
 
 def build_kalman_plane_inputs(
@@ -101,7 +114,7 @@ def build_kalman_plane_inputs(
         )  # (N_act, M_trk, 15, 3)
 
         # Extrapolated tangent-cone centers on each plane p=0..14 from local previous-plane tangent (fallback trk_state_0)
-        z_15 = torch.tensor(_PIXEL_Z_15_NP, dtype=torch.float64, device=dev)
+        z_15 = _get_pixel_z_15_fp64(dev)
         dz_14 = z_15[1:] - z_15[:-1]  # (14,)
         st = trk_state_0.double()
         dz_lin = z_15.view(1, 1, 15) - st[:, :, 2:3]  # (N_act, M_trk, 15)
@@ -566,6 +579,11 @@ class CoincidencePTv3Encoder(nn.Module):
 
         self.register_buffer("pixel_z_mm", torch.tensor(_PIXEL_Z_15_NP, dtype=torch.float64), persistent=False)
         self.register_buffer("pixel_x0", torch.tensor(_PIXEL_X0_15_NP, dtype=torch.float32), persistent=False)
+        self.register_buffer(
+            "_cov_1_fp64",
+            torch.diag(torch.tensor([(self.pitch_x_mm ** 2) / 12.0, (self.pitch_y_mm ** 2) / 12.0], dtype=torch.float64)),
+            persistent=False,
+        )
 
         # 12D centroid cluster features (no 7x7 stamp MDN -> strict centroid ablation control!)
         self.in_proj = nn.Sequential(
@@ -667,10 +685,7 @@ class CoincidencePTv3Encoder(nn.Module):
         subhit_emb = self.out_norm(h)
 
         # Uniform single-pixel RMS covariance (pitch / sqrt(12))^2 in FP64
-        var_x = (self.pitch_x_mm ** 2) / 12.0
-        var_y = (self.pitch_y_mm ** 2) / 12.0
-        cov_1 = torch.diag(torch.tensor([var_x, var_y], dtype=torch.float64, device=dev))
-        subhit_cov = cov_1.unsqueeze(0).expand(n_cl, 2, 2).contiguous()
+        subhit_cov = self._cov_1_fp64.unsqueeze(0).expand(n_cl, 2, 2).contiguous()
 
         return {
             "subhit_xyz_mm": xyz_fp64,
@@ -707,6 +722,18 @@ class MaskFormerTrackVtxDecoder(nn.Module):
 
         self.register_buffer("pixel_z_mm", torch.tensor(_PIXEL_Z_15_NP, dtype=torch.float64), persistent=False)
         self.register_buffer("next_pixel_z_mm", torch.tensor(_NEXT_PIXEL_Z_15_NP, dtype=torch.float64), persistent=False)
+        self.register_buffer(
+            "_cov_xy_def",
+            torch.diag(torch.tensor([(PITCH_X_MM ** 2) / 12.0, (PITCH_Y_MM ** 2) / 12.0], dtype=torch.float64)),
+            persistent=False,
+        )
+        self.register_buffer("_eye4_fp64", torch.eye(4, dtype=torch.float64), persistent=False)
+        self.register_buffer(
+            "_z12_def",
+            torch.tensor([_PIXEL_Z_15_NP[0], _PIXEL_Z_15_NP[1]], dtype=torch.float64),
+            persistent=False,
+        )
+        self.register_buffer("_logE_def", torch.tensor([3.8, 0.4], dtype=torch.float64), persistent=False)
 
         self.trk_queries = nn.Parameter(
             torch.randn(1, self.n_trk_slots, d_si) * (1.0 / math.sqrt(d_si))
@@ -753,28 +780,15 @@ class MaskFormerTrackVtxDecoder(nn.Module):
         dev: torch.device,
     ) -> dict[str, torch.Tensor]:
         m_trk = self.n_trk_slots
-        cov_xy_def = (
-            torch.diag(
-                torch.tensor([(PITCH_X_MM ** 2) / 12.0, (PITCH_Y_MM ** 2) / 12.0], dtype=torch.float64, device=dev)
-            )
-            .view(1, 1, 2, 2)
-            .expand(n_act, m_trk, 2, 2)
-            .clone()
-        )
+        cov_xy_def = self._cov_xy_def.view(1, 1, 2, 2).expand(n_act, m_trk, 2, 2).clone()
         return {
             "trk_feat": torch.zeros((n_act, m_trk, self.d_si), dtype=dtype, device=dev),
             "trk_exist_prob": torch.zeros((n_act, m_trk), dtype=torch.float32, device=dev),
             "trk_state_0": torch.zeros((n_act, m_trk, 5), dtype=torch.float64, device=dev),
-            "trk_cov_0": torch.eye(4, dtype=torch.float64, device=dev).view(1, 1, 4, 4).expand(n_act, m_trk, 4, 4).clone(),
+            "trk_cov_0": self._eye4_fp64.view(1, 1, 4, 4).expand(n_act, m_trk, 4, 4).clone(),
             "trk_hit1_cov": cov_xy_def,
-            "trk_z12_mm": torch.tensor([_PIXEL_Z_15_NP[0], _PIXEL_Z_15_NP[1]], dtype=torch.float64, device=dev)
-            .view(1, 1, 2)
-            .expand(n_act, m_trk, 2)
-            .clone(),
-            "trk_logE": torch.tensor([3.8, 0.4], dtype=torch.float64, device=dev)
-            .view(1, 1, 2)
-            .expand(n_act, m_trk, 2)
-            .clone(),
+            "trk_z12_mm": self._z12_def.view(1, 1, 2).expand(n_act, m_trk, 2).clone(),
+            "trk_logE": self._logE_def.view(1, 1, 2).expand(n_act, m_trk, 2).clone(),
             "trk_mask": torch.zeros((n_act, m_trk), dtype=torch.bool, device=dev),
             "trk_is_2xmip_prob": torch.zeros((n_act, m_trk), dtype=torch.float32, device=dev),
             "trk_state_ipt": torch.zeros((n_act, 16, 6), dtype=torch.float64, device=dev),
@@ -858,12 +872,7 @@ class MaskFormerTrackVtxDecoder(nn.Module):
             w_norm = hit_to_trk / w_sum[ev_id].clamp_min(1e-6)
 
             hf = subhit_emb.float()
-            ev_d = ev_id.unsqueeze(-1).expand(n_sub, self.d_si)
-            trk_agg = torch.zeros((n_act, m_trk, self.d_si), dtype=torch.float32, device=dev)
-            for j in range(m_trk):
-                buf = torch.zeros((n_act, self.d_si), dtype=torch.float32, device=dev)
-                buf.scatter_add_(0, ev_d, hf * w_norm[:, j : j + 1])
-                trk_agg[:, j, :] = buf
+            trk_agg = _segmented_slot_pool_bmm(hf, w_norm, ev_id, batch_sub_ptr, n_act)
 
             trk_feat = q + trk_agg.to(q.dtype)
             trk_feat = trk_feat + self.q_ffn(trk_feat)
@@ -1166,6 +1175,7 @@ class CleanDualSiEncoder(nn.Module):
         self.shared_proj = nn.Sequential(nn.Linear(d_si, d_si), _RMSNorm(d_si))
         self.unique_proj = nn.Sequential(nn.Linear(d_si, d_si), _RMSNorm(d_si))
         self.f30_si_aux_head = nn.Sequential(_RMSNorm(d_si * 2), nn.Linear(d_si * 2, 7))
+        self.register_buffer("_default_v_anchor", torch.tensor([0.0, -12.0, -2950.0], dtype=torch.float32), persistent=False)
 
     @classmethod
     def from_config(cls, cfg: Any) -> CleanDualSiEncoder:
@@ -1209,7 +1219,7 @@ class CleanDualSiEncoder(nn.Module):
 
         v_anchor = batch.get("v_anchor_mm", None)
         if v_anchor is None:
-            v_anchor = torch.tensor([0.0, -12.0, -2950.0], dtype=torch.float32, device=dev).unsqueeze(0).expand(n_act, 3)
+            v_anchor = self._default_v_anchor.unsqueeze(0).expand(n_act, 3)
         else:
             v_anchor = _compact(v_anchor.float())
 

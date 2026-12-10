@@ -26,6 +26,19 @@ from analysis.flavour.gen6.encoders.silicon_fullpix import (
     SmartPixStampNet,
     TripletKinkGNN,
 )
+from analysis.flavour.gen6.encoders.calorimeter_gen7 import (
+    Gen7CalorimeterEncoder,
+    Gen7DAMPEDesat,
+    Gen7Sparse2DBarSubShowerBackbone,
+)
+from analysis.flavour.gen6.encoders.silicon_gen7 import (
+    FastExitIPTIntermEncoder,
+    Gen7BilloirNDIVE,
+    Gen7PTv3Backbone,
+    Gen7SmartPixStampNet,
+    Gen7VertexSiFrontend,
+    compute_gen7_hungarian_track_slot_loss,
+)
 from analysis.flavour.gen6.encoders.spectrometer import CleanSmearedSpectrometerEncoder
 
 __all__ = [
@@ -52,4 +65,14 @@ __all__ = [
     "MaskedStereoCalEncoder",
     # Spectrometer Encoder
     "CleanSmearedSpectrometerEncoder",
+    # Gen7 Split-Path Silicon & Sparse 2D Calorimeter
+    "FastExitIPTIntermEncoder",
+    "Gen7SmartPixStampNet",
+    "Gen7PTv3Backbone",
+    "Gen7BilloirNDIVE",
+    "Gen7VertexSiFrontend",
+    "compute_gen7_hungarian_track_slot_loss",
+    "Gen7DAMPEDesat",
+    "Gen7Sparse2DBarSubShowerBackbone",
+    "Gen7CalorimeterEncoder",
 ]

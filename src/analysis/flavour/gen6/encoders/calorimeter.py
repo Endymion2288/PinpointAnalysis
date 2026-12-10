@@ -65,6 +65,26 @@ SCINT_BAR_PITCH_MM: float = 10.5
 PINPOINT_STATIONS_12: tuple[int, ...] = S_FRONT + S_INTER  # (0..5, 12,19,26,33,40,47)
 
 
+def scatter_bar_csr_to_cal_grid(
+    bar_pe_sat: torch.Tensor,
+    bar_station: torch.Tensor,
+    bar_view_idx: torch.Tensor,
+    bar_cu_seqlens: torch.Tensor,
+    *,
+    view_idx_encoding: Literal["linear40", "bit6"] = "linear40",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Delegate GPU-native CSR -> dense `(B, 2, 54, 40)` scatter to `data_pipeline.scatter_bar_csr_to_pe_valid_3d`."""
+    from analysis.flavour.gen6.data_pipeline import scatter_bar_csr_to_pe_valid_3d
+
+    return scatter_bar_csr_to_pe_valid_3d(
+        bar_pe_sat,
+        bar_station,
+        bar_view_idx,
+        bar_cu_seqlens,
+        view_idx_encoding=view_idx_encoding,
+    )
+
+
 def _default_station_geometry_54() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact 54-station Z, cumulative X0, cumulative lambda_I, and `has_y` flag from Pinpoint_G4.
 
@@ -356,6 +376,16 @@ class CleanDAMPEDesat(nn.Module):
             torch.tensor(PINPOINT_STATIONS_12, dtype=torch.long),
             persistent=False,
         )
+        self.register_buffer(
+            "_view_id_2",
+            torch.tensor([0.0, 1.0], dtype=torch.float32).view(1, 2, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_eye2",
+            torch.eye(2, dtype=torch.float32).unsqueeze(0),
+            persistent=False,
+        )
 
         # Input channels per (view, station, bar):
         # [log1p(pe), log1p(e_floor), sat_flag, log1p(f_near), log1p(f_far), log1p(f_long),
@@ -405,13 +435,41 @@ class CleanDAMPEDesat(nn.Module):
 
     def forward(
         self,
-        scint_pe_grid: torch.Tensor,       # (B, 2, 54, 40) float32 [PE]
-        scint_time_grid: torch.Tensor,     # (B, 2, 54, 40) float32 [ns] (not used for f_late!)
-        scint_valid_grid: torch.Tensor,    # (B, 2, 54, 40) bool
-        spec_feat_clean: torch.Tensor,     # (B, 10) float32
-        v_anchor_mm: torch.Tensor,         # (B, 3) float32 [mm]
+        scint_pe_grid: torch.Tensor | None,       # (B, 2, 54, 40) float32 [PE], or None when using CSR
+        scint_time_grid: torch.Tensor | None,     # (B, 2, 54, 40) float32 [ns] (not used for f_late!)
+        scint_valid_grid: torch.Tensor | None,    # (B, 2, 54, 40) bool
+        spec_feat_clean: torch.Tensor,            # (B, 10) float32
+        v_anchor_mm: torch.Tensor,                # (B, 3) float32 [mm]
+        *,
+        bar_pe_sat: torch.Tensor | None = None,
+        bar_station: torch.Tensor | None = None,
+        bar_view_idx: torch.Tensor | None = None,
+        bar_cu_seqlens: torch.Tensor | None = None,
+        view_idx_encoding: Literal["linear40", "bit6"] = "linear40",
     ) -> dict[str, torch.Tensor]:
         del scint_time_grid  # Explicitly unused to guarantee zero dbbdb51 f_late timing shortcut!
+        if scint_pe_grid is None:
+            if (
+                bar_pe_sat is not None
+                and bar_station is not None
+                and bar_view_idx is not None
+                and bar_cu_seqlens is not None
+            ):
+                scint_pe_grid, scint_valid_grid = scatter_bar_csr_to_cal_grid(
+                    bar_pe_sat,
+                    bar_station,
+                    bar_view_idx,
+                    bar_cu_seqlens,
+                    view_idx_encoding=view_idx_encoding,
+                )
+            else:
+                bsz_f = int(v_anchor_mm.shape[0])
+                dev_f = v_anchor_mm.device
+                scint_pe_grid = torch.zeros((bsz_f, 2, 54, SCINT_N_BARS), dtype=torch.float32, device=dev_f)
+                scint_valid_grid = torch.zeros((bsz_f, 2, 54, SCINT_N_BARS), dtype=torch.bool, device=dev_f)
+        if scint_valid_grid is None:
+            scint_valid_grid = scint_pe_grid > 0.0
+
         bsz, _, n_st, n_b = scint_pe_grid.shape
         dev = scint_pe_grid.device
 
@@ -445,13 +503,7 @@ class CleanDAMPEDesat(nn.Module):
             bar_coord_y = ((self.bar_y_mm - SCINT_Y_CENTER_MM) / 210.0).view(1, 1, 1, n_b).expand(bsz, 1, n_st, n_b)
             bar_coord = torch.cat([bar_coord_x, bar_coord_y], dim=1)
             st_x0_norm = (self.station_x0 / 160.0).view(1, 1, n_st, 1).expand(bsz, 2, n_st, n_b)
-            view_id = torch.stack(
-                [
-                    torch.zeros((bsz, n_st, n_b), dtype=torch.float32, device=dev),
-                    torch.ones((bsz, n_st, n_b), dtype=torch.float32, device=dev),
-                ],
-                dim=1,
-            )
+            view_id = self._view_id_2.expand(bsz, 2, n_st, n_b)
 
             # Fold view into batch dim -> (B*2, 11, 54, 40)
             feats = torch.stack(
@@ -472,13 +524,17 @@ class CleanDAMPEDesat(nn.Module):
             ).reshape(bsz * 2, 11, n_st, n_b)
             m_2d = valid_f.reshape(bsz * 2, 1, n_st, n_b)
 
-            h = self.in_conv(feats) * m_2d
-            h = self.block1(h, m_2d)
-            h = self.block2(h, m_2d)
-            raw_excess = self.out_head(F.silu(self.out_norm(h, m_2d))).reshape(bsz, 2, n_st, n_b)
+        # Evaluate Conv2d & MLP heads outside nested `autocast(enabled=False)` (PyTorch 2.7.1 sm_90 guard).
+        h = self.in_conv(feats)
+        h = h * m_2d.to(h.dtype)
+        h = self.block1(h, m_2d)
+        h = self.block2(h, m_2d)
+        raw_excess = self.out_head(F.silu(self.out_norm(h, m_2d))).reshape(bsz, 2, n_st, n_b)
+        amp_dtype = raw_excess.dtype
 
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
             # Exact Tobit lower bound: E_hat >= E_floor identically
-            excess = F.softplus(raw_excess).clamp_max(self.max_desat_excess)
+            excess = F.softplus(raw_excess.float()).clamp_max(self.max_desat_excess)
             e_hat_grid = e_floor * (1.0 + sat_mask * excess) * valid_f  # (B, 2, 54, 40) [MeV]
 
             # Non-compensating tungsten e/h energy reconstruction per station (NO f_late!)
@@ -518,7 +574,11 @@ class CleanDAMPEDesat(nn.Module):
                 ],
                 dim=-1,
             )  # (B, 54, 6)
-            had_frac = torch.sigmoid(self.eh_frac_net(eh_in).squeeze(-1))  # (B, 54)
+
+        eh_raw = self.eh_frac_net(eh_in.to(amp_dtype)).squeeze(-1)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            had_frac = torch.sigmoid(eh_raw.float())  # (B, 54)
             kappa_em = self.kappa_em.clamp(5.0, 60.0).unsqueeze(0)
             kappa_had = kappa_em + F.softplus(self.delta_kappa_had_raw).unsqueeze(0)
             kappa_eff = (1.0 - had_frac) * kappa_em + had_frac * kappa_had
@@ -578,7 +638,13 @@ class CleanDAMPEDesat(nn.Module):
                 ],
                 dim=-1,
             )  # (B, 14)
-            pt_delta = self.pt_cov_head(pt_ctx)
+
+        pt_ctx_amp = pt_ctx.to(amp_dtype)
+        pt_delta_raw = self.pt_cov_head(pt_ctx_amp)
+        kin_delta_raw = self.kin_vec_head(pt_ctx_amp)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            pt_delta = pt_delta_raw.float()
             ptx_cal = ptx_raw + 5.0 * torch.tanh(pt_delta[:, 0])
             pty_cal = pty_raw + 5.0 * torch.tanh(pt_delta[:, 1])
 
@@ -590,8 +656,7 @@ class CleanDAMPEDesat(nn.Module):
                 [torch.stack([l00, zeros], dim=-1), torch.stack([l10, l11], dim=-1)],
                 dim=-2,
             )  # (B, 2, 2)
-            eye2 = torch.eye(2, dtype=torch.float32, device=dev).unsqueeze(0)
-            cal_cov_pt_gev2 = torch.matmul(chol, chol.transpose(-1, -2)) + (self.min_pt_sigma_gev ** 2) * eye2
+            cal_cov_pt_gev2 = torch.matmul(chol, chol.transpose(-1, -2)) + (self.min_pt_sigma_gev ** 2) * self._eye2
 
             # Scale-invariant 3D NOMAD muon-hadron acoplanarity cos(phi_lH) (fixes B3!):
             # A traversing muon is a MIP depositing only ~2.0 GeV in the tungsten calorimeter,
@@ -629,7 +694,7 @@ class CleanDAMPEDesat(nn.Module):
             ).clamp_min(0.0)
             e_hat_sum_mev = e_vis_base_gev * 1000.0  # (B,) float32 [MeV]
 
-            kin_delta = self.kin_vec_head(pt_ctx)
+            kin_delta = kin_delta_raw.float()
             cal_kin_vec_pred = torch.stack(
                 [
                     (torch.log1p(e_vis_base_gev) + 2.0 * torch.tanh(kin_delta[:, 0])).clamp_min(0.0),
@@ -713,10 +778,9 @@ class _SubShowerSlotExtractor(nn.Module):
         bsz, n_st, _ = st_h.shape
         dev = st_h.device
 
-        # Ensure at least one station key is unmasked in attention (zero sync, prevents NaN on empty events)
+        # Ensure at least one station key is unmasked in attention (zero sync, out-of-place -> 0 select_scatter!)
         any_valid = st_valid.float().sum(dim=1, keepdim=True) > 0.5
-        st_valid_safe = st_valid.clone()
-        st_valid_safe[:, 0] = st_valid_safe[:, 0] | (~any_valid.squeeze(-1))
+        st_valid_safe = torch.cat([st_valid[:, :1] | (~any_valid), st_valid[:, 1:]], dim=1)
 
         q = self.q_norm(self.sub_queries.expand(bsz, -1, -1))
         kv = self.k_norm(st_h)
@@ -727,9 +791,13 @@ class _SubShowerSlotExtractor(nn.Module):
         h_sub = self.out_norm(h_sub + self.ffn(self.ffn_norm(h_sub)))  # (B, 64, d_cal)
 
         # Energy-conserving station -> sub-shower allocation in FP32
+        # Evaluate linear heads outside nested `autocast(enabled=False)` (PyTorch 2.7.1 sm_90 addmm guard).
+        aq_raw = self.st_assign_q(h_sub)  # (B, 64, d/2)
+        ak_raw = self.st_assign_k(st_h)   # (B, 54, d/2)
+        g_raw_amp = self.geom_head(h_sub)  # (B, 64, 6)
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            aq = self.st_assign_q(h_sub.float())  # (B, 64, d/2)
-            ak = self.st_assign_k(st_h.float())   # (B, 54, d/2)
+            aq = aq_raw.float()
+            ak = ak_raw.float()
             scale = 1.0 / math.sqrt(aq.shape[-1])
             logits = torch.einsum("bkd,bsd->bks", aq, ak) * scale  # (B, 64, 54)
             # Softmax over subclusters k for each station s -> exact energy conservation sum_k E_k = sum_s E_s!
@@ -742,7 +810,7 @@ class _SubShowerSlotExtractor(nn.Module):
             w_denom = w_ks.sum(dim=-1, keepdim=True).clamp_min(1e-6)
             base_xyz = torch.einsum("bks,bsd->bkd", w_ks, st_xyz_mm.float()) / w_denom  # (B, 64, 3)
 
-            g_raw = self.geom_head(h_sub.float())  # (B, 64, 6)
+            g_raw = g_raw_amp.float()
             d_xyz = torch.stack(
                 [
                     35.0 * torch.tanh(g_raw[..., 0]),
@@ -1028,10 +1096,9 @@ class MaskedRMSNormStereoNexus(nn.Module):
         )
         st_h = self.st_proj(st_cat) * st_valid.to(hx.dtype).unsqueeze(-1)  # (B, 54, d_cal)
 
-        # Safe key mask for all-54-station longitudinal attention
+        # Safe key mask for all-54-station longitudinal attention (out-of-place -> 0 select_scatter!)
         any_valid = st_valid.float().sum(dim=1, keepdim=True) > 0.5
-        st_valid_safe = st_valid.clone()
-        st_valid_safe[:, 0] = st_valid_safe[:, 0] | (~any_valid.squeeze(-1))
+        st_valid_safe = torch.cat([st_valid[:, :1] | (~any_valid), st_valid[:, 1:]], dim=1)
         kpm = ~st_valid_safe
 
         for l_idx, layer in enumerate(self.st_layers):
@@ -1102,42 +1169,49 @@ class _TransportHydraBlock(nn.Module):
         dx0 = delta_x0.view(1, -1, 1).float()
         dlam = delta_lam.view(1, -1, 1).float()
 
-        # Forward causal quasiseparable propagation with strict step attenuation (fixes M8!)
+        u_rev_amp = torch.flip(u, dims=[1])
+        dt_f_raw = self.dt_fwd(u)
+        b_f_raw = self.b_fwd(u)
+        dt_b_raw = self.dt_bwd(u_rev_amp)
+        b_b_raw = self.b_bwd(u_rev_amp)
+
+        # Forward causal & backward anti-causal quasiseparable scan in FP32 (linears kept outside autocast(False))
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            dt_f = F.softplus(self.dt_fwd(u_f))
+            dt_f = F.softplus(dt_f_raw.float())
             decay_f = (
                 torch.exp(self.log_lam_em_fwd.clamp(-6.0, 3.0)).view(1, 1, -1) * dx0
                 + torch.exp(self.log_lam_had_fwd.clamp(-6.0, 3.0)).view(1, 1, -1) * dlam
                 + torch.exp(self.log_lam_sel_fwd.clamp(-6.0, 3.0)).view(1, 1, -1) * dt_f
             ).clamp(0.0, 80.0)
             a_fwd = torch.exp(-decay_f)  # (B, 72, d_state) in (0, 1]
-            inp_fwd = self.b_fwd(u_f) * (1.0 - a_fwd + 1e-3)
+            inp_fwd = b_f_raw.float() * (1.0 - a_fwd + 1e-3)
             s_fwd = _parallel_linear_scan_1d(a_fwd, inp_fwd)
             # Strictly exclude self-step s AND attenuate state arriving from s-1 by a_fwd[s]
             # (so an opaque 100 X0 barrier at row s transmits exp(-lam*100) ~ 0.0!)
             s_fwd_strict = a_fwd * F.pad(s_fwd[:, :-1, :], (0, 0, 1, 0))
-            y_fwd = self.c_fwd(s_fwd_strict)
 
             # Backward anti-causal quasiseparable propagation across exact downstream slab (s -> s+1)
             # Material between plane s and s+1 lives in dx0[s+1], dlam[s+1]!
-            u_rev = torch.flip(u_f, dims=[1])
             dx0_down = F.pad(dx0[:, 1:, :], (0, 0, 0, 1))
             dlam_down = F.pad(dlam[:, 1:, :], (0, 0, 0, 1))
             dx0_rev = torch.flip(dx0_down, dims=[1])
             dlam_rev = torch.flip(dlam_down, dims=[1])
-            dt_b = F.softplus(self.dt_bwd(u_rev))
+            dt_b = F.softplus(dt_b_raw.float())
             decay_b = (
                 torch.exp(self.log_lam_em_bwd.clamp(-6.0, 3.0)).view(1, 1, -1) * dx0_rev
                 + torch.exp(self.log_lam_had_bwd.clamp(-6.0, 3.0)).view(1, 1, -1) * dlam_rev
                 + torch.exp(self.log_lam_sel_bwd.clamp(-6.0, 3.0)).view(1, 1, -1) * dt_b
             ).clamp(0.0, 80.0)
             a_bwd = torch.exp(-decay_b)
-            inp_bwd = self.b_bwd(u_rev) * (1.0 - a_bwd + 1e-3)
+            inp_bwd = b_b_raw.float() * (1.0 - a_bwd + 1e-3)
             s_bwd = _parallel_linear_scan_1d(a_bwd, inp_bwd)
             s_bwd_strict = a_bwd * F.pad(s_bwd[:, :-1, :], (0, 0, 1, 0))
-            y_bwd = torch.flip(self.c_bwd(s_bwd_strict), dims=[1])
 
-            y = (self.d_skip * u_f + y_fwd + y_bwd) * F.silu(gate.float())
+        y_fwd_raw = self.c_fwd(s_fwd_strict.to(orig_dtype))
+        y_bwd_raw = self.c_bwd(s_bwd_strict.to(orig_dtype))
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            y_bwd = torch.flip(y_bwd_raw.float(), dims=[1])
+            y = (self.d_skip * u_f + y_fwd_raw.float() + y_bwd) * F.silu(gate.float())
 
         x = x + self.out_proj(y.to(orig_dtype))
         x = x + self.ffn(self.norm2(x))
@@ -1388,11 +1462,17 @@ class MaskedStereoCalEncoder(nn.Module):
 
     def forward(
         self,
-        scint_pe_grid: torch.Tensor,       # (B, 2, 54, 40) float32 [PE]
-        scint_time_grid: torch.Tensor,     # (B, 2, 54, 40) float32 [ns]
-        scint_valid_grid: torch.Tensor,    # (B, 2, 54, 40) bool
-        spec_feat_clean: torch.Tensor,     # (B, 10) float32
-        v_anchor_mm: torch.Tensor,         # (B, 3) float32 [mm]
+        scint_pe_grid: torch.Tensor | None,       # (B, 2, 54, 40) float32 [PE], or None when using CSR
+        scint_time_grid: torch.Tensor | None,     # (B, 2, 54, 40) float32 [ns] (unused; optional)
+        scint_valid_grid: torch.Tensor | None,    # (B, 2, 54, 40) bool
+        spec_feat_clean: torch.Tensor,            # (B, 10) float32
+        v_anchor_mm: torch.Tensor,                # (B, 3) float32 [mm]
+        *,
+        bar_pe_sat: torch.Tensor | None = None,
+        bar_station: torch.Tensor | None = None,
+        bar_view_idx: torch.Tensor | None = None,
+        bar_cu_seqlens: torch.Tensor | None = None,
+        view_idx_encoding: Literal["linear40", "bit6"] = "linear40",
     ) -> dict[str, torch.Tensor]:
         desat_out = self.desat(
             scint_pe_grid=scint_pe_grid,
@@ -1400,6 +1480,11 @@ class MaskedStereoCalEncoder(nn.Module):
             scint_valid_grid=scint_valid_grid,
             spec_feat_clean=spec_feat_clean,
             v_anchor_mm=v_anchor_mm,
+            bar_pe_sat=bar_pe_sat,
+            bar_station=bar_station,
+            bar_view_idx=bar_view_idx,
+            bar_cu_seqlens=bar_cu_seqlens,
+            view_idx_encoding=view_idx_encoding,
         )
 
         bb_out = self.backbone(

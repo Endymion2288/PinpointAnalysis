@@ -98,15 +98,23 @@ class _TaskPLELayer(nn.Module):
     structurally blocking negative transfer between conflicting classification and regression gradients.
     """
 
-    def __init__(self, dim: int, o_dim: int = 8, dropout: float = 0.08) -> None:
+    def __init__(
+        self,
+        dim: int,
+        o_dim: int = 8,
+        dropout: float = 0.08,
+        *,
+        vtx_hidden_dim: int | None = None,
+    ) -> None:
         super().__init__()
         # Compact expert bottleneck matching Proposal D-1 (~1.35M PLE budget) across nested tiers
         h_dim = 160 if dim <= 256 else (192 if dim <= 384 else 96)
+        vtx_h_dim = int(vtx_hidden_dim) if vtx_hidden_dim is not None else h_dim
         self.shared_experts = nn.ModuleList(
             [_PLEExpert(dim, hidden_dim=h_dim, dropout=dropout) for _ in range(2)]
         )
         self.cls_expert = _PLEExpert(dim, hidden_dim=h_dim, dropout=dropout)
-        self.vtx_expert = _PLEExpert(dim, hidden_dim=h_dim, dropout=dropout)
+        self.vtx_expert = _PLEExpert(dim, hidden_dim=vtx_h_dim, dropout=dropout)
         self.kin_expert = _PLEExpert(dim, hidden_dim=h_dim, dropout=dropout)
 
         # Gates: 3 candidates per task cluster (2 shared + 1 task-specific) with small init (X-MoE / ST-MoE)
@@ -147,10 +155,18 @@ class _TaskPLELayer(nn.Module):
             r_kin_in = torch.cat([F.normalize(h_kin.float(), dim=-1, eps=1e-6), o_f], dim=-1)
             r_sh_in = torch.cat([F.normalize(h_shared.float(), dim=-1, eps=1e-6), o_f], dim=-1)
 
-            lg_cls = self.gate_cls(r_cls_in.to(self.gate_cls.weight.dtype)).float()
-            lg_vtx = self.gate_vtx(r_vtx_in.to(self.gate_vtx.weight.dtype)).float()
-            lg_kin = self.gate_kin(r_kin_in.to(self.gate_kin.weight.dtype)).float()
-            lg_sh = self.gate_shared(r_sh_in.to(self.gate_shared.weight.dtype)).float()
+        # Evaluate gate linears outside nested `autocast(enabled=False)` (PyTorch 2.7.1 sm_90 addmm guard).
+        gate_dt = h_shared.dtype
+        lg_cls_raw = self.gate_cls(r_cls_in.to(gate_dt))
+        lg_vtx_raw = self.gate_vtx(r_vtx_in.to(gate_dt))
+        lg_kin_raw = self.gate_kin(r_kin_in.to(gate_dt))
+        lg_sh_raw = self.gate_shared(r_sh_in.to(gate_dt))
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            lg_cls = lg_cls_raw.float()
+            lg_vtx = lg_vtx_raw.float()
+            lg_kin = lg_kin_raw.float()
+            lg_sh = lg_sh_raw.float()
 
             z_loss = 0.25 * (
                 (torch.logsumexp(lg_cls, dim=-1) ** 2).mean()
@@ -220,8 +236,10 @@ class _SharedOutputHeadsMixin(nn.Module):
         d_fuse: int,
         o_dim: int = 8,
         min_scale_mm: float = 0.0025,
+        gen7_head_invcov_sv_scale: bool = False,
     ) -> None:
         self.min_scale_mm = float(min_scale_mm)
+        self.gen7_head_invcov_sv_scale = bool(gen7_head_invcov_sv_scale)
 
         # Immutable Stage-1 main classification & heavy-flavour heads (FP32 output)
         self.cls_norm = RMSNorm(d_fuse)
@@ -246,8 +264,35 @@ class _SharedOutputHeadsMixin(nn.Module):
             nn.SiLU(),
             nn.Linear(d_fuse // 2, 4),  # [sv_dx, sv_dy, sv_dz, sv_logit]
         )
-        # Learned confidence-gated blend logit for NDIVE PV/SV (sigmoid(-1.73) ~= 0.15 at init)
-        self.ndive_blend_logit = nn.Parameter(torch.tensor(-1.73, dtype=torch.float32))
+        if self.gen7_head_invcov_sv_scale:
+            # Gen7.2: Dedicated Interm150 PV head (NEVER sharing a -120 mm tanh wall with Front30!)
+            self.pv_head_interm = nn.Sequential(
+                nn.Linear(d_fuse + o_dim + 4, d_fuse // 2),
+                nn.SiLU(),
+                nn.Linear(d_fuse // 2, 6),  # [dx, dy, dz, raw_sx, raw_sy, raw_sz]
+            )
+            # Conservative learnable NDIVE log-precision residual (Gen7.3 init -4.0 -> ~0.018 weight until NDIVE converges!)
+            self.ndive_log_prec_bias = nn.Parameter(torch.full((3,), -4.0, dtype=torch.float32))
+            # Expanded per-axis calibration delta_cal in [-1.5, +1.5] (zero-init)
+            self.pv_delta_cal_head = nn.Linear(d_fuse + o_dim, 3)
+            nn.init.zeros_(self.pv_delta_cal_head.weight)
+            nn.init.zeros_(self.pv_delta_cal_head.bias)
+            # Decoupled SV flight uncertainty head (used STRICTLY in scale_sv_mm, NEVER for NDIVE blend!)
+            self.sv_scale_head = nn.Sequential(
+                nn.Linear(d_fuse + o_dim + 8, d_fuse // 2),
+                nn.SiLU(),
+                nn.Linear(d_fuse // 2, 3),  # [raw_flight_sx, raw_flight_sy, raw_flight_sz]
+            )
+            nn.init.zeros_(self.sv_scale_head[-1].weight)
+            nn.init.constant_(self.sv_scale_head[-1].bias, 0.5)
+            # Separate conservative SV NDIVE blend precision (cannot crush sigma_flight_mm!)
+            self.sv_ndive_log_prec_bias = nn.Parameter(torch.full((3,), -4.0, dtype=torch.float32))
+            self.sv_blend_scale_head = nn.Linear(d_fuse + o_dim + 8, 3)
+            nn.init.zeros_(self.sv_blend_scale_head.weight)
+            nn.init.constant_(self.sv_blend_scale_head.bias, 2.0)
+        else:
+            # Learned confidence-gated blend logit for legacy NDIVE PV/SV (sigmoid(-1.73) ~= 0.15 at init)
+            self.ndive_blend_logit = nn.Parameter(torch.tensor(-1.73, dtype=torch.float32))
         self.kink_head = nn.Linear(d_fuse, 4)  # [kink_logit, d_dca, theta_kink, log_pT_kink]
 
         # Auxiliary kinematics & Phase-0C Sophon-44 head (NO sally_head!)
@@ -268,23 +313,30 @@ class _SharedOutputHeadsMixin(nn.Module):
         fmpe_post_stats: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         dev = h_cls.device
+        # Evaluate all RMSNorm & Linear head projections outside nested `autocast(enabled=False)`
+        # (PyTorch 2.7.1 TorchInductor sm_90 addmm guard). Production `PinpointGen6UnifiedNet.forward`
+        # wraps `self.heads(...)` in outer `autocast(enabled=False)` with FP32 inputs so these run
+        # in exact IEEE-FP32 with zero micron quantization loss!
+        hc = self.cls_norm(h_cls)
+        hv = self.vtx_norm(h_vtx)
+        hk = self.kin_norm(h_kin)
+        head_dt = hc.dtype
+        if fmpe_post_stats is not None:
+            # Residual modulation from TauShell-FMPE posterior stats when enabled
+            fmpe_pad = F.pad(
+                fmpe_post_stats.to(head_dt),
+                (0, max(0, hc.shape[-1] - fmpe_post_stats.shape[-1])),
+            )[:, : hc.shape[-1]]
+            hc = hc + fmpe_pad * 0.05
+
+        logits7_raw = self.proj_logits7(hc)
+        proc5_raw = self.proj_proc5(hc)
+        charm_raw = self.proj_charm(hc).squeeze(-1)
+
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            hc = self.cls_norm(h_cls).float()
-            hv = self.vtx_norm(h_vtx).float()
-            hk = self.kin_norm(h_kin).float()
             o_f = o_route.float()
             anc = v_anchor_mm.float()
             has_si_f = has_si_obs.to(device=dev, dtype=torch.float32)
-
-            if fmpe_post_stats is not None:
-                # Residual modulation from TauShell-FMPE posterior stats when enabled
-                hc = hc + F.pad(fmpe_post_stats.float(), (0, max(0, hc.shape[-1] - fmpe_post_stats.shape[-1])))[:, : hc.shape[-1]] * 0.05
-
-            logits7 = self.proj_logits7(hc)
-            probs4, s_tau = logits7_to_probs4_and_stau_fp32(logits7)
-            proc5_logits = self.proj_proc5(hc)
-            charm_logit = self.proj_charm(hc).squeeze(-1)
-
             anchor_norm = torch.stack(
                 [
                     anc[:, 0] / 150.0,
@@ -294,73 +346,252 @@ class _SharedOutputHeadsMixin(nn.Module):
                 ],
                 dim=-1,
             )
-            pv_in = torch.cat([hv, o_f, anchor_norm], dim=-1)
-            pv_si_raw = self.pv_head_si(pv_in)
-            pv_sc_raw = self.pv_head_scint(pv_in)
+
+        o_dt = o_route.to(head_dt)
+        pv_in = torch.cat([hv, o_dt, anchor_norm.to(head_dt)], dim=-1)
+        pv_si_raw_amp = self.pv_head_si(pv_in)
+        pv_sc_raw_amp = self.pv_head_scint(pv_in)
+        sv_in = torch.cat([hv, o_dt, fastmtt_v2_feat.to(head_dt)], dim=-1)
+        sv_raw_amp = self.sv_head(sv_in)
+
+        is_g7_head = bool(getattr(self, "gen7_head_invcov_sv_scale", False))
+        if is_g7_head:
+            pv_interm_raw_amp = self.pv_head_interm(pv_in)
+            pv_delta_cal_raw_amp = self.pv_delta_cal_head(torch.cat([hv, o_dt], dim=-1))
+            sv_scale_raw_amp = self.sv_scale_head(sv_in)
+            sv_blend_raw_amp = self.sv_blend_scale_head(sv_in)
+        else:
+            pv_interm_raw_amp = None
+            pv_delta_cal_raw_amp = None
+            sv_scale_raw_amp = None
+            sv_blend_raw_amp = None
+
+        kink_raw_amp = self.kink_head(hv)
+        energy_raw_amp = self.energy_head(hk)
+        sophon44_raw_amp = self.sophon44_head(hk)
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            logits7 = logits7_raw.float()
+            probs4, s_tau = logits7_to_probs4_and_stau_fp32(logits7)
+            proc5_logits = proc5_raw.float()
+            charm_logit = charm_raw.float()
+
+            pv_si_raw = pv_si_raw_amp.float()
+            pv_sc_raw = pv_sc_raw_amp.float()
             si_m = (has_si_f > 0.5).unsqueeze(-1)
 
-            # Wide smooth Front30/Interm PV offset (+/-120 mm, linear regime covers 45.1 mm W_Front anchor offset)
-            v_pv_neural = anc + torch.where(
-                si_m,
-                120.0 * torch.tanh(pv_si_raw[:, :3] / 6.0),
-                pv_sc_raw[:, :3] * 15.0,
-            )
-            scale_pv_neural = self.min_scale_mm + F.softplus(
-                torch.where(si_m, pv_si_raw[:, 3:6], pv_sc_raw[:, 3:6])
-            )
-
-            # Learned confidence-gated blend with floorless FP64 NDIVE-Billoir-v2 vertex (alpha_init ~= 0.15)
-            # ONLY when >=2 valid tracks exist & NDIVE vertex is finite (blocks early 0.90 hijack!).
-            alpha_ndive = torch.sigmoid(self.ndive_blend_logit.float())
-            if vtx_dict is not None and "vtx_xyz_mm" in vtx_dict and "vtx_cov_mm2" in vtx_dict:
-                ndive_pv = vtx_dict["vtx_xyz_mm"][:, 0, :].float()
-                ndive_cov = vtx_dict["vtx_cov_mm2"][:, 0, :, :].float()
-                ndive_sc = torch.sqrt(
-                    torch.diagonal(ndive_cov, dim1=-2, dim2=-1).clamp_min(self.min_scale_mm ** 2)
+            # Learned confidence-gated blend (legacy) OR Gen7.2b split PV heads + conservative inv-cov + decoupled SV scale
+            scale_sv_mm: torch.Tensor | None = None
+            dv_sv_mm_out: torch.Tensor | None = None
+            if is_g7_head:
+                # Gen7.2b RC1/RC2: Dedicated Front30 vs Interm150 vs ScintOnly PV heads with wide smooth tanh
+                # safety bounds (linear through +-150/200 mm, impossible to blow up to meters!) and clean InBore routing!
+                assert pv_interm_raw_amp is not None
+                assert pv_delta_cal_raw_amp is not None
+                assert sv_scale_raw_amp is not None
+                assert sv_blend_raw_amp is not None
+                pv_interm_raw = pv_interm_raw_amp.float()
+                is_f30 = (o_f[:, 0:1] > 0.5) & si_m
+                is_interm = (o_f[:, 1:2] > 0.5) & si_m
+                # Gen7.3: Tightened PV scales for 3.35 mm shower-core anchor (fine micron resolution + safe wide reach!)
+                pv_off_f30 = torch.cat(
+                    [80.0 * torch.tanh(pv_si_raw[:, :2] / 8.0), 150.0 * torch.tanh(pv_si_raw[:, 2:3] / 12.0)],
+                    dim=-1,
                 )
-                if "trk_mask" in vtx_dict:
-                    has_2trk = vtx_dict["trk_mask"].bool().sum(dim=1, keepdim=True) >= 2
+                pv_off_interm = torch.cat(
+                    [80.0 * torch.tanh(pv_interm_raw[:, :2] / 8.0), 200.0 * torch.tanh(pv_interm_raw[:, 2:3] / 12.0)],
+                    dim=-1,
+                )
+                pv_off_sc = torch.cat([pv_sc_raw[:, :2] * 6.0, pv_sc_raw[:, 2:3] * 15.0], dim=-1)
+                pv_off_nn = torch.where(
+                    is_f30,
+                    pv_off_f30,
+                    torch.where(is_interm, pv_off_interm, pv_off_sc),
+                )
+                pv_raw_sc = torch.where(
+                    is_f30,
+                    pv_si_raw[:, 3:6],
+                    torch.where(is_interm, pv_interm_raw[:, 3:6], pv_sc_raw[:, 3:6]),
+                )
+                v_pv_neural = anc + pv_off_nn
+                scale_pv_neural = self.min_scale_mm + F.softplus(pv_raw_sc)
+
+                has_ndive = torch.zeros_like(si_m, dtype=torch.bool)
+                if vtx_dict is not None and "vtx_xyz_mm" in vtx_dict and "vtx_cov_mm2" in vtx_dict:
+                    ndive_pv_raw = vtx_dict["vtx_xyz_mm"][:, 0, :].float()
+                    ndive_cov_diag_raw = torch.diagonal(
+                        vtx_dict["vtx_cov_mm2"][:, 0, :, :].float(), dim1=-2, dim2=-1
+                    )
+                    if "trk_mask" in vtx_dict:
+                        has_2trk = vtx_dict["trk_mask"].bool().sum(dim=1, keepdim=True) >= 2
+                    else:
+                        has_2trk = torch.ones_like(si_m, dtype=torch.bool)
+                    pv_fin = torch.isfinite(ndive_pv_raw).all(dim=-1, keepdim=True)
+                    cov_fin = torch.isfinite(ndive_cov_diag_raw).all(dim=-1, keepdim=True)
+                    # Sanitize BEFORE clamp/sqrt/sub so backward never multiplies 0.0 * (0.5 / NaN) = NaN!
+                    ndive_pv_fin = torch.nan_to_num(ndive_pv_raw, nan=0.0, posinf=0.0, neginf=0.0)
+                    ndive_var_fin = torch.nan_to_num(
+                        ndive_cov_diag_raw, nan=1.0, posinf=2500.0, neginf=1.0
+                    ).clamp(self.min_scale_mm ** 2, 2500.0)
+                    ndive_sc_fin = torch.sqrt(ndive_var_fin).clamp(self.min_scale_mm, 50.0)
+                    # Gen7.3 outlier gate: reject unconverged/outlier NDIVE fits (>25 mm sigma or >25 mm XY jump)
+                    ndive_dxy = torch.sqrt(
+                        (ndive_pv_fin[:, :2] - v_pv_neural[:, :2].detach()).pow(2).sum(dim=-1, keepdim=True) + 1e-6
+                    )
+                    ndive_inlier = (ndive_sc_fin.amax(dim=-1, keepdim=True) < 25.0) & (ndive_dxy < 25.0)
+                    has_ndive = si_m & has_2trk & pv_fin & cov_fin & ndive_inlier
+                    g = has_ndive.float()
+                    ndive_pv_safe = torch.where(has_ndive, ndive_pv_fin, v_pv_neural.detach())
+                    ndive_var_safe = torch.where(
+                        has_ndive, ndive_var_fin, scale_pv_neural.detach().pow(2)
+                    ).clamp(self.min_scale_mm ** 2, 2500.0)
+                    ndive_sc_safe = torch.sqrt(ndive_var_safe).clamp(self.min_scale_mm, 50.0)
+                    ndive_prec_mult = torch.exp(self.ndive_log_prec_bias.float().clamp(-10.0, 2.0)).unsqueeze(0)
+                    p_nd = g * ndive_prec_mult / (ndive_sc_safe * ndive_sc_safe)
+                    p_nn = 1.0 / (scale_pv_neural.clamp(self.min_scale_mm, 500.0).pow(2))
+                    p_tot = (p_nd + p_nn).clamp_min(1e-10)
+                    v_pv_mm = (p_nd * ndive_pv_safe + p_nn * v_pv_neural) / p_tot
+                    # Expanded calibration range [-1.5, +1.5] so delta_cal never ceiling-locks!
+                    delta_cal = 1.5 * torch.tanh(pv_delta_cal_raw_amp.float())
+                    scale_pv_mm = (torch.rsqrt(p_tot) * torch.exp(delta_cal)).clamp(self.min_scale_mm, 500.0)
                 else:
-                    has_2trk = torch.ones_like(si_m, dtype=torch.bool)
-                has_ndive = si_m & has_2trk & torch.isfinite(ndive_pv).all(dim=-1, keepdim=True)
-                ndive_pv_safe = torch.where(has_ndive, ndive_pv, v_pv_neural.detach())
-                v_pv_blend = alpha_ndive * ndive_pv_safe + (1.0 - alpha_ndive) * v_pv_neural
-                v_pv_mm = torch.where(has_ndive, v_pv_blend, v_pv_neural)
-                ndive_sc_ok = has_ndive & torch.isfinite(ndive_sc).all(dim=-1, keepdim=True)
-                ndive_sc_safe = torch.where(ndive_sc_ok, ndive_sc, scale_pv_neural.detach())
-                scale_pv_blend = torch.sqrt(
-                    (alpha_ndive * ndive_sc_safe).pow(2) + ((1.0 - alpha_ndive) * scale_pv_neural).pow(2)
-                ).clamp_min(self.min_scale_mm)
-                scale_pv_mm = torch.where(ndive_sc_ok, scale_pv_blend, scale_pv_neural)
-            else:
-                v_pv_mm = v_pv_neural
-                scale_pv_mm = scale_pv_neural
+                    v_pv_mm = v_pv_neural
+                    delta_cal_zero = 0.0 * pv_delta_cal_raw_amp.float() + 0.0 * self.ndive_log_prec_bias.sum()
+                    scale_pv_mm = scale_pv_neural + delta_cal_zero
 
-            sv_raw = self.sv_head(torch.cat([hv, o_f, fastmtt_v2_feat.float()], dim=-1))
-            v_sv_neural = v_pv_mm + 20.0 * torch.tanh(sv_raw[:, :3] / 20.0)
-            if vtx_dict is not None and "sv_slots_mm" in vtx_dict:
-                ndive_sv = vtx_dict["sv_slots_mm"][:, 0, :].float()
-                sv_finite = torch.isfinite(ndive_sv).all(dim=-1, keepdim=True)
-                has_sv_ndive = (
-                    (has_ndive & sv_finite)
-                    if "vtx_xyz_mm" in vtx_dict and "vtx_cov_mm2" in vtx_dict
-                    else (si_m & sv_finite)
+                sv_raw = sv_raw_amp.float()
+                # Gen7.3 uncapped long-flight SV Z: +-12/12/120 mm in Si, +-15/15/[-6, +154] mm in Scint!
+                dv_si = torch.stack(
+                    [
+                        12.0 * torch.tanh(sv_raw[:, 0]),
+                        12.0 * torch.tanh(sv_raw[:, 1]),
+                        120.0 * torch.tanh(sv_raw[:, 2] / 2.0),
+                    ],
+                    dim=-1,
                 )
-                ndive_sv_safe = torch.where(has_sv_ndive, ndive_sv, v_sv_neural.detach())
-                v_sv_mm = torch.where(
-                    has_sv_ndive,
-                    alpha_ndive * ndive_sv_safe + (1.0 - alpha_ndive) * v_sv_neural,
-                    v_sv_neural,
+                dv_sc = torch.stack(
+                    [
+                        15.0 * torch.tanh(sv_raw[:, 0]),
+                        15.0 * torch.tanh(sv_raw[:, 1]),
+                        160.0 * torch.sigmoid(sv_raw[:, 2] - 1.5) - 6.0,
+                    ],
+                    dim=-1,
                 )
+                dv_sv_neural = torch.where(si_m, dv_si, dv_sc)
+                # Gen7.2 RC-5: Completely decouple SV NDIVE blend precision from quadrature flight uncertainty!
+                sigma_flight_mm = F.softplus(sv_scale_raw_amp.float()) + 0.5
+                sigma_sv_blend = F.softplus(sv_blend_raw_amp.float()) + self.min_scale_mm
+
+                if vtx_dict is not None and "sv_slots_mm" in vtx_dict and "vtx_cov_mm2" in vtx_dict:
+                    sv_all = vtx_dict["sv_slots_mm"].float()  # (B, 5, 3)
+                    if "vtx_flight_sig" in vtx_dict:
+                        fs_sv = vtx_dict["vtx_flight_sig"][:, 1:6].float()
+                        fs_sv_clean = torch.where(
+                            torch.isfinite(fs_sv),
+                            torch.nan_to_num(fs_sv, nan=-1e9, posinf=-1e9, neginf=-1e9),
+                            torch.full_like(fs_sv, -1e9),
+                        )
+                        best_sv_i = fs_sv_clean.argmax(dim=1)
+                    else:
+                        best_sv_i = torch.zeros((sv_all.shape[0],), dtype=torch.long, device=dev)
+                    b_ar = torch.arange(sv_all.shape[0], device=dev, dtype=torch.long)
+                    ndive_sv_raw = sv_all[b_ar, best_sv_i]
+                    ndive_sv_cov_diag_raw = torch.diagonal(
+                        vtx_dict["vtx_cov_mm2"][b_ar, 1 + best_sv_i].float(), dim1=-2, dim2=-1
+                    )
+                    has_sv_nd = (
+                        has_ndive
+                        & torch.isfinite(ndive_sv_raw).all(dim=-1, keepdim=True)
+                        & torch.isfinite(ndive_sv_cov_diag_raw).all(dim=-1, keepdim=True)
+                    )
+                    g_sv = has_sv_nd.float()
+                    ndive_sv_clean = torch.where(
+                        has_sv_nd,
+                        torch.nan_to_num(ndive_sv_raw, nan=0.0, posinf=0.0, neginf=0.0),
+                        v_pv_mm.detach() + dv_sv_neural.detach(),
+                    )
+                    dv_nd = torch.where(has_sv_nd, ndive_sv_clean - v_pv_mm.detach(), dv_sv_neural.detach())
+                    ndive_sv_var_clean = torch.where(
+                        has_sv_nd,
+                        torch.nan_to_num(ndive_sv_cov_diag_raw, nan=1.0, posinf=2500.0, neginf=1.0),
+                        sigma_sv_blend.detach().pow(2),
+                    ).clamp(self.min_scale_mm ** 2, 2500.0)
+                    sv_nd_sc = torch.sqrt(ndive_sv_var_clean).clamp(self.min_scale_mm, 50.0)
+                    sv_prec_mult = torch.exp(self.sv_ndive_log_prec_bias.float().clamp(-6.0, 2.0)).unsqueeze(0)
+                    p_sv_nd = g_sv * sv_prec_mult / (sv_nd_sc * sv_nd_sc)
+                    p_sv_nn = 1.0 / (sigma_sv_blend.clamp(self.min_scale_mm, 500.0).pow(2))
+                    dv_sv_mm = (p_sv_nd * dv_nd + p_sv_nn * dv_sv_neural) / (p_sv_nd + p_sv_nn).clamp_min(1e-10)
+                else:
+                    dv_sv_mm = dv_sv_neural + 0.0 * sigma_sv_blend + 0.0 * self.sv_ndive_log_prec_bias.sum()
+
+                # Detach v_pv_mm in v_sv_mm so neither l_sv_nll nor dv_pred can leak phantom gradients into PV!
+                v_sv_mm = v_pv_mm.detach() + dv_sv_mm
+                dv_sv_mm_out = dv_sv_mm
+                # Structural quadrature flight uncertainty: scale_sv_mm >= scale_pv_mm + 0.5 mm floor!
+                scale_sv_mm = torch.sqrt(
+                    scale_pv_mm.detach().pow(2) + sigma_flight_mm.pow(2)
+                ).clamp(self.min_scale_mm, 500.0)
+                sv_logit = sv_raw[:, 3]
             else:
-                v_sv_mm = v_sv_neural
-            sv_logit = sv_raw[:, 3]
+                # Legacy path: 100% bit-identical to pre-Gen7!
+                v_pv_neural = anc + torch.where(
+                    si_m,
+                    120.0 * torch.tanh(pv_si_raw[:, :3] / 6.0),
+                    pv_sc_raw[:, :3] * 15.0,
+                )
+                scale_pv_neural = self.min_scale_mm + F.softplus(
+                    torch.where(si_m, pv_si_raw[:, 3:6], pv_sc_raw[:, 3:6])
+                )
+                alpha_ndive = torch.sigmoid(self.ndive_blend_logit.float())
+                if vtx_dict is not None and "vtx_xyz_mm" in vtx_dict and "vtx_cov_mm2" in vtx_dict:
+                    ndive_pv = vtx_dict["vtx_xyz_mm"][:, 0, :].float()
+                    ndive_cov = vtx_dict["vtx_cov_mm2"][:, 0, :, :].float()
+                    ndive_sc = torch.sqrt(
+                        torch.diagonal(ndive_cov, dim1=-2, dim2=-1).clamp_min(self.min_scale_mm ** 2)
+                    )
+                    if "trk_mask" in vtx_dict:
+                        has_2trk = vtx_dict["trk_mask"].bool().sum(dim=1, keepdim=True) >= 2
+                    else:
+                        has_2trk = torch.ones_like(si_m, dtype=torch.bool)
+                    has_ndive = si_m & has_2trk & torch.isfinite(ndive_pv).all(dim=-1, keepdim=True)
+                    ndive_pv_safe = torch.where(has_ndive, ndive_pv, v_pv_neural.detach())
+                    v_pv_blend = alpha_ndive * ndive_pv_safe + (1.0 - alpha_ndive) * v_pv_neural
+                    v_pv_mm = torch.where(has_ndive, v_pv_blend, v_pv_neural)
+                    ndive_sc_ok = has_ndive & torch.isfinite(ndive_sc).all(dim=-1, keepdim=True)
+                    ndive_sc_safe = torch.where(ndive_sc_ok, ndive_sc, scale_pv_neural.detach())
+                    scale_pv_blend = torch.sqrt(
+                        (alpha_ndive * ndive_sc_safe).pow(2) + ((1.0 - alpha_ndive) * scale_pv_neural).pow(2)
+                    ).clamp_min(self.min_scale_mm)
+                    scale_pv_mm = torch.where(ndive_sc_ok, scale_pv_blend, scale_pv_neural)
+                else:
+                    v_pv_mm = v_pv_neural
+                    scale_pv_mm = scale_pv_neural
 
-            kink_pred = self.kink_head(hv)
-            energy_pred = self.energy_head(hk)
-            sophon44_logits = self.sophon44_head(hk)
+                sv_raw = sv_raw_amp.float()
+                v_sv_neural = v_pv_mm + 20.0 * torch.tanh(sv_raw[:, :3] / 20.0)
+                if vtx_dict is not None and "sv_slots_mm" in vtx_dict:
+                    ndive_sv = vtx_dict["sv_slots_mm"][:, 0, :].float()
+                    sv_finite = torch.isfinite(ndive_sv).all(dim=-1, keepdim=True)
+                    has_sv_ndive = (
+                        (has_ndive & sv_finite)
+                        if "vtx_xyz_mm" in vtx_dict and "vtx_cov_mm2" in vtx_dict
+                        else (si_m & sv_finite)
+                    )
+                    ndive_sv_safe = torch.where(has_sv_ndive, ndive_sv, v_sv_neural.detach())
+                    v_sv_mm = torch.where(
+                        has_sv_ndive,
+                        alpha_ndive * ndive_sv_safe + (1.0 - alpha_ndive) * v_sv_neural,
+                        v_sv_neural,
+                    )
+                else:
+                    v_sv_mm = v_sv_neural
+                sv_logit = sv_raw[:, 3]
 
-        return {
+            kink_pred = kink_raw_amp.float()
+            energy_pred = energy_raw_amp.float()
+            sophon44_logits = sophon44_raw_amp.float()
+
+        ret: dict[str, torch.Tensor] = {
             "logits7": logits7,
             "probs4": probs4,
             "s_tau": s_tau,
@@ -377,6 +608,11 @@ class _SharedOutputHeadsMixin(nn.Module):
             "h_vtx": h_vtx,
             "h_kin": h_kin,
         }
+        if scale_sv_mm is not None:
+            ret["scale_sv_mm"] = scale_sv_mm
+        if dv_sv_mm_out is not None:
+            ret["dv_sv_mm"] = dv_sv_mm_out
+        return ret
 
 
 class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
@@ -397,6 +633,7 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
         n_ple_layers: int = 2,
         dropout: float = 0.08,
         min_scale_mm: float = 0.0025,
+        gen7_head_invcov_sv_scale: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = d_fuse
@@ -414,10 +651,19 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
         self.in_norm = RMSNorm(d_fuse)
         self.in_film = ObservableFiLM(d_fuse, o_dim)
 
+        vtx_h_dim = 256 if (bool(gen7_head_invcov_sv_scale) and d_fuse <= 256) else None
         self.ple_layers = nn.ModuleList(
-            [_TaskPLELayer(d_fuse, o_dim=o_dim, dropout=dropout) for _ in range(n_ple_layers)]
+            [
+                _TaskPLELayer(d_fuse, o_dim=o_dim, dropout=dropout, vtx_hidden_dim=vtx_h_dim)
+                for _ in range(n_ple_layers)
+            ]
         )
-        self._init_output_heads(d_fuse, o_dim=o_dim, min_scale_mm=min_scale_mm)
+        self._init_output_heads(
+            d_fuse,
+            o_dim=o_dim,
+            min_scale_mm=min_scale_mm,
+            gen7_head_invcov_sv_scale=gen7_head_invcov_sv_scale,
+        )
 
     def _pool_all_54_stations(self, st_h: torch.Tensor) -> torch.Tensor:
         w = F.softmax(self.st_gate(st_h).float(), dim=1).to(st_h.dtype)  # (B, 54, 1)
@@ -506,6 +752,7 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
         o_dim: int = 8,
         dropout: float = 0.08,
         min_scale_mm: float = 0.0025,
+        gen7_head_invcov_sv_scale: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = d_fuse
@@ -528,7 +775,12 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
         self.experts = nn.ModuleList(
             [_PLEExpert(d_fuse, hidden_dim=moe_h, dropout=dropout) for _ in range(4)]
         )
-        self._init_output_heads(d_fuse, o_dim=o_dim, min_scale_mm=min_scale_mm)
+        self._init_output_heads(
+            d_fuse,
+            o_dim=o_dim,
+            min_scale_mm=min_scale_mm,
+            gen7_head_invcov_sv_scale=gen7_head_invcov_sv_scale,
+        )
 
     def forward(
         self,
@@ -556,10 +808,9 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
             router_in = torch.cat(
                 [F.normalize(h0.float(), dim=-1, eps=1e-6), o_route.float()], dim=-1
             )
-            router_logits = (
-                self.router(router_in.to(self.router.weight.dtype)).float()
-                + 2.0 * o_route[:, :4].float()
-            )
+        router_raw = self.router(router_in.to(h0.dtype))
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            router_logits = router_raw.float() + 2.0 * o_route[:, :4].float()
             router_z_loss = (torch.logsumexp(router_logits, dim=-1) ** 2).mean()
             moe_weights = F.softmax(router_logits, dim=-1)  # (B, 4) float32
             moe_gate_mean = moe_weights.detach().mean(dim=0)  # (4,) float32

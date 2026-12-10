@@ -435,6 +435,8 @@ class SplitMCSHGPFUOT(nn.Module):
         # Joint shared summary pooler
         self.joint_pool_gate = nn.Linear(d_fuse, 1)
         self.joint_out_norm = RMSNorm(d_fuse)
+        self.register_buffer("_xyz_scale", torch.tensor([150.0, 150.0, 1000.0], dtype=torch.float32), persistent=False)
+        self.register_buffer("_default_anchor", torch.tensor([[0.0, -12.0, -2400.0]], dtype=torch.float32), persistent=False)
 
     @staticmethod
     def _extract_si_tensors(
@@ -659,7 +661,7 @@ class SplitMCSHGPFUOT(nn.Module):
         # Geometric embeddings per modality
         si_g = torch.cat(
             [
-                si_xyz / torch.tensor([150.0, 150.0, 1000.0], device=dev),
+                si_xyz / self._xyz_scale,
                 si_txty,
                 torch.log1p(si_p_gev).unsqueeze(-1) / 8.0,
                 torch.log1p(si_cov_xy.clamp_min(0.0) * 1e4) / 10.0,
@@ -669,7 +671,7 @@ class SplitMCSHGPFUOT(nn.Module):
         ).to(dtype)
         cal_g = torch.cat(
             [
-                cal_xyz / torch.tensor([150.0, 150.0, 1000.0], device=dev),
+                cal_xyz / self._xyz_scale,
                 torch.log1p(cal_e_gev).unsqueeze(-1) / 8.0,
                 cal_w_mm / 50.0,
                 cal_mask.float().unsqueeze(-1),
@@ -679,7 +681,7 @@ class SplitMCSHGPFUOT(nn.Module):
         ).to(dtype)
         spec_g = torch.cat(
             [
-                spec_xyz / torch.tensor([150.0, 150.0, 1000.0], device=dev),
+                spec_xyz / self._xyz_scale,
                 spec_dir,
                 spec_qp.unsqueeze(-1),
                 torch.log1p(spec_p_gev).unsqueeze(-1) / 8.0,
@@ -825,7 +827,7 @@ class SplitMCSHGPFUOT(nn.Module):
             elif "cal_coarse_axis" in cal_out:
                 anc = cal_out["cal_coarse_axis"].float()[:, :3].to(dev)
             else:
-                anc = torch.tensor([[0.0, -12.0, -2400.0]], dtype=torch.float32, device=dev).expand(bsz, 3)
+                anc = self._default_anchor.expand(bsz, 3)
             dv_cal = cal_xyz - anc[:, None, :]
             dv_cal_z = torch.where(dv_cal[..., 2].abs() < 10.0, torch.full_like(dv_cal[..., 2], 50.0), dv_cal[..., 2])
             cal_dir3 = F.normalize(
@@ -977,6 +979,7 @@ class CleanGlobalGatedFusion(nn.Module):
         self.part_out_norm = RMSNorm(d_fuse)
         self.part_pid_head = nn.Linear(d_fuse, 6)
         self.part_charge_head = nn.Linear(d_fuse, 1)
+        self.register_buffer("_default_anchor", torch.tensor([[0.0, -12.0, -2400.0]], dtype=torch.float32), persistent=False)
 
     def forward(
         self,
@@ -1089,7 +1092,7 @@ class CleanGlobalGatedFusion(nn.Module):
         elif "cal_coarse_axis" in cal_out:
             anc = cal_out["cal_coarse_axis"].float()[:, :3].to(dev)
         else:
-            anc = torch.tensor([[0.0, -12.0, -2400.0]], dtype=torch.float32, device=dev).expand(bsz, 3)
+            anc = self._default_anchor.expand(bsz, 3)
         dv_cal = cal_xyz_p - anc[:, None, :]
         dv_cal_z = torch.where(dv_cal[..., 2].abs() < 10.0, torch.full_like(dv_cal[..., 2], 50.0), dv_cal[..., 2])
         cal_dir = F.normalize(
