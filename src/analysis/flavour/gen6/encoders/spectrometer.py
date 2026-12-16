@@ -92,6 +92,8 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         n_heads: int = 4,
         dropout: float = 0.08,
         gen7_spec_mode: Literal["legacy_32", "stratified_96_multitrk"] = "legacy_32",
+        gen741_calib_inbore: bool = False,
+        gen741_scint3d: bool = False,
     ) -> None:
         super().__init__()
         self.d_out = int(d_out)
@@ -99,6 +101,8 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         self.d_hidden = int(d_hidden)
         self.gen7_spec_mode = str(gen7_spec_mode)
         self._is_g7 = self.gen7_spec_mode == "stratified_96_multitrk"
+        self.gen741_calib_inbore = bool(gen741_calib_inbore)
+        self.gen741_scint3d = bool(gen741_scint3d)
 
         self.register_buffer(
             "station_z_mm",
@@ -435,11 +439,13 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         self,
         tr: dict[str, torch.Tensor],
         scint_pe_grid: torch.Tensor | None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute Gen7 Module C explicit 14D multi-track + muCC_charm + punch-through veto vector:
         `[log1p(p1)/8, q1/p1, ux1, uy1, has_trk2, log1p(p2)/8, q2/p2, is_OS_dimuon, is_SS_dimuon,
           log1p(m_mumu_proxy), p2/max(p1,1), log1p(n_inbore_trks), rear_st48_53_bar_cnt/300,
           rear_st48_53_pe_iso_ratio]`.
+        When `gen741_calib_inbore=True`, also returns `spec_rear_corridor_feat (B, 4)` using exact
+        Magnet-0 back-projection with tight `|bar - extrap| < 30 mm` corridor at stations `48..53`.
         """
         dev = tr["trk_p_gev"].device
         bsz = int(tr["trk_p_gev"].shape[0])
@@ -464,6 +470,7 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
             m_mumu = torch.sqrt((p1 * p2 * du_sq + 4.0 * m_mu * m_mu).clamp_min(0.0)) * both12.float()
             p_ratio = (p2 / p1.clamp_min(1.0)).clamp(0.0, 2.0) * both12.float()
 
+            rear_corr_4: torch.Tensor | None = None
             if scint_pe_grid is not None:
                 rear_pe = scint_pe_grid[:, :, 48:54, :].float().clamp_min(0.0)  # (B, 2, 6, 40)
                 rear_bar_cnt = (rear_pe > 15.0).float().sum(dim=(1, 2, 3))
@@ -481,8 +488,10 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
                     + float(MAGNET0_DTY_G7_GEV_RAD) * (-815.3 - z_s) * qp1.unsqueeze(1)
                 )  # (B, 6)
 
-                near_x = (self._bar_x_mm.view(1, 1, 40) - x_extrap.unsqueeze(-1)).abs() < 50.0
-                near_y = (self._bar_y_mm.view(1, 1, 40) - y_extrap.unsqueeze(-1)).abs() < 50.0
+                dx_bar = (self._bar_x_mm.view(1, 1, 40) - x_extrap.unsqueeze(-1)).abs()
+                dy_bar = (self._bar_y_mm.view(1, 1, 40) - y_extrap.unsqueeze(-1)).abs()
+                near_x = dx_bar < 50.0
+                near_y = dy_bar < 50.0
                 pe_iso_x = (rear_pe[:, 0] * near_x.float()).sum(dim=(1, 2))
                 pe_iso_y = (rear_pe[:, 1] * near_y.float()).sum(dim=(1, 2))
                 pe_tot = rear_pe.sum(dim=(1, 2, 3))
@@ -491,11 +500,37 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
                     ((pe_iso_x + pe_iso_y) / pe_tot.clamp_min(1.0)).clamp(0.0, 1.0),
                     torch.zeros_like(pe_tot),
                 )
+                if self.gen741_calib_inbore:
+                    tight_x = dx_bar < 30.0
+                    tight_y = dy_bar < 30.0
+                    pe_tight_st = (rear_pe[:, 0] * tight_x.float()).sum(dim=-1) + (
+                        rear_pe[:, 1] * tight_y.float()
+                    ).sum(dim=-1)  # (B, 6)
+                    pe_tight_tot = pe_tight_st.sum(dim=1)
+                    pe_out_tot = (pe_tot - pe_tight_tot).clamp_min(0.0)
+                    n_rear_mip_st = ((pe_tight_st >= 120.0) & (pe_tight_st <= 2400.0)).float().sum(dim=1)
+                    mean_pe_tight = pe_tight_st.mean(dim=1)
+                    iso_30 = torch.where(
+                        pe_tot > 1.0,
+                        (pe_tight_tot / pe_tot.clamp_min(1.0)).clamp(0.0, 1.0),
+                        torch.zeros_like(pe_tot),
+                    )
+                    rear_corr_4 = torch.stack(
+                        [
+                            n_rear_mip_st / 6.0,
+                            torch.log1p(mean_pe_tight) / 10.0,
+                            torch.log1p(pe_out_tot) / 12.0,
+                            iso_30,
+                        ],
+                        dim=-1,
+                    ) * v1.float().unsqueeze(-1)
             else:
                 rear_bar_cnt = torch.zeros((bsz,), dtype=torch.float32, device=dev)
                 pe_iso_ratio = torch.zeros((bsz,), dtype=torch.float32, device=dev)
+                if self.gen741_calib_inbore:
+                    rear_corr_4 = torch.zeros((bsz, 4), dtype=torch.float32, device=dev)
 
-            return torch.stack(
+            feat14 = torch.stack(
                 [
                     torch.log1p(p1) / 8.0,
                     qp1.clamp(-0.5, 0.5),
@@ -514,6 +549,92 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
                 ],
                 dim=-1,
             )  # (B, 14) float32
+            return feat14, rear_corr_4
+
+    @staticmethod
+    def _compute_g741_nonbore_feat_6(
+        xy: torch.Tensor,      # (B, S, 2) float32
+        st: torch.Tensor,      # (B, S) int64 [0..2]
+        valid: torch.Tensor,   # (B, S) bool
+        r_bore: torch.Tensor,  # (B, S) float32 [mm]
+    ) -> torch.Tensor:
+        """Zero-sync Gen7.4.1 G741-C non-bore (`r_bore >= 95.0 mm`) straight-line track finder (6D):
+        `[log1p(n_nb)/4, has_2st_tight(<5mm), has_2st_wide(<20mm), has_3st_tight(<5mm),
+          has_3st_wide(d_col<15mm & |d02|<40mm), log1p(min_pair_disp_mm.clamp(0,200))/5.5]`.
+        """
+        bsz, n_slots, _ = xy.shape
+        dev = xy.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            is_nb = valid & (r_bore >= float(IN_BORE_R_MAX_MM))
+            n_nb = is_nb.float().sum(dim=1)
+            k_nb = min(n_slots, 16)
+            if k_nb <= 0:
+                return torch.stack(
+                    [
+                        torch.log1p(n_nb) / 4.0,
+                        torch.zeros_like(n_nb),
+                        torch.zeros_like(n_nb),
+                        torch.zeros_like(n_nb),
+                        torch.zeros_like(n_nb),
+                        torch.full_like(n_nb, math.log1p(200.0) / 5.5),
+                    ],
+                    dim=-1,
+                )
+            b_ar = torch.arange(bsz, device=dev).unsqueeze(1)
+            neg_big = torch.full_like(r_bore, -1e6)
+            st_xy: list[torch.Tensor] = []
+            st_v: list[torch.Tensor] = []
+            for s_id in (0, 1, 2):
+                m_s = is_nb & (st == s_id)
+                sc_s = torch.where(m_s, 1000.0 - r_bore, neg_big)
+                _, top_idx = torch.topk(sc_s, k=k_nb, dim=1, largest=True)
+                st_xy.append(xy[b_ar, top_idx])   # (B, K_nb, 2)
+                st_v.append(m_s[b_ar, top_idx])   # (B, K_nb)
+
+            xy0, xy1, xy2 = st_xy[0], st_xy[1], st_xy[2]
+            v0, v1, v2 = st_v[0], st_v[1], st_v[2]
+
+            # 2-station pairs: (0,1), (1,2), (0,2)
+            has_2t = torch.zeros((bsz,), dtype=torch.bool, device=dev)
+            has_2w = torch.zeros((bsz,), dtype=torch.bool, device=dev)
+            min_disp = torch.full((bsz,), 200.0, dtype=torch.float32, device=dev)
+            for (xya, va), (xyb, vb) in (((xy0, v0), (xy1, v1)), ((xy1, v1), (xy2, v2)), ((xy0, v0), (xy2, v2))):
+                vab = va[:, :, None] & vb[:, None, :]
+                dx_ab = (xya[:, :, None, 0] - xyb[:, None, :, 0]).abs()
+                dy_ab = (xya[:, :, None, 1] - xyb[:, None, :, 1]).abs()
+                d_ab = torch.sqrt(dx_ab * dx_ab + dy_ab * dy_ab + 1e-8)
+                has_2t = has_2t | ((vab & (dx_ab < 5.0) & (dy_ab < 5.0)).reshape(bsz, -1).sum(dim=1) > 0)
+                has_2w = has_2w | ((vab & (dx_ab < 20.0) & (dy_ab < 20.0)).reshape(bsz, -1).sum(dim=1) > 0)
+                d_masked = torch.where(vab, d_ab, torch.full_like(d_ab, 200.0))
+                min_disp = torch.minimum(min_disp, d_masked.reshape(bsz, -1).amin(dim=1))
+
+            # 3-station collinear non-bore triplets (exact straight-line interpolation alpha = (z1-z0)/(z2-z0))
+            z0, z1, z2 = TRACKER_Z_MM
+            alpha = float((z1 - z0) / (z2 - z0))
+            v012 = v0[:, :, None, None] & v1[:, None, :, None] & v2[:, None, None, :]
+            x0_g, y0_g = xy0[:, :, None, None, 0], xy0[:, :, None, None, 1]
+            x1_g, y1_g = xy1[:, None, :, None, 0], xy1[:, None, :, None, 1]
+            x2_g, y2_g = xy2[:, None, None, :, 0], xy2[:, None, None, :, 1]
+            dx_col = (x1_g - (x0_g + alpha * (x2_g - x0_g))).abs()
+            dy_col = (y1_g - (y0_g + alpha * (y2_g - y0_g))).abs()
+            d_col = torch.sqrt(dx_col * dx_col + dy_col * dy_col + 1e-8)
+            d02_x = (x2_g - x0_g).abs()
+            d02_y = (y2_g - y0_g).abs()
+            d02 = torch.sqrt(d02_x * d02_x + d02_y * d02_y + 1e-8)
+            has_3t = (v012 & (dx_col < 5.0) & (dy_col < 5.0) & (d02 < 20.0)).reshape(bsz, -1).sum(dim=1) > 0
+            has_3w = (v012 & (d_col < 15.0) & (d02 < 40.0)).reshape(bsz, -1).sum(dim=1) > 0
+
+            return torch.stack(
+                [
+                    torch.log1p(n_nb) / 4.0,
+                    has_2t.float(),
+                    has_2w.float(),
+                    has_3t.float(),
+                    has_3w.float(),
+                    torch.log1p(min_disp.clamp(0.0, 200.0)) / 5.5,
+                ],
+                dim=-1,
+            )
 
     def forward(
         self,
@@ -576,9 +697,11 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         # 1b. Pure-observable SCT-smeared multi-track features directly from hits
         g7_tr: dict[str, torch.Tensor] | None = None
         spec_multitrk_feat_g7: torch.Tensor | None = None
+        spec_rear_corridor_feat: torch.Tensor | None = None
+        spec_nonbore_feat: torch.Tensor | None = None
         if self._is_g7:
             g7_tr = extract_top4_inbore_tracks_g7(xy, st, valid, max_tracks=4)
-            spec_multitrk_feat_g7 = self._compute_g7_multitrk_feat_14(g7_tr, scint_pe_grid)
+            spec_multitrk_feat_g7, spec_rear_corridor_feat = self._compute_g7_multitrk_feat_14(g7_tr, scint_pe_grid)
             n_val_tot = valid_f.sum(dim=1)
             inbore_frac = torch.where(
                 n_val_tot > 0.5,
@@ -621,6 +744,10 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
                 ],
                 dim=-1,
             )  # (B, 18)
+        if self.gen741_scint3d:
+            spec_nonbore_feat = self._compute_g741_nonbore_feat_6(xy, st, valid, r_bore)
+        if self.gen741_calib_inbore and spec_rear_corridor_feat is None:
+            spec_rear_corridor_feat = torch.zeros((bsz, 4), dtype=torch.float32, device=dev)
         h_summary = self.feat_proj(sf_aug)  # (B, d_hidden)
 
         # Concat [summary_token, S hit tokens] -> token 0 always valid
@@ -812,6 +939,10 @@ class CleanSmearedSpectrometerEncoder(nn.Module):
         }
         if spec_multitrk_feat_g7 is not None:
             out_dict["spec_multitrk_feat_g7"] = spec_multitrk_feat_g7
+        if spec_rear_corridor_feat is not None:
+            out_dict["spec_rear_corridor_feat"] = spec_rear_corridor_feat
+        if spec_nonbore_feat is not None:
+            out_dict["spec_nonbore_feat"] = spec_nonbore_feat
         return out_dict
 
 

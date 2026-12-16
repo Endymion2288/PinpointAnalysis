@@ -237,25 +237,38 @@ class _SharedOutputHeadsMixin(nn.Module):
         o_dim: int = 8,
         min_scale_mm: float = 0.0025,
         gen7_head_invcov_sv_scale: bool = False,
+        gen74_head10_rnla: bool = False,
+        gen74_elliptical_anchor: bool = False,
+        use_aniso_anchor: bool = False,
     ) -> None:
         self.min_scale_mm = float(min_scale_mm)
         self.gen7_head_invcov_sv_scale = bool(gen7_head_invcov_sv_scale)
+        self.gen74_head10_rnla = bool(gen74_head10_rnla)
+        self.gen74_elliptical_anchor = bool(gen74_elliptical_anchor)
+        self._use_aniso_anchor = bool(gen74_elliptical_anchor or use_aniso_anchor)
 
         # Immutable Stage-1 main classification & heavy-flavour heads (FP32 output)
         self.cls_norm = RMSNorm(d_fuse)
-        self.proj_logits7 = nn.Linear(d_fuse, 7)
-        self.proj_proc5 = nn.Linear(d_fuse, 5)
-        self.proj_charm = nn.Linear(d_fuse, 1)
+        if self.gen74_head10_rnla:
+            # Gen7.4: Exhaustive 10-class RN-LA head [eCC_l, eCC_c, mu-_l, mu-_c, mu+_l, mu+_c, tau_e, tau_mu, tau_had, NC]
+            self.proj_logits10 = nn.Linear(d_fuse, 10)
+            self.register_buffer("log_prior_tau_over_bg5", torch.zeros(5, dtype=torch.float32), persistent=True)
+            self.register_buffer("ema_bg6_counts", torch.zeros(6, dtype=torch.float32), persistent=True)
+        else:
+            self.proj_logits7 = nn.Linear(d_fuse, 7)
+            self.proj_proc5 = nn.Linear(d_fuse, 5)
+            self.proj_charm = nn.Linear(d_fuse, 1)
 
         # Auxiliary PV / SV / Kink heads (anchored on observable v_anchor_mm or floorless NDIVE-v2)
+        anchor_dim = 7 if self._use_aniso_anchor else 4
         self.vtx_norm = RMSNorm(d_fuse)
         self.pv_head_si = nn.Sequential(
-            nn.Linear(d_fuse + o_dim + 4, d_fuse // 2),
+            nn.Linear(d_fuse + o_dim + anchor_dim, d_fuse // 2),
             nn.SiLU(),
             nn.Linear(d_fuse // 2, 6),  # [dx, dy, dz, raw_sx, raw_sy, raw_sz]
         )
         self.pv_head_scint = nn.Sequential(
-            nn.Linear(d_fuse + o_dim + 4, d_fuse // 2),
+            nn.Linear(d_fuse + o_dim + anchor_dim, d_fuse // 2),
             nn.SiLU(),
             nn.Linear(d_fuse // 2, 6),
         )
@@ -267,7 +280,7 @@ class _SharedOutputHeadsMixin(nn.Module):
         if self.gen7_head_invcov_sv_scale:
             # Gen7.2: Dedicated Interm150 PV head (NEVER sharing a -120 mm tanh wall with Front30!)
             self.pv_head_interm = nn.Sequential(
-                nn.Linear(d_fuse + o_dim + 4, d_fuse // 2),
+                nn.Linear(d_fuse + o_dim + anchor_dim, d_fuse // 2),
                 nn.SiLU(),
                 nn.Linear(d_fuse // 2, 6),  # [dx, dy, dz, raw_sx, raw_sy, raw_sz]
             )
@@ -300,6 +313,53 @@ class _SharedOutputHeadsMixin(nn.Module):
         self.energy_head = nn.Linear(d_fuse, 2)  # [log_e_vis_gev, log_e_nu_gev]
         self.sophon44_head = nn.Linear(d_fuse, 44)
 
+    @torch.no_grad()
+    def update_log_prior_from_y10(
+        self,
+        y10: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        weights: torch.Tensor | None = None,
+        momentum: float = 0.01,
+    ) -> None:
+        """Zero-sync EMA update of `log_prior_tau_over_bg5 (5,)` strictly from labeled training y10 counts.
+
+        Group order for `ema_bg6_counts`: `[0:tau(6,7,8), 1:eCC_l(0), 2:eCC_c(1), 3:muCC_l(2,4), 4:muCC_c(3,5), 5:NC(9)]`.
+        Never called inside `forward()` or `eval()`, preserving Gate-A == 0.0 and frozen eval buffers.
+        """
+        if not self.gen74_head10_rnla:
+            return
+        dev = self.log_prior_tau_over_bg5.device
+        y = y10.to(device=dev, dtype=torch.long)
+        vm = valid_mask.to(device=dev, dtype=torch.bool) & (y >= 0) & (y < 10)
+        w = (
+            weights.to(device=dev, dtype=torch.float32).clamp_min(0.0)
+            if weights is not None
+            else torch.ones_like(y, dtype=torch.float32)
+        ) * vm.float()
+        has_any = (w.sum() > 1e-6).float()
+        c_tau = (w * ((y >= 6) & (y <= 8)).float()).sum()
+        c_el = (w * (y == 0).float()).sum()
+        c_ec = (w * (y == 1).float()).sum()
+        c_ml = (w * ((y == 2) | (y == 4)).float()).sum()
+        c_mc = (w * ((y == 3) | (y == 5)).float()).sum()
+        c_nc = (w * (y == 9).float()).sum()
+        batch_c = torch.stack([c_tau, c_el, c_ec, c_ml, c_mc, c_nc], dim=0)
+        # Track unbiased linear EMA of per-labeled-event physical weight (avoids ratio-of-expectations bias
+        # when inverse sampling weights exp(-rn_log_u10) / regime_mult vary across events).
+        batch_avg = batch_c / vm.float().sum().clamp_min(1.0)
+        is_init = (self.ema_bg6_counts.sum() > 0.0).float()
+        m_eff = torch.where(is_init > 0.5, torch.full_like(is_init, float(momentum)), torch.ones_like(is_init))
+        new_ema = torch.where(
+            has_any > 0.5,
+            (1.0 - m_eff) * self.ema_bg6_counts + m_eff * batch_avg,
+            self.ema_bg6_counts,
+        )
+        self.ema_bg6_counts.copy_(new_ema)
+        ema_floor = (new_ema.sum() * 1e-6).clamp_min(1e-12)
+        log_pr = torch.log(new_ema[0].clamp_min(ema_floor)) - torch.log(new_ema[1:6].clamp_min(ema_floor))
+        self.log_prior_tau_over_bg5.copy_(torch.where(has_any > 0.5, log_pr, self.log_prior_tau_over_bg5))
+
     def _compute_heads(
         self,
         h_cls: torch.Tensor,
@@ -311,6 +371,7 @@ class _SharedOutputHeadsMixin(nn.Module):
         fastmtt_v2_feat: torch.Tensor,
         vtx_dict: Mapping[str, torch.Tensor] | None = None,
         fmpe_post_stats: torch.Tensor | None = None,
+        anchor_aniso_feat: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         dev = h_cls.device
         # Evaluate all RMSNorm & Linear head projections outside nested `autocast(enabled=False)`
@@ -329,9 +390,17 @@ class _SharedOutputHeadsMixin(nn.Module):
             )[:, : hc.shape[-1]]
             hc = hc + fmpe_pad * 0.05
 
-        logits7_raw = self.proj_logits7(hc)
-        proc5_raw = self.proj_proc5(hc)
-        charm_raw = self.proj_charm(hc).squeeze(-1)
+        is_g74_h10 = bool(getattr(self, "gen74_head10_rnla", False))
+        if is_g74_h10:
+            logits10_raw = self.proj_logits10(hc)
+            logits7_raw = None
+            proc5_raw = None
+            charm_raw = None
+        else:
+            logits10_raw = None
+            logits7_raw = self.proj_logits7(hc)
+            proc5_raw = self.proj_proc5(hc)
+            charm_raw = self.proj_charm(hc).squeeze(-1)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             o_f = o_route.float()
@@ -346,6 +415,32 @@ class _SharedOutputHeadsMixin(nn.Module):
                 ],
                 dim=-1,
             )
+            if bool(getattr(self, "_use_aniso_anchor", getattr(self, "gen74_elliptical_anchor", False))):
+                if anchor_aniso_feat is not None:
+                    aniso_f = anchor_aniso_feat.to(device=dev, dtype=torch.float32)
+                else:
+                    # Pinpoint_G4 geometry: stations 0..5 and intermediate PinpointBlocks (12,19,26,33,40,47) are X-only;
+                    # station 54 is empty; only FortuneBlock stations have Y-bars.
+                    frs_est = torch.round(o_f[:, 4] * 54.0).long()
+                    has_y_fb = (
+                        (frs_est >= 6)
+                        & (frs_est < 54)
+                        & (frs_est != 12)
+                        & (frs_est != 19)
+                        & (frs_est != 26)
+                        & (frs_est != 33)
+                        & (frs_est != 40)
+                        & (frs_est != 47)
+                    )
+                    cal_has_y = has_y_fb.float()
+                    sx_fb = torch.where(has_si_f > 0.5, torch.full_like(has_si_f, 0.1823), torch.full_like(has_si_f, 0.4055))
+                    sy_fb = torch.where(
+                        has_si_f > 0.5,
+                        torch.full_like(has_si_f, 0.2231),
+                        torch.where(has_y_fb, torch.full_like(has_si_f, 0.4055), torch.full_like(has_si_f, 1.2809)),
+                    )
+                    aniso_f = torch.stack([cal_has_y, sx_fb, sy_fb], dim=-1)
+                anchor_norm = torch.cat([anchor_norm, aniso_f], dim=-1)
 
         o_dt = o_route.to(head_dt)
         pv_in = torch.cat([hv, o_dt, anchor_norm.to(head_dt)], dim=-1)
@@ -371,10 +466,44 @@ class _SharedOutputHeadsMixin(nn.Module):
         sophon44_raw_amp = self.sophon44_head(hk)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            logits7 = logits7_raw.float()
-            probs4, s_tau = logits7_to_probs4_and_stau_fp32(logits7)
-            proc5_logits = proc5_raw.float()
-            charm_logit = charm_raw.float()
+            lg10_out: torch.Tensor | None = None
+            charm_logit_e_out: torch.Tensor | None = None
+            charm_logit_mu_out: torch.Tensor | None = None
+            if is_g74_h10:
+                assert logits10_raw is not None
+                lg10 = logits10_raw.float()
+                logits7 = torch.stack(
+                    [
+                        torch.logsumexp(lg10[:, 0:2], dim=-1),
+                        torch.logsumexp(lg10[:, 2:4], dim=-1),
+                        torch.logsumexp(lg10[:, 4:6], dim=-1),
+                        lg10[:, 6],
+                        lg10[:, 7],
+                        lg10[:, 8],
+                        lg10[:, 9],
+                    ],
+                    dim=-1,
+                )
+                probs4, s_tau = logits7_to_probs4_and_stau_fp32(logits7)
+                lg_tau = torch.logsumexp(lg10[:, 6:9], dim=-1)
+                lg_mu_l = torch.logsumexp(torch.stack([lg10[:, 2], lg10[:, 4]], dim=-1), dim=-1)
+                lg_mu_c = torch.logsumexp(torch.stack([lg10[:, 3], lg10[:, 5]], dim=-1), dim=-1)
+                lg_bg5 = torch.stack([lg10[:, 0], lg10[:, 1], lg_mu_l, lg_mu_c, lg10[:, 9]], dim=-1)
+                proc5_logits = (lg_tau.unsqueeze(-1) - lg_bg5) - self.log_prior_tau_over_bg5.float().unsqueeze(0)
+                lg_ch = torch.logsumexp(torch.stack([lg10[:, 1], lg10[:, 3], lg10[:, 5]], dim=-1), dim=-1)
+                lg_noch = torch.logsumexp(
+                    torch.stack([lg10[:, 0], lg10[:, 2], lg10[:, 4], lg10[:, 9]], dim=-1), dim=-1
+                )
+                charm_logit = lg_ch - lg_noch
+                charm_logit_e_out = lg10[:, 1] - lg10[:, 0]
+                charm_logit_mu_out = lg_mu_c - lg_mu_l
+                lg10_out = lg10
+            else:
+                assert logits7_raw is not None and proc5_raw is not None and charm_raw is not None
+                logits7 = logits7_raw.float()
+                probs4, s_tau = logits7_to_probs4_and_stau_fp32(logits7)
+                proc5_logits = proc5_raw.float()
+                charm_logit = charm_raw.float()
 
             pv_si_raw = pv_si_raw_amp.float()
             pv_sc_raw = pv_sc_raw_amp.float()
@@ -612,6 +741,11 @@ class _SharedOutputHeadsMixin(nn.Module):
             ret["scale_sv_mm"] = scale_sv_mm
         if dv_sv_mm_out is not None:
             ret["dv_sv_mm"] = dv_sv_mm_out
+        if lg10_out is not None:
+            ret["logits10"] = lg10_out
+            assert charm_logit_e_out is not None and charm_logit_mu_out is not None
+            ret["charm_logit_e"] = charm_logit_e_out
+            ret["charm_logit_mu"] = charm_logit_mu_out
         return ret
 
 
@@ -634,6 +768,9 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
         dropout: float = 0.08,
         min_scale_mm: float = 0.0025,
         gen7_head_invcov_sv_scale: bool = False,
+        gen74_head10_rnla: bool = False,
+        gen74_elliptical_anchor: bool = False,
+        use_aniso_anchor: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = d_fuse
@@ -663,6 +800,9 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
             o_dim=o_dim,
             min_scale_mm=min_scale_mm,
             gen7_head_invcov_sv_scale=gen7_head_invcov_sv_scale,
+            gen74_head10_rnla=gen74_head10_rnla,
+            gen74_elliptical_anchor=gen74_elliptical_anchor,
+            use_aniso_anchor=use_aniso_anchor,
         )
 
     def _pool_all_54_stations(self, st_h: torch.Tensor) -> torch.Tensor:
@@ -680,6 +820,7 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
         fastmtt_v2_feat: torch.Tensor,
         vtx_dict: Mapping[str, torch.Tensor] | None = None,
         fmpe_post_stats: torch.Tensor | None = None,
+        anchor_aniso_feat: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         st_54 = self._pool_all_54_stations(st_h)  # All 54 stations!
         if _is_fp16_active(event_feat) and self.in_norm.weight.dtype == torch.float32:
@@ -727,6 +868,7 @@ class ObservableFiLMTaskPLEHeads(_SharedOutputHeadsMixin):
             fastmtt_v2_feat,
             vtx_dict=vtx_dict,
             fmpe_post_stats=fmpe_post_stats,
+            anchor_aniso_feat=anchor_aniso_feat,
         )
         out["z_event_trunk"] = h_sh
         out["router_z_loss"] = router_z_loss
@@ -753,6 +895,9 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
         dropout: float = 0.08,
         min_scale_mm: float = 0.0025,
         gen7_head_invcov_sv_scale: bool = False,
+        gen74_head10_rnla: bool = False,
+        gen74_elliptical_anchor: bool = False,
+        use_aniso_anchor: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = d_fuse
@@ -780,6 +925,9 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
             o_dim=o_dim,
             min_scale_mm=min_scale_mm,
             gen7_head_invcov_sv_scale=gen7_head_invcov_sv_scale,
+            gen74_head10_rnla=gen74_head10_rnla,
+            gen74_elliptical_anchor=gen74_elliptical_anchor,
+            use_aniso_anchor=use_aniso_anchor,
         )
 
     def forward(
@@ -792,6 +940,7 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
         fastmtt_v2_feat: torch.Tensor,
         vtx_dict: Mapping[str, torch.Tensor] | None = None,
         fmpe_post_stats: torch.Tensor | None = None,
+        anchor_aniso_feat: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         w_st = F.softmax(self.st_gate(st_h).float(), dim=1).to(st_h.dtype)
         st_54 = self.st_proj((w_st * st_h).sum(dim=1))
@@ -835,6 +984,7 @@ class CleanMoE54StHeads(_SharedOutputHeadsMixin):
             fastmtt_v2_feat,
             vtx_dict=vtx_dict,
             fmpe_post_stats=fmpe_post_stats,
+            anchor_aniso_feat=anchor_aniso_feat,
         )
         out["z_event_trunk"] = h_out
         out["router_z_loss"] = router_z_loss

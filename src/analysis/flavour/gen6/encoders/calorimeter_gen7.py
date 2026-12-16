@@ -102,6 +102,7 @@ class Gen7DAMPEDesat(nn.Module):
         tobit_frac_cap: float = 0.995,
         min_pt_sigma_gev: float = 0.50,
         max_desat_excess: float = 120.0,
+        gen741_scint3d: bool = False,
     ) -> None:
         super().__init__()
         self.sipm_npix = float(sipm_npix)
@@ -110,6 +111,7 @@ class Gen7DAMPEDesat(nn.Module):
         self.tobit_frac_cap = float(tobit_frac_cap)
         self.min_pt_sigma_gev = float(min_pt_sigma_gev)
         self.max_desat_excess = float(max_desat_excess)
+        self.gen741_scint3d = bool(gen741_scint3d)
 
         st_z, st_x0, st_lam, st_has_y = _default_station_geometry_54()
         bar_x = (SCINT_X_CENTER_MM - 0.5 * SCINT_WIDTH_MM) + (
@@ -129,6 +131,23 @@ class Gen7DAMPEDesat(nn.Module):
         self.register_buffer("_view_id_2", torch.tensor([0.0, 1.0], dtype=torch.float32).view(1, 2, 1, 1), persistent=False)
         self.register_buffer("_eye2", torch.eye(2, dtype=torch.float32).unsqueeze(0), persistent=False)
         self.register_buffer("_st_idx_54", torch.arange(54, dtype=torch.float32), persistent=False)
+        if self.gen741_scint3d:
+            # Static 360-ray (40 intercepts x 9 slopes) Hough/Radon gather tables over 54 stations
+            # Outer-3 bar side-wall cut (ch <= 2 | ch >= 37) matches |x - 77| > 180 mm & |y + 12| > 180 mm!
+            b0_arr = np.arange(SCINT_N_BARS, dtype=np.float64)
+            slopes_arr = np.array([-0.50, -0.35, -0.20, -0.10, 0.0, 0.10, 0.20, 0.35, 0.50], dtype=np.float64)
+            st_arr = np.arange(54, dtype=np.float64) - 27.0
+            ch_grid = np.rint(
+                b0_arr[:, None, None] + slopes_arr[None, :, None] * st_arr[None, None, :]
+            ).reshape(360, 54).astype(np.int64)
+            in_bounds = (ch_grid >= 0) & (ch_grid < SCINT_N_BARS)
+            ch_clamped = np.clip(ch_grid, 0, SCINT_N_BARS - 1)
+            is_edge = in_bounds & ((ch_clamped <= 2) | (ch_clamped >= SCINT_N_BARS - 3))
+            flat_idx = (np.arange(54, dtype=np.int64)[None, :] * SCINT_N_BARS + ch_clamped).reshape(-1)
+            self.register_buffer("_hough_ch_idx", torch.tensor(ch_clamped, dtype=torch.long), persistent=False)
+            self.register_buffer("_hough_in_bounds", torch.tensor(in_bounds, dtype=torch.bool), persistent=False)
+            self.register_buffer("_hough_is_edge", torch.tensor(is_edge, dtype=torch.bool), persistent=False)
+            self.register_buffer("_hough_flat_idx", torch.tensor(flat_idx, dtype=torch.long), persistent=False)
 
         # 16 tensor-core-aligned channels:
         # 11 base + [z_rel_start, rem_depth, rear_exit_frac, mc_provenance_id, prov_gated_rel_time]
@@ -475,7 +494,73 @@ class Gen7DAMPEDesat(nn.Module):
             e_hat_sum_mev = (st_e_shower_gev.sum(dim=-1) * 1000.0).clamp_min(0.0)
             cal_kin_vec_pred = cal_kin_vec_raw.float()
 
-        return {
+            cal_hough_mip_feat: torch.Tensor | None = None
+            if self.gen741_scint3d:
+                pe_flat_v = pe.reshape(bsz * 2 * n_st, 1, n_b)
+                core_pe = (F.avg_pool1d(pe_flat_v, kernel_size=3, stride=1, padding=1) * 3.0).reshape(bsz, 2, n_st, n_b)
+                wide_pe = (F.avg_pool1d(pe_flat_v, kernel_size=7, stride=1, padding=3) * 7.0).reshape(bsz, 2, n_st, n_b)
+                ring_pe = (wide_pe - core_pe).clamp_min(0.0)
+                iso_mip = (
+                    (pe >= 120.0)
+                    & (pe <= 1200.0)
+                    & (core_pe >= 150.0)
+                    & (core_pe <= 1600.0)
+                    & (ring_pe < 0.25 * core_pe)
+                    & valid_clean
+                ).float()
+                iso_dil = F.max_pool1d(
+                    iso_mip.reshape(bsz * 2 * n_st, 1, n_b), kernel_size=3, stride=1, padding=1
+                ).reshape(bsz, 2, n_st, n_b)
+                after_frs = (self._st_idx_54.view(1, 1, n_st) >= (frs.view(bsz, 1, 1) + 4.0)).float()
+                in_b_f = self._hough_in_bounds.unsqueeze(0).float()
+                edge_b = self._hough_is_edge.unsqueeze(0)
+                rear_m = (self._st_idx_54 >= 40.0).view(1, 1, n_st).float()
+                st_idx_row = self._st_idx_54.view(1, 1, n_st)
+
+                hit_x = (
+                    iso_dil[:, 0].reshape(bsz, n_st * n_b).index_select(1, self._hough_flat_idx).view(bsz, 360, n_st)
+                    * in_b_f
+                    * after_frs
+                )
+                hit_y = (
+                    iso_dil[:, 1].reshape(bsz, n_st * n_b).index_select(1, self._hough_flat_idx).view(bsz, 360, n_st)
+                    * in_b_f
+                    * after_frs
+                    * self.station_has_y.view(1, 1, n_st).float()
+                )
+                len_x = hit_x.sum(dim=-1)   # (B, 360)
+                len_y = hit_y.sum(dim=-1)   # (B, 360)
+                best_len_x = len_x.amax(dim=1)
+                best_len_y = len_y.amax(dim=1)
+                rear_len_x = (hit_x * rear_m).sum(dim=-1).amax(dim=1)
+                rear_len_y = (hit_y * rear_m).sum(dim=-1).amax(dim=1)
+
+                last_st_x = (hit_x * st_idx_row).amax(dim=-1)
+                last_st_y = (hit_y * st_idx_row).amax(dim=-1)
+                edge_last_x = (
+                    ((hit_x > 0.5) & edge_b & (st_idx_row >= (last_st_x.unsqueeze(-1) - 1.5))).float().sum(dim=-1) > 0.5
+                )
+                edge_last_y = (
+                    ((hit_y > 0.5) & edge_b & (st_idx_row >= (last_st_y.unsqueeze(-1) - 1.5))).float().sum(dim=-1) > 0.5
+                )
+                side_x = (((len_x >= 4.0) & (last_st_x < 49.0) & edge_last_x).float() * (len_x / 12.0).clamp(0.0, 1.0)).amax(dim=1)
+                side_y = (((len_y >= 4.0) & (last_st_y < 49.0) & edge_last_y).float() * (len_y / 12.0).clamp(0.0, 1.0)).amax(dim=1)
+                side_exit_score = torch.maximum(side_x, side_y)
+                rear_pen_52 = (st_pe[:, 52:].sum(dim=1) > 120.0).float()
+
+                cal_hough_mip_feat = torch.stack(
+                    [
+                        best_len_x / 54.0,
+                        best_len_y / 42.0,
+                        rear_len_x / 14.0,
+                        rear_len_y / 12.0,
+                        side_exit_score,
+                        rear_pen_52,
+                    ],
+                    dim=-1,
+                )
+
+        desat_ret: dict[str, torch.Tensor] = {
             "e_hat_grid": e_hat_grid,
             "e_floor_grid": e_floor,
             "e_hat_sum_mev": e_hat_sum_mev,
@@ -500,6 +585,9 @@ class Gen7DAMPEDesat(nn.Module):
             "cal_coarse_axis": cal_coarse_axis,
             "cal_front_bar_e": cal_front_bar_e,
         }
+        if cal_hough_mip_feat is not None:
+            desat_ret["cal_hough_mip_feat"] = cal_hough_mip_feat
+        return desat_ret
 
 
 class _Sparse2DBarSubShowerExtractor(nn.Module):
@@ -518,6 +606,7 @@ class _Sparse2DBarSubShowerExtractor(nn.Module):
         n_subclusters: int = 24,
         n_bar_top: int = 224,
         n_bar_rear: int = 32,
+        n_bar_mip: int = 0,
         n_heads: int = 4,
         dropout: float = 0.08,
     ) -> None:
@@ -527,7 +616,8 @@ class _Sparse2DBarSubShowerExtractor(nn.Module):
         self.n_sub = int(n_subclusters)
         self.n_bar_top = int(n_bar_top)
         self.n_bar_rear = int(n_bar_rear)
-        self.n_bar_cap = self.n_bar_top + self.n_bar_rear
+        self.n_bar_mip = int(n_bar_mip)
+        self.n_bar_cap = self.n_bar_top + self.n_bar_rear + self.n_bar_mip
         self.n_heads = n_heads if d_cal % n_heads == 0 else 4
         self.head_dim = d_cal // self.n_heads
 
@@ -610,13 +700,51 @@ class _Sparse2DBarSubShowerExtractor(nn.Module):
             is_rear = (st_flat >= 42) & val_flat & (~taken)
             score_rear = torch.where(is_rear, e_flat + 1e-3, neg_inf)
             _, idx_rear = torch.topk(score_rear, k=self.n_bar_rear, dim=1, largest=True)
+            val_rear = torch.gather(is_rear, 1, idx_rear)
 
-            sel_idx = torch.cat([idx_top, idx_rear], dim=1)  # (B, 256)
-            # Rear 32 slots MUST use `is_rear` validity so <32 rear-bar events never duplicate Station 0!
-            sel_val = torch.cat(
-                [torch.gather(val_flat, 1, idx_top), torch.gather(is_rear, 1, idx_rear)],
-                dim=1,
-            )  # (B, 256) bool
+            if self.n_bar_mip > 0:
+                # Bucket-3 (Gen7.4.1 G741-C): stratified 32 all-depth isolated MIP bars (st >= frs + 3, excl. top+rear)
+                pe_v = pe_f.reshape(bsz * 2 * n_st, 1, n_b)
+                core_p = (F.avg_pool1d(pe_v, kernel_size=3, stride=1, padding=1) * 3.0).reshape(bsz, 2, n_st, n_b)
+                wide_p = (F.avg_pool1d(pe_v, kernel_size=7, stride=1, padding=3) * 7.0).reshape(bsz, 2, n_st, n_b)
+                ring_p = (wide_p - core_p).clamp_min(0.0)
+                mip_iso_b = (
+                    (pe_f >= 120.0)
+                    & (pe_f <= 1200.0)
+                    & (core_p >= 150.0)
+                    & (core_p <= 1600.0)
+                    & (ring_p < 0.25 * core_p)
+                    & valid_grid
+                ).float().reshape(bsz, n_tot_bar)
+                taken2 = taken | torch.zeros_like(val_flat).scatter(1, idx_rear, val_rear)
+                bi_flat = (
+                    torch.arange(n_b, device=dev, dtype=torch.long)
+                    .view(1, 1, 1, n_b)
+                    .expand(bsz, 2, n_st, n_b)
+                    .reshape(bsz, n_tot_bar)
+                )
+                is_edge_b = ((bi_flat <= 2) | (bi_flat >= (n_b - 3))).float()
+                is_mip_cand = (
+                    (st_flat >= (first_real_st.long().unsqueeze(1) + 3))
+                    & val_flat
+                    & (~taken2)
+                    & (mip_iso_b > 0.5)
+                )
+                score_mip = torch.where(
+                    is_mip_cand,
+                    mip_iso_b * (1.0 + 0.02 * st_flat.float() + 0.4 * is_edge_b),
+                    neg_inf,
+                )
+                _, idx_mip = torch.topk(score_mip, k=self.n_bar_mip, dim=1, largest=True)
+                sel_idx = torch.cat([idx_top, idx_rear, idx_mip], dim=1)  # (B, 256)
+                sel_val = torch.cat(
+                    [torch.gather(val_flat, 1, idx_top), val_rear, torch.gather(is_mip_cand, 1, idx_mip)],
+                    dim=1,
+                )  # (B, 256) bool
+            else:
+                sel_idx = torch.cat([idx_top, idx_rear], dim=1)  # (B, 256)
+                # Rear 32 slots MUST use `is_rear` validity so <32 rear-bar events never duplicate Station 0!
+                sel_val = torch.cat([torch.gather(val_flat, 1, idx_top), val_rear], dim=1)  # (B, 256) bool
             sel_e = torch.gather(e_flat, 1, sel_idx) * sel_val.float()
             sel_sat = torch.gather(sat_grid.float().reshape(bsz, n_tot_bar), 1, sel_idx) * sel_val.float()
             sel_iso = torch.gather(bar_iso.reshape(bsz, n_tot_bar), 1, sel_idx) * sel_val.float()
@@ -720,6 +848,7 @@ class _Sparse2DBarSubShowerExtractor(nn.Module):
             wy_kb = w_be * (sel_vw == 1).float().unsqueeze(1)
             wx_s = wx_kb.sum(dim=-1)
             wy_s = wy_kb.sum(dim=-1)
+            has_y_slot = (wy_s > 1e-4).float()
             cx = torch.where(
                 wx_s > 1e-4,
                 (wx_kb * sel_x.unsqueeze(1)).sum(dim=-1) / wx_s.clamp_min(1e-4),
@@ -756,6 +885,7 @@ class _Sparse2DBarSubShowerExtractor(nn.Module):
             "cal_sub_w_mm": cal_sub_w_mm,
             "cal_sub_mask": cal_sub_mask,
             "cal_sub_type_probs": cal_sub_type_probs,
+            "cal_sub_has_y": has_y_slot,
         }
 
 
@@ -772,9 +902,14 @@ class Gen7Sparse2DBarSubShowerBackbone(nn.Module):
         n_subclusters: int = 64,
         n_heads: int = 4,
         dropout: float = 0.08,
+        gen74_elliptical_anchor: bool = False,
+        gen741_scint3d: bool = False,
     ) -> None:
         super().__init__()
         self.d_cal = int(d_cal)
+        self.gen74_elliptical_anchor = bool(gen74_elliptical_anchor)
+        self.gen741_scint3d = bool(gen741_scint3d)
+        self._use_bar_has_y = bool(self.gen74_elliptical_anchor or self.gen741_scint3d)
         d_2d = max(48, d_cal // 2)
         self.d_2d = d_2d
         self.n_heads = n_heads if d_cal % n_heads == 0 else 4
@@ -794,17 +929,35 @@ class Gen7Sparse2DBarSubShowerBackbone(nn.Module):
         self.x_out_norm = MaskedRMSNorm2D(d_2d)
         self.y_out_norm = MaskedRMSNorm2D(d_2d)
 
-        # Additive parallel 256-bar high-E core + rear-MIP branch (NEVER replaces full-bar station subclusters!)
-        self.bar_sub_extractor = _Sparse2DBarSubShowerExtractor(
-            d_2d=d_2d,
-            d_cal=d_cal,
-            n_subclusters=8,
-            n_bar_top=224,
-            n_bar_rear=32,
-            n_heads=self.n_heads,
-            dropout=dropout,
+        # Additive parallel 256-bar high-E core + rear-MIP (+ 32 all-depth iso-MIP under G741-C) branch
+        if self.gen741_scint3d:
+            k_bar = 16
+            k_st = max(1, int(n_subclusters) - k_bar)
+            self.bar_sub_extractor = _Sparse2DBarSubShowerExtractor(
+                d_2d=d_2d,
+                d_cal=d_cal,
+                n_subclusters=k_bar,
+                n_bar_top=192,
+                n_bar_rear=32,
+                n_bar_mip=32,
+                n_heads=self.n_heads,
+                dropout=dropout,
+            )
+        else:
+            k_st = int(n_subclusters)
+            self.bar_sub_extractor = _Sparse2DBarSubShowerExtractor(
+                d_2d=d_2d,
+                d_cal=d_cal,
+                n_subclusters=8,
+                n_bar_top=224,
+                n_bar_rear=32,
+                n_bar_mip=0,
+                n_heads=self.n_heads,
+                dropout=dropout,
+            )
+        self.bar_core_proj = nn.Linear(
+            d_cal + (7 if self._use_bar_has_y else 6), d_cal, bias=False
         )
-        self.bar_core_proj = nn.Linear(d_cal + 6, d_cal, bias=False)
 
         # All-54-station longitudinal BF16 SDPA encoder w/ QK-RMSNorm + Sandwich-RMSNorm + res_scale=0.2!
         self.st_proj = nn.Sequential(
@@ -840,10 +993,10 @@ class Gen7Sparse2DBarSubShowerBackbone(nn.Module):
         )
         self.st_final_norm = _RMSNorm(d_cal)
 
-        # Full-bar post-station sub-shower extractor (64 slots seeing 100% of bars & global 54-st RF!)
+        # Full-bar post-station sub-shower extractor (64 slots legacy; 48 slots + 16 2D-bar = 64 under G741-C!)
         self.sub_extractor = _SubShowerSlotExtractor(
             d_cal=d_cal,
-            n_subclusters=n_subclusters,
+            n_subclusters=k_st,
             n_heads=self.n_heads,
             dropout=dropout,
         )
@@ -913,14 +1066,14 @@ class Gen7Sparse2DBarSubShowerBackbone(nn.Module):
         bar_m_f = bar_aux["cal_sub_mask"].float()
         bar_w = bar_aux["cal_sub_e_mev"].float() * bar_m_f + 1e-4 * bar_m_f
         bar_w_norm = bar_w / bar_w.sum(dim=1, keepdim=True).clamp_min(1e-6)
-        bar_tok = torch.cat(
-            [
-                bar_aux["cal_sub_feat"].float(),
-                bar_aux["cal_sub_w_mm"].float() / 80.0,
-                bar_aux["cal_sub_type_probs"].float(),
-            ],
-            dim=-1,
-        )
+        bar_tok_parts = [
+            bar_aux["cal_sub_feat"].float(),
+            bar_aux["cal_sub_w_mm"].float() / 80.0,
+            bar_aux["cal_sub_type_probs"].float(),
+        ]
+        if self._use_bar_has_y:
+            bar_tok_parts.append(bar_aux["cal_sub_has_y"].float().unsqueeze(-1))
+        bar_tok = torch.cat(bar_tok_parts, dim=-1)
         z_bar_core = self.bar_core_proj((bar_tok * bar_w_norm.unsqueeze(-1)).sum(dim=1).to(hx.dtype))
 
         # 2. Full-bar 54-station readout -> Sandwich/QK-Norm BF16 SDPA
@@ -992,6 +1145,15 @@ class Gen7Sparse2DBarSubShowerBackbone(nn.Module):
             sub_out["cal_sub_type_probs"] = F.softmax(sub_type_logits.float(), dim=-1)
         # Keep sub_type_head DDP-live even on partial ablations where legacy fusion omits cal_sub_type_probs
         sub_out["cal_sub_feat"] = sub_out["cal_sub_feat"] + 0.0 * sub_out["cal_sub_type_probs"].sum().to(sub_out["cal_sub_feat"].dtype)
+        if self.gen741_scint3d:
+            # Promote 16 2D-bar sub-shower slots directly into cal_sub_* (16 + 48 = 64 exact tokens -> 0% fusion overhead!)
+            sub_dt = sub_out["cal_sub_feat"].dtype
+            sub_out["cal_sub_feat"] = torch.cat([bar_aux["cal_sub_feat"].to(sub_dt), sub_out["cal_sub_feat"]], dim=1)
+            sub_out["cal_sub_xyz_mm"] = torch.cat([bar_aux["cal_sub_xyz_mm"], sub_out["cal_sub_xyz_mm"]], dim=1)
+            sub_out["cal_sub_e_mev"] = torch.cat([bar_aux["cal_sub_e_mev"], sub_out["cal_sub_e_mev"]], dim=1)
+            sub_out["cal_sub_w_mm"] = torch.cat([bar_aux["cal_sub_w_mm"], sub_out["cal_sub_w_mm"]], dim=1)
+            sub_out["cal_sub_mask"] = torch.cat([bar_aux["cal_sub_mask"], sub_out["cal_sub_mask"]], dim=1)
+            sub_out["cal_sub_type_probs"] = torch.cat([bar_aux["cal_sub_type_probs"], sub_out["cal_sub_type_probs"]], dim=1)
         sub_out["st_h"] = st_h
         sub_out["st_xyz_mm"] = st_xyz_mm
         sub_out["st_valid"] = st_valid
@@ -1008,17 +1170,25 @@ class Gen7CalorimeterEncoder(nn.Module):
         n_layers: int = 2,
         n_cal_subclusters: int = 64,
         dropout: float = 0.08,
+        gen74_elliptical_anchor: bool = False,
+        gen74_hgpflow_mu_iso: bool = False,
+        gen741_scint3d: bool = False,
     ) -> None:
         super().__init__()
         self.d_cal = int(d_cal)
         self.n_cal_subclusters = int(n_cal_subclusters)
+        self.gen74_elliptical_anchor = bool(gen74_elliptical_anchor)
+        self.gen74_hgpflow_mu_iso = bool(gen74_hgpflow_mu_iso)
+        self.gen741_scint3d = bool(gen741_scint3d)
 
-        self.desat = Gen7DAMPEDesat(d_hidden=48)
+        self.desat = Gen7DAMPEDesat(d_hidden=48, gen741_scint3d=self.gen741_scint3d)
         self.backbone = Gen7Sparse2DBarSubShowerBackbone(
             d_cal=d_cal,
             n_layers=n_layers,
             n_subclusters=n_cal_subclusters,
             dropout=dropout,
+            gen74_elliptical_anchor=self.gen74_elliptical_anchor,
+            gen741_scint3d=self.gen741_scint3d,
         )
         self.micro_topo_predictor = CalMicroTopologyPredictor(d_cal=d_cal, d_hidden=96, out_dim=5)
         self.st_gate_attn = nn.Sequential(_RMSNorm(d_cal), nn.Linear(d_cal, 2))
@@ -1034,6 +1204,14 @@ class Gen7CalorimeterEncoder(nn.Module):
         self.shared_proj = nn.Sequential(nn.Linear(d_cal * 2, d_cal), _RMSNorm(d_cal))
         self.unique_proj = nn.Sequential(nn.Linear(d_cal * 2, d_cal), _RMSNorm(d_cal))
         self.cal_aux_head = nn.Sequential(_RMSNorm(d_cal * 2), nn.Linear(d_cal * 2, 7))
+        if self.gen741_scint3d:
+            # Output-only 4D calorimeter physics aux head (NEVER fed into global_ctx_proj!)
+            self.cal_phys_aux_head = nn.Sequential(
+                _RMSNorm(d_cal * 2),
+                nn.Linear(d_cal * 2, 64),
+                nn.SiLU(),
+                nn.Linear(64, 4),
+            )
         # Physics-anchored residual refinement logit blending cos_phi_eH and cos_phi_mipH when has_inbore_muon == 0
         self.cos_lH_gate = nn.Linear(3, 1)
         nn.init.zeros_(self.cos_lH_gate.weight)
@@ -1240,9 +1418,11 @@ class Gen7CalorimeterEncoder(nn.Module):
         g_cat = torch.cat([st_pool, sub_pool], dim=-1)
         z_cal_s = self.shared_proj(g_cat)
         z_cal_u = self.unique_proj(g_cat)
-        cal_logits7 = self.cal_aux_head(torch.cat([z_cal_s, z_cal_u], dim=-1)).float()
+        z_cal_cat = torch.cat([z_cal_s, z_cal_u], dim=-1)
+        cal_logits7 = self.cal_aux_head(z_cal_cat).float()
+        cal_phys_aux_4 = self.cal_phys_aux_head(z_cal_cat).float() if self.gen741_scint3d else None
 
-        return {
+        cal_ret: dict[str, torch.Tensor] = {
             "e_hat_grid": desat_out["e_hat_grid"],
             "e_floor_grid": desat_out["e_floor_grid"],
             "e_hat_sum_mev": desat_out["e_hat_sum_mev"],
@@ -1272,3 +1452,27 @@ class Gen7CalorimeterEncoder(nn.Module):
             "z_cal_s": z_cal_s,
             "z_cal_u": z_cal_u,
         }
+        if self.gen741_scint3d:
+            assert cal_phys_aux_4 is not None
+            cal_ret["cal_phys_aux_4"] = cal_phys_aux_4
+            cal_ret["cal_hough_mip_feat"] = desat_out["cal_hough_mip_feat"]
+        if self.gen74_hgpflow_mu_iso:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                pe_cln = desat_out["pe_clean_grid"].float().clamp_min(0.0) * desat_out["valid_clean_grid"].bool().float()
+                rear_pe = pe_cln[:, :, 42:, :]
+                rear_bar_cnt = (rear_pe > 15.0).float().sum(dim=(1, 2, 3))
+                rear_tot_pe = rear_pe.sum(dim=(1, 2, 3))
+                tot_pe_all = pe_cln.sum(dim=(1, 2, 3))
+                rear_e_frac = rear_tot_pe / tot_pe_all.clamp_min(1.0)
+                rear_pe_iso = rear_pe.amax(dim=-1).sum(dim=(1, 2)) / rear_tot_pe.clamp_min(1.0)
+                cal_ret["cos_non_inbore"] = cos_non_inbore
+                cal_ret["rear_mu_iso_feat4"] = torch.stack(
+                    [
+                        rear_bar_cnt / 300.0,
+                        rear_pe_iso,
+                        rear_e_frac,
+                        torch.log1p(rear_tot_pe) / 14.0,
+                    ],
+                    dim=-1,
+                )
+        return cal_ret

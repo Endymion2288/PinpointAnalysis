@@ -35,16 +35,13 @@ FORBIDDEN_SPLIT_TOKENS: frozenset[str] = frozenset({
 # Clean v3 sealed shards 100..149 (or any >=100) and sealed GENIE source chunks 016..028 (runs 10081..10084)
 _SEALED_SHARD_RE = re.compile(r'(?:^|/)shards/(\d+)(?:/|$)')
 _SEALED_GENIE_RE = re.compile(r'(?:^|[^0-9])1008[1-4][_/\\-]+0*(?:1[6-9]|2[0-8])(?:$|[^0-9])')
+_SEALED_SPLIT_TOKEN_RE = re.compile(r'(?<![a-z])(?:cal[_-]?a|cut[_-]?b)(?![a-z])')
 _SEALED_PATH_SEGMENTS = (
     '/sealed_truth_meta',
     '/input_sys_confirm',
     '/w3-12',
     '/unsealed',
     '/sealed/',
-    'cal_a',
-    'cal-a',
-    'cut_b',
-    'cut-b',
     'confirm200k',
     'calibration_catalog.parquet',
     'test_catalog.parquet',
@@ -138,6 +135,8 @@ def assert_unsealed_path(path: str | Path) -> Path:
     for seg in _SEALED_PATH_SEGMENTS:
         if seg in low:
             raise SealViolationError(f'Access to sealed path pattern {seg!r} is strictly forbidden: {raw}')
+    if _SEALED_SPLIT_TOKEN_RE.search(low) is not None:
+        raise SealViolationError(f'Access to sealed split token (cal_a/cut_b) is strictly forbidden: {raw}')
     # Also catch `/confirm` shard/prediction directories while allowing benign words like `confirmation` code only if not in results
     if re.search(r'(?:^|/)(?:confirm|test_split)(?:[/_.]|$)', low):
         raise SealViolationError(f'Access to sealed confirm/test path is strictly forbidden: {raw}')

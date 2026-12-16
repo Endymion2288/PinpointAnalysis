@@ -269,17 +269,18 @@ class _FastExitIPTCore(nn.Module):
             ep_start = torch.cumsum(ep_cnt, dim=0) - ep_cnt
 
             # Half 1: 16 closest to bore
-            key1 = qep_all.to(torch.float64) * 1e5 + qr_bore.to(torch.float64).clamp(0.0, 9e4)
+            qr_bore_safe = torch.nan_to_num(qr_bore.to(torch.float64), nan=9e4, posinf=9e4, neginf=0.0).clamp(0.0, 9e4)
+            key1 = qep_all.to(torch.float64) * 1e5 + qr_bore_safe
             ord1 = torch.argsort(key1, stable=True)
             ep1 = qep_all[ord1]
             rank1 = torch.arange(n_cl_tot, device=dev, dtype=torch.int64) - ep_start[ep1]
-            take1 = (ep1 < n_ep) & (rank1 < 16)
+            take1 = (ep1 < n_ep) & (rank1 >= 0) & (rank1 < 16)
             in_half1 = torch.zeros((n_cl_tot,), dtype=torch.bool, device=dev)
             in_half1.scatter_(0, ord1, take1)
 
             dst_ep1 = torch.where(take1, ep1, torch.full_like(ep1, n_ep))
             dst_sl1 = torch.where(take1, rank1, torch.full_like(rank1, k_h))
-            flat1 = dst_ep1 * (k_h + 1) + dst_sl1
+            flat1 = (dst_ep1 * (k_h + 1) + dst_sl1).clamp(0, buf_len - 1)
             ipt_x_buf.scatter_(0, flat1, x_mm[ord1])
             ipt_y_buf.scatter_(0, flat1, y_mm[ord1])
             ipt_ed_buf.scatter_(0, flat1, edep[ord1])
@@ -293,15 +294,16 @@ class _FastExitIPTCore(nn.Module):
             ep_cnt2.scatter_add_(0, qep2_all, torch.ones_like(qep2_all))
             ep_start2 = torch.cumsum(ep_cnt2, dim=0) - ep_cnt2
 
-            key2 = qep2_all.to(torch.float64) * 1e5 + (5e4 - r_iso_approx.to(torch.float64).clamp(0.0, 4e4))
+            r_iso_safe = torch.nan_to_num(r_iso_approx.to(torch.float64), nan=0.0, posinf=4e4, neginf=0.0).clamp(0.0, 4e4)
+            key2 = qep2_all.to(torch.float64) * 1e5 + (5e4 - r_iso_safe)
             ord2 = torch.argsort(key2, stable=True)
             ep2 = qep2_all[ord2]
             rank2 = torch.arange(n_cl_tot, device=dev, dtype=torch.int64) - ep_start2[ep2]
-            take2 = (ep2 < n_ep) & (rank2 < 16)
+            take2 = (ep2 < n_ep) & (rank2 >= 0) & (rank2 < 16)
 
             dst_ep2 = torch.where(take2, ep2, torch.full_like(ep2, n_ep))
             dst_sl2 = torch.where(take2, 16 + rank2, torch.full_like(rank2, k_h))
-            flat2 = dst_ep2 * (k_h + 1) + dst_sl2
+            flat2 = (dst_ep2 * (k_h + 1) + dst_sl2).clamp(0, buf_len - 1)
             ipt_x_buf.scatter_(0, flat2, x_mm[ord2])
             ipt_y_buf.scatter_(0, flat2, y_mm[ord2])
             ipt_ed_buf.scatter_(0, flat2, edep[ord2])
@@ -622,6 +624,7 @@ class FastExitIPTIntermEncoder(nn.Module):
             "ipt_trk_xyz_mm": torch.zeros((bsz, self.n_ipt_out, 3), dtype=torch.float32, device=dev),
             "ipt_trk_dir": torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32, device=dev).view(1, 1, 3).expand(bsz, self.n_ipt_out, 3).clone(),
             "ipt_trk_mask": torch.zeros((bsz, self.n_ipt_out), dtype=torch.bool, device=dev),
+            "n_ipt_cl": torch.zeros((bsz,), dtype=torch.float32, device=dev),
         }
 
     def forward(
@@ -669,6 +672,9 @@ class FastExitIPTIntermEncoder(nn.Module):
             s_mask = spec_out["spec_mask"].bool()
             s_cov_xy = spec_out["spec_cov_xy"].float()
             s_cov_txty = spec_out["spec_cov_txty"].float()
+            n_ipt_cl = torch.zeros((bsz,), dtype=torch.float32, device=dev)
+            n_ipt_cl.scatter_add_(0, cl_ev, ((pl >= 12) & (edep >= 0.24)).float())
+            n_ipt_cl = n_ipt_cl * down_f
 
         (
             trk_state_ipt,
@@ -700,6 +706,7 @@ class FastExitIPTIntermEncoder(nn.Module):
             "ipt_trk_xyz_mm": ipt_trk_xyz_mm,
             "ipt_trk_dir": ipt_trk_dir,
             "ipt_trk_mask": ipt_trk_mask,
+            "n_ipt_cl": n_ipt_cl,
         }
 
 
@@ -1039,9 +1046,9 @@ class Gen7PTv3Backbone(nn.Module):
         rel = xyz_mm.float() - va_cl
         # Preserve signed upstream dz on earliest vertex plane `first_si_vis` (matches silicon_fullpix.py:1290!)
         dz = torch.where(rel[:, 2].abs() > 10.0, rel[:, 2], torch.full_like(rel[:, 2], 30.01))
-        rx = (rel[:, 0] / dz).clamp(-0.5, 0.5)
-        ry = (rel[:, 1] / dz).clamp(-0.5, 0.5)
-        rz = ((xyz_mm[:, 2].float() + 3000.0) / 1400.0).clamp(0.0, 1.0)
+        rx = torch.nan_to_num(rel[:, 0] / dz, nan=0.0, posinf=0.5, neginf=-0.5).clamp(-0.5, 0.5)
+        ry = torch.nan_to_num(rel[:, 1] / dz, nan=0.0, posinf=0.5, neginf=-0.5).clamp(-0.5, 0.5)
+        rz = torch.nan_to_num((xyz_mm[:, 2].float() + 3000.0) / 1400.0, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
 
         # 3D ray-Morton Z-order key strictly partitioned by event id
         qx = ((rx + 0.5) * 1023.0).to(torch.int64)
@@ -1379,6 +1386,28 @@ class Gen7BilloirNDIVE(nn.Module):
         dv_new, cov = self._solve_spd_3x3_cofactor_fp32(mat, rhs)
         return dv_new.clamp(-250.0, 250.0), cov
 
+    def compute_muon_mcs_var_fp32(
+        self,
+        z_pv: torch.Tensor,
+        p_mu_gev: torch.Tensor,
+        z_exit_mm: float = -1675.0,
+    ) -> torch.Tensor:
+        """Exact 105-slab FP64 Highland-MCS transverse variance [mm^2] for a muon from `z_pv` to `z_exit_mm`."""
+        z0_d = z_pv.to(torch.float64)
+        z1_d = torch.maximum(z0_d, torch.full_like(z0_d, float(z_exit_mm)))
+        u0 = z0_d - float(_SLAB_Z_ORG_MM)
+        u1 = z1_d - float(_SLAB_Z_ORG_MM)
+        f0_all, f1_all, f2_all = self._eval_antiderivatives(torch.stack([u0, u1], dim=0))
+        m0 = (f0_all[1] - f0_all[0]).clamp_min(0.0)
+        m1 = f1_all[1] - f1_all[0]
+        m2 = f2_all[1] - f2_all[0]
+        j_mu = (m2 - 2.0 * u0 * m1 + (u0 * u0) * m0).clamp_min(0.0)
+        tau = m0.clamp_min(1e-4)
+        hl_log = (1.0 + 0.038 * torch.log(tau)).clamp_min(0.25)
+        p_safe = p_mu_gev.to(torch.float64).clamp_min(1.0)
+        sig2 = ((float(HIGHLAND_COEFF_GEV) / p_safe) ** 2) * j_mu * (hl_log * hl_log)
+        return sig2.to(torch.float32)
+
     def forward(
         self,
         trk_feat: torch.Tensor,          # (N_act, M, d_si)
@@ -1388,6 +1417,8 @@ class Gen7BilloirNDIVE(nn.Module):
         trk_cov2: torch.Tensor,          # (N_act, M, 2, 2) float32
         trk_mask: torch.Tensor,          # (N_act, M) bool
         v_anchor_mm: torch.Tensor,       # (N_act, 3) float32
+        *,
+        cal_coarse_axis: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         # Strictly FP32 from top to bottom; caller (`Gen7VertexSiFrontend.forward`) wraps the call site
         # in outer `torch.amp.autocast(enabled=False)` so compiled `billoir_ndive` never toggles nested
@@ -1549,6 +1580,23 @@ class Gen7BilloirNDIVE(nn.Module):
         chi2_f = ((sf11 * ex_f * ex_f - 2.0 * sf01 * ex_f * ey_f + sf00 * ey_f * ey_f) / det_f).clamp(0.0, 1e5) * mask_f
         trk_ip_sig = torch.sqrt(chi2_f + 1e-8) * mask_f
 
+        # Gen7.4: Exact fixed-target 3D PCA lifetime-signed IP significance using pure-observable shower slope:
+        # For a downstream decay at L_z = z_SV - V_z > 0 along jet slope (tx_jet, ty_jet),
+        # transverse intercept at z = V_z is (ex, ey) = L_z * (tx_jet - tx, ty_jet - ty), so
+        # ex*(tx_jet - tx) + ey*(ty_jet - ty) = +L_z * ||t_jet - t_trk||^2 (+1 downstream, -1 upstream),
+        # exact even for on-axis jets t_jet=(0,0) and tracks with t_trk > t_jet!
+        tr_den = mask_f.sum(dim=1).clamp_min(1.0)
+        tr_dir_xy = torch.stack([(tx * mask_f).sum(dim=1) / tr_den, (ty * mask_f).sum(dim=1) / tr_den], dim=-1)
+        if cal_coarse_axis is not None:
+            ax_xy = cal_coarse_axis[:, 3:5].float()
+            ax_fin = torch.isfinite(ax_xy).all(dim=-1, keepdim=True)
+            raw_jet_xy = torch.where(ax_fin, torch.nan_to_num(ax_xy, nan=0.0, posinf=0.0, neginf=0.0), tr_dir_xy)
+        else:
+            raw_jet_xy = tr_dir_xy
+        proj_jet = ex_f * (raw_jet_xy[:, 0:1] - tx) + ey_f * (raw_jet_xy[:, 1:2] - ty)
+        sign_d0 = torch.where(proj_jet >= 0.0, torch.ones_like(proj_jet), -torch.ones_like(proj_jet))
+        trk_signed_ip_sig = sign_d0 * trk_ip_sig
+
         # 3. 3 Kink slots (6..8) via centered skew-line intersection + 105-slab material LLR
         par_lg = self.kink_parent_head(h_sv).float()
         dau_lg = self.kink_daughter_head(h_sv).float()
@@ -1648,6 +1696,7 @@ class Gen7BilloirNDIVE(nn.Module):
             "kink_slots_feat": kink_slots_feat,
             "trk_ip_um": trk_ip_um,
             "trk_ip_sig": trk_ip_sig,
+            "trk_signed_ip_sig": trk_signed_ip_sig,
             "trk_logE_post": trk_logE_post,
             "ndive_pv_mm": v_pv,
             "ndive_scale_pv_mm": ndive_scale_pv,
@@ -1733,13 +1782,14 @@ class _Gen7RepulsiveVertexSubhitCrossAttn(nn.Module):
         counts = torch.zeros((n_act_s,), dtype=torch.int64, device=dev)
         counts.scatter_add_(0, cl_ev, torch.ones_like(cl_ev))
         starts = torch.cumsum(counts, dim=0) - counts
-        key = cl_ev.to(torch.float64) * 1e4 + (1.0 - w_phys.float().to(torch.float64).clamp(0.0, 1.0)) * 1e3
+        w_phys_safe = torch.nan_to_num(w_phys.float(), nan=0.0, posinf=1.0, neginf=0.0).to(torch.float64).clamp(0.0, 1.0)
+        key = cl_ev.to(torch.float64) * 1e4 + (1.0 - w_phys_safe) * 1e3
         order = torch.argsort(key, stable=True)
         ev_s = cl_ev[order]
         rank = torch.arange(n_cl, device=dev, dtype=torch.int64) - starts[ev_s]
-        keep = rank < k_cap
+        keep = (rank >= 0) & (rank < k_cap)
         dr_safe = torch.where(keep, rank, torch.full_like(rank, k_cap))
-        flat_dst = ev_s * (k_cap + 1) + dr_safe
+        flat_dst = (ev_s * (k_cap + 1) + dr_safe).clamp(0, n_act_s * (k_cap + 1) - 1)
 
         kv_emb_buf = torch.zeros((n_act_s * (k_cap + 1), self.d_si), dtype=dtype, device=dev)
         kv_xyz_buf = torch.zeros((n_act_s * (k_cap + 1), 3), dtype=torch.float32, device=dev)
@@ -1811,6 +1861,7 @@ class _Gen7MaskFormerTrackHead(nn.Module):
         n_heads: int = 4,
         kv_cap: int = 256,
         dropout: float = 0.08,
+        clamp_logit_bias_floor: float | None = None,
     ) -> None:
         super().__init__()
         self.d_si = int(d_si)
@@ -1819,6 +1870,7 @@ class _Gen7MaskFormerTrackHead(nn.Module):
         self.n_heads = n_heads if d_si % n_heads == 0 else 4
         self.head_dim = d_si // self.n_heads
         self.kv_cap = max(int(kv_cap), self.n_trk_slots)
+        self._logit_bias_floor = float(clamp_logit_bias_floor) if clamp_logit_bias_floor is not None else None
 
         self.seed_proj = nn.Sequential(_RMSNorm(d_si), nn.Linear(d_si, d_si), _RMSNorm(d_si))
         self.slot_pos_emb = nn.Parameter(torch.randn(1, self.n_trk_slots, d_si) * 0.02)
@@ -1871,20 +1923,23 @@ class _Gen7MaskFormerTrackHead(nn.Module):
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             in_vtx = (cl_pl <= 11).float()
             pl_f = cl_pl.float().clamp(0.0, 14.0)
-            seed_prio = (
+            seed_prio = torch.nan_to_num(
                 in_vtx * 100.0
                 + (14.0 - pl_f) * 2.0
                 + torch.log1p(edep_mip.float().clamp_min(0.0))
-                + w_phys.detach().float().clamp(0.0, 1.0) * 2.0
+                + w_phys.detach().float().clamp(0.0, 1.0) * 2.0,
+                nan=0.0,
+                posinf=499.0,
+                neginf=0.0,
             ).clamp(0.0, 499.0)
             sort_key = cl_ev.to(torch.float64) * 1e4 + (500.0 - seed_prio.to(torch.float64))
 
         order = torch.argsort(sort_key, stable=True)
         ev_s = cl_ev[order]
         rank = torch.arange(n_cl, device=dev, dtype=torch.int64) - starts[ev_s]
-        keep = rank < k_cap
+        keep = (rank >= 0) & (rank < k_cap)
         dr_safe = torch.where(keep, rank, torch.full_like(rank, k_cap))
-        flat_dst = ev_s * (k_cap + 1) + dr_safe
+        flat_dst = (ev_s * (k_cap + 1) + dr_safe).clamp(0, n_act_s * (k_cap + 1) - 1)
 
         kv_emb_buf = torch.zeros((n_act_s * (k_cap + 1), self.d_si), dtype=dtype, device=dev)
         kv_val_buf = torch.zeros((n_act_s * (k_cap + 1),), dtype=torch.bool, device=dev)
@@ -1923,7 +1978,12 @@ class _Gen7MaskFormerTrackHead(nn.Module):
             c_proto = F.normalize(cl_trk_emb.float(), dim=-1, eps=1e-6)                 # (N_cl, 32)
             cos_sim = torch.einsum("nd,nmd->nm", c_proto, q_proto[cl_ev])               # (N_cl, M_trk)
             scale = torch.exp(self.logit_scale.float().clamp(0.0, math.log(25.0)))
-            trk_mask_logits = cos_sim * scale + self.logit_bias.float()
+            bias_eff = (
+                self.logit_bias.float().clamp_min(self._logit_bias_floor)
+                if self._logit_bias_floor is not None
+                else self.logit_bias.float()
+            )
+            trk_mask_logits = cos_sim * scale + bias_eff
 
         return trk_mask_logits, q_trk
 
@@ -1940,21 +2000,43 @@ class Gen7VertexSiFrontend(nn.Module):
         n_ptv3_blocks: int = 3,
         min_scale_mm: float = 0.0025,
         dropout: float = 0.08,
+        gen74_uncollapse_si_slots: bool = False,
+        gen74_si_muon_d0_preshower: bool = False,
+        gen741_siclean: bool = False,
     ) -> None:
         super().__init__()
         self.d_si = int(d_si)
         self.n_trk_slots = int(n_trk_slots)
         self.min_scale_mm = float(min_scale_mm)
+        self.gen74_uncollapse_si_slots = bool(gen74_uncollapse_si_slots)
+        self.gen74_si_muon_d0_preshower = bool(gen74_si_muon_d0_preshower)
+        self.gen741_siclean = bool(gen741_siclean)
+        self._use_gn2_aux = bool(self.gen74_uncollapse_si_slots or self.gen741_siclean)
+        self._use_si_muon_d0_preshower = bool(self.gen74_si_muon_d0_preshower or self.gen741_siclean)
 
         self.register_buffer("_pix_z_15", torch.tensor(_PIXEL_Z_15_NP, dtype=torch.float32), persistent=False)
         self.register_buffer("_pix_x0_15", torch.tensor(_PIXEL_X0_15_NP, dtype=torch.float32), persistent=False)
 
         self.stamp_net = Gen7SmartPixStampNet(morph_dim=32)
-        # Cluster input: 32 (morph_emb) + 12 (geom + raw morph) = 44
-        self.ptv3 = Gen7PTv3Backbone(in_dim=44, d_si=d_si, n_blocks=n_ptv3_blocks, window_size=64, dropout=dropout)
+        # Cluster input: 32 (morph_emb) + 12 (geom + raw morph) [+ 8 plane-density context if gen741_siclean]
+        _ptv3_in_dim = 52 if self.gen741_siclean else 44
+        self.ptv3 = Gen7PTv3Backbone(in_dim=_ptv3_in_dim, d_si=d_si, n_blocks=n_ptv3_blocks, window_size=64, dropout=dropout)
 
         # Cluster auxiliary heads (denoiser, SRD, origin, track embedding, kink surprise)
         self.w_phys_head = nn.Linear(d_si, 1)
+        if self.gen741_siclean:
+            # Gen7.4.1 G741-A: Exact step-0 non-collapse bias=+ln(12) plus dedicated plane-density residual MLP
+            # (zero-init final layer preserves exact step-0 +ln(12) while avoiding 16:1 RMSNorm dilution by sub_emb!)
+            nn.init.constant_(self.w_phys_head.bias, math.log(12.0))
+            self.w_phys_dens_head = nn.Sequential(
+                nn.Linear(8, 32),
+                nn.SiLU(),
+                nn.Linear(32, 1),
+            )
+            nn.init.zeros_(self.w_phys_dens_head[-1].weight)
+            nn.init.zeros_(self.w_phys_dens_head[-1].bias)
+        elif self.gen74_uncollapse_si_slots:
+            nn.init.constant_(self.w_phys_head.bias, 1.0)
         self.srd_head = nn.Linear(d_si, 1)
         self.cl_origin_head = nn.Linear(d_si, 5)
         self.cl_trk_emb_head = nn.Linear(d_si, 32, bias=False)
@@ -1968,12 +2050,24 @@ class Gen7VertexSiFrontend(nn.Module):
             n_heads=4,
             kv_cap=256,
             dropout=dropout,
+            clamp_logit_bias_floor=(-6.0 if self._use_gn2_aux else None),
         )
         self.trk_slot_pre_norm = _RMSNorm(d_si)
         self.trk_slot_ffn = _swiglu_mlp(d_si, mult=2, dropout=dropout)
         self.trk_slot_res = nn.Parameter(torch.full((d_si,), 0.25))
         self.trk_slot_norm = _RMSNorm(d_si)
         self.trk_exist_head = nn.Linear(d_si, 1)
+        if self.gen74_uncollapse_si_slots:
+            # Legacy Gen7.4 GN2 5-way track-origin + prompt-muon auxiliary heads & residual fusion
+            self.trk_origin_head = nn.Linear(d_si, 5)
+            self.trk_is_mu_head = nn.Linear(d_si, 1)
+            self.trk_gn2_res_proj = nn.Linear(6, d_si)
+            nn.init.normal_(self.trk_gn2_res_proj.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.trk_gn2_res_proj.bias)
+        elif self.gen741_siclean:
+            # Gen7.4.1 G741-A: Strictly output-only ATLAS-GN2 auxiliary heads (NO trk_gn2_res_proj re-injection!)
+            self.trk_origin_head = nn.Linear(d_si, 5)
+            self.trk_is_mu_head = nn.Linear(d_si, 1)
 
         # Highland-MCS earliest-2-plane centered-FP32 analytical Billoir/NDIVE
         self.billoir_ndive = Gen7BilloirNDIVE(d_si=d_si, min_scale_mm=min_scale_mm)
@@ -1987,6 +2081,15 @@ class Gen7VertexSiFrontend(nn.Module):
         self.shared_proj = nn.Sequential(_RMSNorm(d_si * 2), nn.Linear(d_si * 2, d_si), _RMSNorm(d_si))
         self.unique_proj = nn.Sequential(_RMSNorm(d_si * 2), nn.Linear(d_si * 2, d_si), _RMSNorm(d_si))
         self.f30_aux_head = nn.Sequential(_RMSNorm(d_si * 2), nn.Linear(d_si * 2, 7))
+        if self._use_si_muon_d0_preshower:
+            self.muon_preshower_proj = nn.Sequential(
+                _RMSNorm(18),
+                nn.Linear(18, d_si),
+                nn.SiLU(),
+                nn.Linear(d_si, d_si),
+                _RMSNorm(d_si),
+            )
+            self.muon_preshower_scale = nn.Parameter(torch.full((d_si,), 0.25))
 
     @classmethod
     def from_config(cls, cfg: Gen6Config) -> "Gen7VertexSiFrontend":
@@ -1997,6 +2100,9 @@ class Gen7VertexSiFrontend(nn.Module):
             n_ptv3_blocks=n_blocks,
             min_scale_mm=float(cfg.ndive_sigma_reg_min_mm),
             dropout=float(cfg.dropout),
+            gen74_uncollapse_si_slots=bool(getattr(cfg, "gen74_uncollapse_si_slots", False)),
+            gen74_si_muon_d0_preshower=bool(getattr(cfg, "gen74_si_muon_d0_preshower", False)),
+            gen741_siclean=bool(getattr(cfg, "gen741_siclean", False)),
         )
 
     def _fit_earliest_2plane_tracks_fp32(
@@ -2111,7 +2217,10 @@ class Gen7VertexSiFrontend(nn.Module):
         cal_front_bar_e: torch.Tensor | None = None,
         spec_out: Mapping[str, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
-        del cal_front_bar_e, spec_out
+        if not self._use_si_muon_d0_preshower:
+            del cal_front_bar_e, spec_out
+            cal_front_bar_e = None
+            spec_out = None
         cl_ptr = batch["batch_cl_ptr"]
         n_act = int(cl_ptr.shape[0]) - 1
         dev = cl_ptr.device
@@ -2123,7 +2232,7 @@ class Gen7VertexSiFrontend(nn.Module):
 
         if n_act <= 0 or n_cl == 0:
             n_out = max(n_act, 0)
-            return {
+            empty_ret: dict[str, torch.Tensor] = {
                 "w_phys": torch.empty((0,), dtype=torch.float32, device=dev),
                 "clean_cl_mask": torch.empty((0,), dtype=torch.bool, device=dev),
                 "srd_plane_logits": torch.empty((0,), dtype=torch.float32, device=dev),
@@ -2159,6 +2268,17 @@ class Gen7VertexSiFrontend(nn.Module):
                 "z_si_s": torch.zeros((n_out, self.d_si), dtype=dtype, device=dev),
                 "z_si_u": torch.zeros((n_out, self.d_si), dtype=dtype, device=dev),
             }
+            if self._use_gn2_aux:
+                empty_ret["w_phys_logits"] = torch.empty((0,), dtype=torch.float32, device=dev)
+                empty_ret["trk_origin_logits"] = torch.zeros((n_out, m_trk, 5), dtype=torch.float32, device=dev)
+                empty_ret["trk_is_mu_logit"] = torch.zeros((n_out, m_trk), dtype=torch.float32, device=dev)
+                empty_ret["trk_signed_ip_sig"] = torch.zeros((n_out, m_trk), dtype=torch.float32, device=dev)
+                if self.gen74_uncollapse_si_slots:
+                    empty_ret["trk_gn2_probs"] = torch.zeros((n_out, m_trk, 6), dtype=torch.float32, device=dev)
+            if self._use_si_muon_d0_preshower:
+                empty_ret["si_muon_d0_feat"] = torch.zeros((n_out, 8), dtype=torch.float32, device=dev)
+                empty_ret["si_preshower_feat"] = torch.zeros((n_out, 10), dtype=torch.float32, device=dev)
+            return empty_ret
 
         cl_ev = _derive_ev_idx_from_ptr(cl_ptr.long(), n_cl)
         cl_pl = batch["cl_plane"].to(device=dev, dtype=torch.long).clamp(0, 14)
@@ -2202,11 +2322,80 @@ class Gen7VertexSiFrontend(nn.Module):
             ],
             dim=-1,
         )  # (N_cl, 12)
-        cl_in = torch.cat([sub_morph, geom12], dim=-1).to(dtype)
+        density8: torch.Tensor | None = None
+        if self.gen741_siclean:
+            # Pure-observable per-event plane-density & shower-growth context (O(N) scatter_add_, zero sync!):
+            # breaks PTv3 W=64 local horizon on 3200-cluster tungsten showers (single log1p(pl_cnt) alone=0.83 AUROC!)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                ep_idx = cl_ev * 15 + cl_pl                                      # (N_cl,) in [0, n_act*15)
+                pl_cnt_grid = torch.zeros((n_act * 15,), dtype=torch.float32, device=dev)
+                pl_cnt_grid.scatter_add_(0, ep_idx, torch.ones((n_cl,), dtype=torch.float32, device=dev))
+                pl_cnt_2d = pl_cnt_grid.view(n_act, 15)                          # (n_act, 15)
+                ev_cnt_1d = pl_cnt_2d.sum(dim=1).clamp_min(1.0)                  # (n_act,)
+                pl_ids_15 = torch.arange(15, dtype=torch.float32, device=dev).view(1, 15)
+                first_pl_ev = torch.where(
+                    pl_cnt_2d > 0.5, pl_ids_15, torch.full_like(pl_cnt_2d, 14.0)
+                ).amin(dim=1)                                                    # (n_act,)
+                xyz_d = sub_xyz.detach().float()
+                sx_grid = torch.zeros((n_act * 15,), dtype=torch.float32, device=dev)
+                sy_grid = torch.zeros((n_act * 15,), dtype=torch.float32, device=dev)
+                sx_grid.scatter_add_(0, ep_idx, xyz_d[:, 0])
+                sy_grid.scatter_add_(0, ep_idx, xyz_d[:, 1])
+                pl_cnt_safe = pl_cnt_grid.clamp_min(1.0)
+                cx_ep = sx_grid / pl_cnt_safe
+                cy_ep = sy_grid / pl_cnt_safe
+                dx_pl = xyz_d[:, 0] - cx_ep[ep_idx]
+                dy_pl = xyz_d[:, 1] - cy_ep[ep_idx]
+                r_pl = torch.sqrt((dx_pl * dx_pl + dy_pl * dy_pl).clamp_min(0.0) + 1e-4)
+                pl_prev_2d = F.pad(pl_cnt_2d[:, :-1], (1, 0), value=0.0)
+                pl_next_2d = F.pad(pl_cnt_2d[:, 1:], (0, 1), value=0.0)
+                pl_cnt_cl = pl_cnt_grid[ep_idx]
+                ev_cnt_cl = ev_cnt_1d[cl_ev]
+                dpl_cl = (cl_pl.float() - first_pl_ev[cl_ev]).clamp_min(0.0)
+                density8 = torch.stack(
+                    [
+                        cl_pl.float() / 14.0,
+                        dpl_cl / 14.0,
+                        torch.log1p(pl_cnt_cl) / 8.0,
+                        torch.log1p(ev_cnt_cl) / 9.0,
+                        pl_cnt_cl / ev_cnt_cl,
+                        torch.log1p(r_pl) / 4.0,
+                        torch.log1p(pl_prev_2d.reshape(-1)[ep_idx]) / 8.0,
+                        torch.log1p(pl_next_2d.reshape(-1)[ep_idx]) / 8.0,
+                    ],
+                    dim=-1,
+                )  # (N_cl, 8) float32
+            cl_in = torch.cat([sub_morph, geom12, density8], dim=-1).to(dtype)
+        else:
+            cl_in = torch.cat([sub_morph, geom12], dim=-1).to(dtype)
         sub_emb = self.ptv3(cl_in, sub_xyz, morph[:, 5], cl_ev, v_anchor_mm)
 
-        w_phys = torch.sigmoid(self.w_phys_head(sub_emb).squeeze(-1).float())
-        clean_cl_mask = w_phys > 0.25
+        w_phys_logits_out: torch.Tensor | None = None
+        if self.gen741_siclean:
+            # Gen7.4.1 G741-A: Bayes-calibrated w_phys (pos_weight=12.0 prior offset ln(12)):
+            #   w_phys     = sigmoid(ell - ln(12)) -> calibrated p(x) (0.50 at step 0, 0.004 clutter, 0.80 vtx trk)
+            #   w_phys_trk = sigmoid(ell).detach() -> 12x odds-boosted track weight (0.92 at step 0, 0.21>>0.08 at
+            #                                         unseparated prior p=0.022 preventing step-50 collapse,
+            #                                         0.046<0.08 on converged clutter p=0.004, 0.68..0.98 on vtx trk;
+            #                                         detached so main l0_rnla/l1_vtx cannot hijack denoiser supervision!)
+            assert density8 is not None
+            _ln12 = math.log(12.0)
+            w_phys_logits_out = (
+                self.w_phys_head(sub_emb).squeeze(-1).float()
+                + self.w_phys_dens_head(density8.to(dtype)).squeeze(-1).float()
+            )
+            w_phys = torch.sigmoid(w_phys_logits_out - _ln12)
+            w_phys_trk_in = torch.sigmoid(w_phys_logits_out).detach()
+            clean_cl_mask = w_phys > 0.10
+        elif self.gen74_uncollapse_si_slots:
+            w_phys_logits_out = self.w_phys_head(sub_emb).squeeze(-1).float() + 6.0 * (morph[:, 5].float() - 0.35)
+            w_phys = torch.sigmoid(w_phys_logits_out)
+            w_phys_trk_in = w_phys
+            clean_cl_mask = w_phys > 0.25
+        else:
+            w_phys = torch.sigmoid(self.w_phys_head(sub_emb).squeeze(-1).float())
+            w_phys_trk_in = w_phys
+            clean_cl_mask = w_phys > 0.25
         srd_plane_logits = self.srd_head(sub_emb).squeeze(-1).float()
         cl_origin_logits = self.cl_origin_head(sub_emb).float()
         cl_trk_emb = self.cl_trk_emb_head(sub_emb).float()
@@ -2214,9 +2403,15 @@ class Gen7VertexSiFrontend(nn.Module):
 
         # 3. Gen7.2 MaskFormer per-event seeded track slots (M_trk = 48) + direct Hungarian supervision logits
         trk_mask_logits, q_trk = self.trk_mask_head(
-            sub_emb, cl_trk_emb, cl_pl, morph[:, 5], w_phys, cl_ev, v_anchor_mm
+            sub_emb, cl_trk_emb, cl_pl, morph[:, 5], w_phys_trk_in, cl_ev, v_anchor_mm
         )
-        hit_to_trk = torch.sigmoid(trk_mask_logits) * w_phys.unsqueeze(-1)
+        if self.gen741_siclean:
+            hit_to_trk = torch.sigmoid(trk_mask_logits) * w_phys_trk_in.unsqueeze(-1)
+        elif self.gen74_uncollapse_si_slots:
+            w_phys_trk = torch.where(morph[:, 5].float() >= 0.45, w_phys.clamp_min(0.50), w_phys)
+            hit_to_trk = torch.sigmoid(trk_mask_logits) * w_phys_trk.unsqueeze(-1)
+        else:
+            hit_to_trk = torch.sigmoid(trk_mask_logits) * w_phys.unsqueeze(-1)
         w_sum_ev = torch.zeros((n_act, m_trk), dtype=torch.float32, device=dev)
         w_sum_ev.index_add_(0, cl_ev, hit_to_trk)
         w_norm = hit_to_trk / w_sum_ev[cl_ev].clamp_min(1e-4)
@@ -2227,6 +2422,21 @@ class Gen7VertexSiFrontend(nn.Module):
             trk_base + self.trk_slot_res.to(dtype) * self.trk_slot_ffn(self.trk_slot_pre_norm(trk_base))
         )
         trk_exist_logits = self.trk_exist_head(trk_feat).squeeze(-1).float()  # (N_act, M_trk)
+        trk_origin_logits: torch.Tensor | None = None
+        trk_is_mu_logit: torch.Tensor | None = None
+        trk_gn2_probs: torch.Tensor | None = None
+        if self.gen74_uncollapse_si_slots:
+            trk_origin_logits = self.trk_origin_head(trk_feat).float()             # (N_act, M_trk, 5)
+            trk_is_mu_logit = self.trk_is_mu_head(trk_feat).squeeze(-1).float()    # (N_act, M_trk)
+            trk_gn2_probs = torch.cat(
+                [F.softmax(trk_origin_logits, dim=-1), torch.sigmoid(trk_is_mu_logit).unsqueeze(-1)],
+                dim=-1,
+            )
+            trk_feat = trk_feat + self.trk_gn2_res_proj(trk_gn2_probs.to(dtype))
+        elif self.gen741_siclean:
+            # Output-only ATLAS-GN2 auxiliary heads (ZERO re-injection into trk_feat!)
+            trk_origin_logits = self.trk_origin_head(trk_feat).float()             # (N_act, M_trk, 5)
+            trk_is_mu_logit = self.trk_is_mu_head(trk_feat).squeeze(-1).float()    # (N_act, M_trk)
 
         # 4. Highland-MCS earliest-2-plane-weighted track state fit + centered-FP32 Billoir/NDIVE
         trk_state_0, trk_z2, trk_cov1, trk_cov2, has_2pl = self._fit_earliest_2plane_tracks_fp32(
@@ -2242,20 +2452,34 @@ class Gen7VertexSiFrontend(nn.Module):
         fb_mask = fb_mask & has_2pl
         trk_mask = torch.where(has_any_primary, trk_primary, fb_mask)
         trk_feat = trk_feat * trk_mask.to(dtype).unsqueeze(-1)
+        if trk_gn2_probs is not None:
+            trk_gn2_probs = trk_gn2_probs * trk_mask.float().unsqueeze(-1)
         trk_cov_xy_mm2 = torch.stack([trk_cov1[..., 0, 0], trk_cov1[..., 1, 1]], dim=-1).clamp(1e-6, 1e4)
 
         # Disable autocast OUTSIDE compiled `billoir_ndive` so TorchInductor traces pure IEEE-FP32
         # with ZERO nested autocast context toggle (fixes PyTorch 2.7.1 sm_90 addmm dtype mismatch).
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            ndive_out = self.billoir_ndive(
-                trk_feat.float(),
-                trk_state_0.float(),
-                trk_z2.float(),
-                trk_cov1.float(),
-                trk_cov2.float(),
-                trk_mask,
-                v_anchor_mm.float(),
-            )
+            if self._use_gn2_aux:
+                ndive_out = self.billoir_ndive(
+                    trk_feat.float(),
+                    trk_state_0.float(),
+                    trk_z2.float(),
+                    trk_cov1.float(),
+                    trk_cov2.float(),
+                    trk_mask,
+                    v_anchor_mm.float(),
+                    cal_coarse_axis=cal_coarse_axis.float(),
+                )
+            else:
+                ndive_out = self.billoir_ndive(
+                    trk_feat.float(),
+                    trk_state_0.float(),
+                    trk_z2.float(),
+                    trk_cov1.float(),
+                    trk_cov2.float(),
+                    trk_mask,
+                    v_anchor_mm.float(),
+                )
 
         # 5. 9-Query Repulsive Native-Subhit Cross-Attention (replaces FovealDeepCore)
         vtx_tokens, foveal_tokens, vtx_rep_loss = self.vtx_xattn(
@@ -2276,9 +2500,124 @@ class Gen7VertexSiFrontend(nn.Module):
         g_cat = torch.cat([trk_pool_g, vtx_pool_g], dim=-1)
         z_si_s = self.shared_proj(g_cat)
         z_si_u = self.unique_proj(g_cat)
+
+        si_muon_d0_feat: torch.Tensor | None = None
+        si_preshower_feat: torch.Tensor | None = None
+        if self._use_si_muon_d0_preshower:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                # (a) Anisotropic Magnet-0 Back-Projected d0_mu_PV (8D pure-observable feature)
+                v_pv = torch.nan_to_num(ndive_out["vtx_xyz_mm"][:, 0, :].float(), nan=0.0, posinf=0.0, neginf=0.0)
+                cov_pv = torch.nan_to_num(ndive_out["vtx_cov_mm2"][:, 0, :, :].float(), nan=1.0, posinf=2500.0, neginf=1.0)
+                if spec_out is not None and "spec_xyz_mm" in spec_out and "spec_dir" in spec_out and "spec_qp" in spec_out:
+                    s_xyz0 = spec_out["spec_xyz_mm"][:, 0, :].float()
+                    s_dir0 = spec_out["spec_dir"][:, 0, :].float()
+                    s_qp0 = spec_out["spec_qp"][:, 0].float().clamp(-0.5, 0.5)
+                    s_m0 = spec_out["spec_mask"][:, 0].bool()
+                    if "has_inbore_muon" in spec_out:
+                        s_m0 = s_m0 & (spec_out["has_inbore_muon"].float() > 0.5)
+                    has_mu_f = s_m0.float()
+                    p_mu = (
+                        spec_out["spec_p4_gev"][:, 0, 0].float().clamp(0.5, 2500.0)
+                        if "spec_p4_gev" in spec_out
+                        else (1.0 / s_qp0.abs().clamp_min(4e-4)).clamp(0.5, 2500.0)
+                    ) * has_mu_f
+                    uz0 = s_dir0[:, 2].clamp_min(1e-3)
+                    tx0 = (s_dir0[:, 0] / uz0).clamp(-0.5, 0.5)
+                    ty0 = (s_dir0[:, 1] / uz0).clamp(-0.5, 0.5)
+                    dz_mu = v_pv[:, 2] - s_xyz0[:, 2]
+                    dx_mu = (s_xyz0[:, 0] + tx0 * dz_mu) - v_pv[:, 0]
+                    # Exact Magnet-0 (B_x = +0.57 T, z_M0 = -815.3 mm) bending in Y
+                    dy_mu = (
+                        s_xyz0[:, 1]
+                        + ty0 * dz_mu
+                        - float(MAGNET0_DTY_G7_GEV_RAD) * s_qp0 * (v_pv[:, 2] - (-815.3))
+                    ) - v_pv[:, 1]
+                    sig_mcs_sq = self.billoir_ndive.compute_muon_mcs_var_fp32(
+                        v_pv[:, 2], p_mu.clamp_min(1.0), z_exit_mm=-1675.0
+                    )
+                    cov_xx = cov_pv[:, 0, 0].clamp(self.min_scale_mm ** 2, 2500.0)
+                    cov_yy = cov_pv[:, 1, 1].clamp(self.min_scale_mm ** 2, 2500.0)
+                    sig_x = torch.sqrt(
+                        (0.58 ** 2) * (1.0 + 2.0 * (dz_mu / 2380.0).pow(2)) + sig_mcs_sq + cov_xx
+                    ).clamp_min(1e-2)
+                    sig_y = torch.sqrt(
+                        (0.017 ** 2) * (1.0 + 6.5 * (dz_mu / 1190.0).pow(2)) + sig_mcs_sq + cov_yy
+                    ).clamp_min(1e-2)
+                    pull_x = (dx_mu / sig_x).clamp(-20.0, 20.0)
+                    pull_y = (dy_mu / sig_y).clamp(-20.0, 20.0)
+                    chi2_mu_pv = (pull_x.pow(2) + pull_y.pow(2)).clamp(0.0, 1e4)
+                    si_muon_d0_feat = torch.stack(
+                        [
+                            has_mu_f,
+                            torch.asinh(dx_mu / 1.0) * has_mu_f,
+                            torch.asinh(dy_mu / 0.5) * has_mu_f,
+                            pull_x * has_mu_f,
+                            pull_y * has_mu_f,
+                            torch.log1p(p_mu) * has_mu_f,
+                            torch.sign(s_qp0) * has_mu_f,
+                            torch.log1p(chi2_mu_pv) * has_mu_f,
+                        ],
+                        dim=-1,
+                    )
+                else:
+                    si_muon_d0_feat = torch.zeros((n_act, 8), dtype=torch.float32, device=dev)
+
+                # (b) 2.85 X0 Preshower Growth Ratios (10D pure-observable feature)
+                r_anc = torch.hypot(sub_xyz[:, 0] - va_cl[:, 0], sub_xyz[:, 1] - va_cl[:, 1])
+                in_ps_cl = (r_anc <= 15.0) & (morph[:, 5] >= 0.45) & (cl_pl < 6)
+                flat_ep6 = cl_ev * 6 + cl_pl.clamp(0, 5)
+                ps_n = torch.zeros((n_act * 6,), dtype=torch.float32, device=dev)
+                ps_q = torch.zeros((n_act * 6,), dtype=torch.float32, device=dev)
+                ps_n.scatter_add_(0, flat_ep6, in_ps_cl.float())
+                ps_q.scatter_add_(0, flat_ep6, morph[:, 5].clamp(0.0, 50.0) * in_ps_cl.float())
+                ps_n = ps_n.view(n_act, 6)
+                ps_q = ps_q.view(n_act, 6)
+                pl6 = torch.arange(6, device=dev, dtype=torch.long).unsqueeze(0).expand(n_act, 6)
+                p1_raw = torch.where(ps_n > 0.5, pl6, torch.full_like(pl6, 6)).amin(dim=1)
+                has_ps = (p1_raw < 6).float()
+                p1 = p1_raw.clamp(0, 5)
+                offs4 = torch.arange(4, device=dev, dtype=torch.long).unsqueeze(0)
+                raw_idx4 = p1.unsqueeze(1) + offs4  # (N_act, 4)
+                in_rng4 = (raw_idx4 <= 5).float()
+                idx4 = raw_idx4.clamp_max(5)
+                n4 = torch.gather(ps_n, 1, idx4)
+                q4 = torch.gather(ps_q, 1, idx4)
+                if cal_front_bar_e is not None and cal_front_bar_e.ndim >= 2:
+                    st_e_f = cal_front_bar_e.float().clamp_min(0.0).sum(dim=-1) if cal_front_bar_e.ndim == 3 else cal_front_bar_e.float().clamp_min(0.0)
+                    # Strictly slice Front30 stations 0..5 ONLY (NEVER index Station 12 at index 6!)
+                    if int(st_e_f.shape[1]) >= 6:
+                        st_e_f6 = st_e_f[:, :6]
+                    else:
+                        st_e_f6 = F.pad(st_e_f, (0, 6 - int(st_e_f.shape[1])))
+                    e_p1 = torch.gather(st_e_f6, 1, p1.unsqueeze(1)).squeeze(1)
+                    e_p2 = torch.gather(st_e_f6, 1, (p1 + 1).clamp_max(5).unsqueeze(1)).squeeze(1)
+                else:
+                    e_p1 = torch.zeros((n_act,), dtype=torch.float32, device=dev)
+                    e_p2 = torch.zeros((n_act,), dtype=torch.float32, device=dev)
+                ln_n0 = torch.log1p(n4[:, 0])
+                ln_q0 = torch.log1p(q4[:, 0])
+                has_p2 = (p1 < 5).float()
+                si_preshower_feat = torch.stack(
+                    [
+                        ln_n0,
+                        (torch.log1p(n4[:, 1]) - ln_n0) * in_rng4[:, 1],
+                        (torch.log1p(n4[:, 2]) - ln_n0) * in_rng4[:, 2],
+                        (torch.log1p(n4[:, 3]) - ln_n0) * in_rng4[:, 3],
+                        ln_q0,
+                        (torch.log1p(q4[:, 1]) - ln_q0) * in_rng4[:, 1],
+                        (torch.log1p(q4[:, 2]) - ln_q0) * in_rng4[:, 2],
+                        (torch.log1p(q4[:, 3]) - ln_q0) * in_rng4[:, 3],
+                        torch.log1p(e_p1),
+                        has_p2 * torch.log1p(e_p2 / (e_p1 + 1.0)),
+                    ],
+                    dim=-1,
+                ) * has_ps.unsqueeze(-1)
+                mp18 = torch.cat([si_muon_d0_feat, si_preshower_feat], dim=-1)
+            z_si_u = z_si_u + self.muon_preshower_scale.to(dtype) * self.muon_preshower_proj(mp18.to(dtype))
+
         f30_si_logits7 = self.f30_aux_head(torch.cat([z_si_s, z_si_u], dim=-1)).float()
 
-        return {
+        si_ret: dict[str, torch.Tensor] = {
             "w_phys": w_phys,
             "clean_cl_mask": clean_cl_mask,
             "srd_plane_logits": srd_plane_logits,
@@ -2313,6 +2652,41 @@ class Gen7VertexSiFrontend(nn.Module):
             "z_si_s": z_si_s,
             "z_si_u": z_si_u,
         }
+        if self._use_gn2_aux:
+            assert w_phys_logits_out is not None
+            assert trk_origin_logits is not None and trk_is_mu_logit is not None
+            si_ret["w_phys_logits"] = w_phys_logits_out
+            si_ret["trk_origin_logits"] = trk_origin_logits
+            si_ret["trk_is_mu_logit"] = trk_is_mu_logit
+            si_ret["trk_signed_ip_sig"] = ndive_out["trk_signed_ip_sig"]
+            if self.gen74_uncollapse_si_slots:
+                assert trk_gn2_probs is not None
+                si_ret["trk_gn2_probs"] = trk_gn2_probs
+        if self._use_si_muon_d0_preshower:
+            assert si_muon_d0_feat is not None and si_preshower_feat is not None
+            si_ret["si_muon_d0_feat"] = si_muon_d0_feat
+            si_ret["si_preshower_feat"] = si_preshower_feat
+        return si_ret
+
+
+def compute_is_vtx_trk_mask(
+    pix_dom_tid: torch.Tensor,
+    pix_parent_tid: torch.Tensor,
+    pix_origin: torch.Tensor,
+    pix_dom_pdg: torch.Tensor,
+) -> torch.Tensor:
+    """Exact Gen7.4.1 `is_vtx_trk` genealogy mask (`~2.23%` prevalence on `r10`, strictly `train_meta` ONLY!):
+    identifies prompt/primary/heavy-decay vertex tracks while rejecting tungsten shower & delta-ray clutter.
+    """
+    tid = pix_dom_tid.long()
+    ptid = pix_parent_tid.long()
+    ori = pix_origin.long()
+    pdg_abs = pix_dom_pdg.long().abs()
+    return (tid > 0) & (
+        (ptid == 0)
+        | (ori == 0)
+        | (((ori == 1) | (ori == 2)) & ((pdg_abs != 11) | ((ptid >= 0) & (ptid <= 40))))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2329,13 +2703,21 @@ def compute_gen7_hungarian_track_slot_loss(
     active_ev_idx: torch.Tensor,     # (N_act,) int64 mapping compacted events -> [0..B)
     *,
     max_true_tracks: int = 16,
+    exist_pos_weight: float = 1.0,
+    trk_origin_logits: torch.Tensor | None = None,  # (B, M_trk, 5) optional Gen7.4/7.4.1 GN2 5-way track-origin
+    trk_is_mu_logit: torch.Tensor | None = None,    # (B, M_trk) optional Gen7.4/7.4.1 GN2 prompt-muon track logit
+    pix_origin_act: torch.Tensor | None = None,     # (N_cl_act,) int64 in 0..4 (strictly from train_meta!)
+    pix_dom_pdg_act: torch.Tensor | None = None,    # (N_cl_act,) int32/int64 PDG code (strictly from train_meta!)
+    pix_parent_tid_act: torch.Tensor | None = None, # (N_cl_act,) int32/int64 parent trackID (strictly from train_meta!)
+    filter_vtx_trk: bool = False,
 ) -> torch.Tensor:
     """Strictly `O(1)`-GPU-kernel vectorized Hungarian track-slot truth supervision (`L_mask` BCE+Dice
-    + `L_exist` BCE) masked strictly to active `has_vtx_si_obs` events (`train_meta["pix_dom_tid"]` ONLY!).
+    + `L_exist` BCE + optional Gen7.4 GN2 track-origin/prompt-muon aux) masked strictly to active
+    `has_vtx_si_obs` events (`train_meta` ONLY!).
 
     Computes all `N_act` detached `(M_trk, K_max)` BCE+Dice cost matrices in ONE batched GPU
     `index_add_` pass -> ONE D2H sync -> CPU `scipy.optimize.linear_sum_assignment` (w/ deterministic
-    greedy fallback) -> ONE H2D transfer -> ONE vectorized BCE + Dice + existence pass.
+    greedy fallback) -> ONE H2D transfer -> ONE vectorized BCE + Dice + existence (+ GN2) pass.
     Never called inside `forward()`.
     """
     dev = trk_exist_logits.device
@@ -2343,6 +2725,21 @@ def compute_gen7_hungarian_track_slot_loss(
     n_cl = int(trk_mask_logits.shape[0])
     m_trk = int(trk_exist_logits.shape[1])
     bsz = int(trk_exist_logits.shape[0])
+    use_gn2_ori = (
+        trk_origin_logits is not None
+        and pix_origin_act is not None
+        and int(pix_origin_act.shape[0]) == n_cl
+        and int(trk_origin_logits.shape[0]) == bsz
+        and int(trk_origin_logits.shape[1]) == m_trk
+    )
+    use_gn2_mu = (
+        use_gn2_ori
+        and trk_is_mu_logit is not None
+        and pix_dom_pdg_act is not None
+        and int(pix_dom_pdg_act.shape[0]) == n_cl
+        and int(trk_is_mu_logit.shape[0]) == bsz
+        and int(trk_is_mu_logit.shape[1]) == m_trk
+    )
     if (
         n_act <= 0
         or n_cl == 0
@@ -2351,13 +2748,37 @@ def compute_gen7_hungarian_track_slot_loss(
         or int(cl_plane_act.shape[0]) != n_cl
         or int(active_ev_idx.shape[0]) != n_act
     ):
-        return 0.0 * (trk_mask_logits.float().sum() + trk_exist_logits.float().sum())
+        z_acc = 0.0 * (trk_mask_logits.float().sum() + trk_exist_logits.float().sum())
+        if trk_origin_logits is not None:
+            z_acc = z_acc + 0.0 * trk_origin_logits.float().sum()
+        if trk_is_mu_logit is not None:
+            z_acc = z_acc + 0.0 * trk_is_mu_logit.float().sum()
+        return z_acc
 
     with torch.amp.autocast(device_type=dev.type, enabled=False):
+        tid_eff_t = pix_dom_tid_act
+        if (
+            filter_vtx_trk
+            and pix_parent_tid_act is not None
+            and pix_origin_act is not None
+            and pix_dom_pdg_act is not None
+            and int(pix_parent_tid_act.shape[0]) == n_cl
+            and int(pix_origin_act.shape[0]) == n_cl
+            and int(pix_dom_pdg_act.shape[0]) == n_cl
+        ):
+            is_vtx_cl = compute_is_vtx_trk_mask(
+                pix_dom_tid_act.to(dev),
+                pix_parent_tid_act.to(dev),
+                pix_origin_act.to(dev),
+                pix_dom_pdg_act.to(dev),
+            )
+            tid_eff_t = torch.where(is_vtx_cl, pix_dom_tid_act.to(dev), torch.zeros_like(pix_dom_tid_act.to(dev)))
         ptr_cpu = cl_ptr_act.detach().to(torch.int64).cpu().numpy()
-        tid_cpu = pix_dom_tid_act.detach().to(torch.int64).cpu().numpy()
+        tid_cpu = tid_eff_t.detach().to(torch.int64).cpu().numpy()
         pl_cpu = cl_plane_act.detach().to(torch.int64).cpu().numpy()
         act_ev_cpu = active_ev_idx.detach().to(torch.int64).cpu().numpy()
+        ori_cpu = pix_origin_act.detach().to(torch.int64).cpu().numpy() if use_gn2_ori and pix_origin_act is not None else None
+        pdg_cpu = pix_dom_pdg_act.detach().to(torch.int64).cpu().numpy() if use_gn2_mu and pix_dom_pdg_act is not None else None
 
         # Assign each cluster its local true-track column k in [0, k_max) or -1 on CPU
         ev_valid_flags = np.zeros(n_act, dtype=bool)
@@ -2367,6 +2788,8 @@ def compute_gen7_hungarian_track_slot_loss(
         cl_ev_np = np.zeros(n_cl, dtype=np.int64)
 
         k_cap = max(1, int(max_true_tracks))
+        trk_ori_by_ek: list[list[int]] = [[] for _ in range(n_act)] if use_gn2_ori else []
+        trk_mu_by_ek: list[list[float]] = [[] for _ in range(n_act)] if use_gn2_mu else []
         k_max = 0
         for e in range(n_act):
             c0 = max(0, min(int(ptr_cpu[e]), n_cl))
@@ -2402,11 +2825,28 @@ def compute_gen7_hungarian_track_slot_loss(
             if ke > k_max:
                 k_max = ke
             slice_k = cl_k_col[c0:c1]
+            ori_e = ori_cpu[c0:c1] if ori_cpu is not None else None
+            pdg_e = pdg_cpu[c0:c1] if pdg_cpu is not None else None
             for k_i, ut in enumerate(sel):
-                slice_k[tid_e == ut] = k_i
+                m_ut = tid_e == ut
+                slice_k[m_ut] = k_i
+                if ori_e is not None:
+                    o_ut = ori_e[m_ut]
+                    o_ok = o_ut[(o_ut >= 0) & (o_ut < 5)]
+                    maj_o = int(np.bincount(o_ok, minlength=5).argmax()) if o_ok.size > 0 else -1
+                    trk_ori_by_ek[e].append(maj_o)
+                    if pdg_e is not None:
+                        p_ut = np.abs(pdg_e[m_ut])
+                        is_pmu = 1.0 if (maj_o == 0 and np.mean(p_ut == 13) >= 0.5) else 0.0
+                        trk_mu_by_ek[e].append(is_pmu)
 
         if k_max == 0:
-            return 0.0 * (trk_mask_logits.float().sum() + trk_exist_logits.float().sum())
+            z_acc = 0.0 * (trk_mask_logits.float().sum() + trk_exist_logits.float().sum())
+            if trk_origin_logits is not None:
+                z_acc = z_acc + 0.0 * trk_origin_logits.float().sum()
+            if trk_is_mu_logit is not None:
+                z_acc = z_acc + 0.0 * trk_is_mu_logit.float().sum()
+            return z_acc
 
         # ONE H2D transfer for cluster-to-track & cluster-to-event maps
         cl_k_t = torch.from_numpy(cl_k_col).to(device=dev, dtype=torch.int64)      # (N_cl,) in [-1, k_max)
@@ -2453,6 +2893,9 @@ def compute_gen7_hungarian_track_slot_loss(
         pair_valid = np.zeros((n_act, k_max), dtype=np.float32)
         y_exist_np = np.zeros((n_act, m_trk), dtype=np.float32)
         exist_ev_valid = np.zeros(n_act, dtype=np.float32)
+        y_trk_ori_np = np.full((n_act, k_max), -1, dtype=np.int64) if use_gn2_ori else None
+        y_trk_mu_np = np.zeros((n_act, k_max), dtype=np.float32) if use_gn2_mu else None
+        trk_mu_val_np = np.zeros((n_act, k_max), dtype=np.float32) if use_gn2_mu else None
 
         for e in range(n_act):
             if not ev_valid_flags[e]:
@@ -2488,12 +2931,26 @@ def compute_gen7_hungarian_track_slot_loss(
             if 0 <= ev_b < bsz:
                 y_exist_np[e, r_ind] = 1.0
                 exist_ev_valid[e] = 1.0
+                if y_trk_ori_np is not None:
+                    ori_list_e = trk_ori_by_ek[e]
+                    for m_i in range(km):
+                        ci = int(c_ind[m_i])
+                        if ci < len(ori_list_e):
+                            y_trk_ori_np[e, m_i] = ori_list_e[ci]
+                            if y_trk_mu_np is not None and trk_mu_val_np is not None and ori_list_e[ci] >= 0:
+                                y_trk_mu_np[e, m_i] = trk_mu_by_ek[e][ci]
+                                trk_mu_val_np[e, m_i] = 1.0
 
         if not np.any(ev_valid_flags):
-            return 0.0 * (
+            z_acc = 0.0 * (
                 torch.nan_to_num(trk_mask_logits.float(), nan=0.0, posinf=0.0, neginf=0.0).sum()
                 + torch.nan_to_num(trk_exist_logits.float(), nan=0.0, posinf=0.0, neginf=0.0).sum()
             )
+            if trk_origin_logits is not None:
+                z_acc = z_acc + 0.0 * torch.nan_to_num(trk_origin_logits.float(), nan=0.0, posinf=0.0, neginf=0.0).sum()
+            if trk_is_mu_logit is not None:
+                z_acc = z_acc + 0.0 * torch.nan_to_num(trk_is_mu_logit.float(), nan=0.0, posinf=0.0, neginf=0.0).sum()
+            return z_acc
 
         # ONE H2D transfer for matched indices & existence targets -> ONE vectorized GPU loss pass!
         row_t = torch.from_numpy(row_mat).to(device=dev, dtype=torch.int64)
@@ -2533,16 +2990,52 @@ def compute_gen7_hungarian_track_slot_loss(
         l_dice_per_ev = (dice_ev * pv_t).sum(dim=1) / k_cnt
         l_mask = ((0.25 * l_bce_per_ev + 0.75 * l_dice_per_ev) * ev_valid_t).sum() / ev_valid_t.sum().clamp_min(1.0)
 
+        l_gn2_aux = torch.zeros((), dtype=torch.float32, device=dev)
         if bsz > 0:
             act_ev_clamped = active_ev_idx.detach().to(device=dev, dtype=torch.int64).clamp(0, bsz - 1)
             ex_lg = trk_exist_logits[act_ev_clamped].float()  # (N_act, M_trk)
-            ex_bce_ev = F.binary_cross_entropy_with_logits(ex_lg, y_exist_t, reduction="none").mean(dim=1)
+            if abs(float(exist_pos_weight) - 1.0) > 1e-6:
+                ex_pw = torch.tensor(float(exist_pos_weight), device=dev, dtype=torch.float32)
+                ex_bce_ev = F.binary_cross_entropy_with_logits(
+                    ex_lg, y_exist_t, pos_weight=ex_pw, reduction="none"
+                ).mean(dim=1)
+            else:
+                ex_bce_ev = F.binary_cross_entropy_with_logits(ex_lg, y_exist_t, reduction="none").mean(dim=1)
             has_ex = ex_valid_t.sum()
             l_exist = torch.where(
                 has_ex > 0.5,
                 (ex_bce_ev * ex_valid_t).sum() / has_ex.clamp_min(1.0),
                 torch.zeros((), dtype=torch.float32, device=dev),
             )
+            if use_gn2_ori and trk_origin_logits is not None and y_trk_ori_np is not None:
+                y_ori_t = torch.from_numpy(y_trk_ori_np).to(device=dev, dtype=torch.int64)
+                ori_act = trk_origin_logits[act_ev_clamped].float()  # (N_act, M_trk, 5)
+                ori_matched = torch.gather(ori_act, 1, row_t.unsqueeze(-1).expand(-1, -1, 5))  # (N_act, k_max, 5)
+                ori_m = ((pv_t > 0.5) & (y_ori_t >= 0) & (y_ori_t < 5) & (ex_valid_t.unsqueeze(-1) > 0.5)).float()
+                ori_cnt = ori_m.sum()
+                ce_ori = F.cross_entropy(
+                    ori_matched.reshape(-1, 5), y_ori_t.clamp(0, 4).reshape(-1), reduction="none"
+                ).view(n_act, k_max)
+                l_trk_ori = torch.where(
+                    ori_cnt > 0.5,
+                    (ce_ori * ori_m).sum() / ori_cnt.clamp_min(1.0),
+                    0.0 * ori_matched.sum(),
+                )
+                l_gn2_aux = l_gn2_aux + 0.30 * l_trk_ori
+            if use_gn2_mu and trk_is_mu_logit is not None and y_trk_mu_np is not None and trk_mu_val_np is not None:
+                y_mu_t = torch.from_numpy(y_trk_mu_np).to(device=dev, dtype=torch.float32)
+                mu_val_t = torch.from_numpy(trk_mu_val_np).to(device=dev, dtype=torch.float32)
+                mu_act = trk_is_mu_logit[act_ev_clamped].float()  # (N_act, M_trk)
+                mu_matched = torch.gather(mu_act, 1, row_t)       # (N_act, k_max)
+                mu_m = ((pv_t > 0.5) & (mu_val_t > 0.5) & (ex_valid_t.unsqueeze(-1) > 0.5)).float()
+                mu_cnt = mu_m.sum()
+                bce_mu = F.binary_cross_entropy_with_logits(mu_matched, y_mu_t, reduction="none")
+                l_trk_mu = torch.where(
+                    mu_cnt > 0.5,
+                    (bce_mu * mu_m).sum() / mu_cnt.clamp_min(1.0),
+                    0.0 * mu_matched.sum(),
+                )
+                l_gn2_aux = l_gn2_aux + 0.15 * l_trk_mu
         else:
             l_exist = torch.zeros((), dtype=torch.float32, device=dev)
-        return l_mask + 0.5 * l_exist
+        return l_mask + 0.5 * l_exist + l_gn2_aux

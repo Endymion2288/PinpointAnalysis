@@ -41,6 +41,7 @@ def strip_silicon_observables(
     batch: Mapping[str, torch.Tensor],
     *,
     gen7_anchor_routing: bool | None = None,
+    gen74_elliptical_anchor: bool | None = None,
 ) -> dict[str, Any]:
     """Physically strip ALL silicon observables from a batch for LUPI ScintOnly student pass.
 
@@ -101,6 +102,11 @@ def strip_silicon_observables(
         if gen7_anchor_routing is not None
         else (("first_real_st" in batch) or ("has_vtx_si_obs" in batch))
     )
+    use_g74_ell = (
+        bool(gen74_elliptical_anchor)
+        if gen74_elliptical_anchor is not None
+        else ("anchor_aniso_feat" in batch)
+    )
 
     # Canonical path: delegate to data_pipeline.apply_zero_leakage_online_mask (exact Pinpoint_G4 geometry!)
     if "bar_pe_sat" in stripped and "bar_cu_seqlens" in stripped:
@@ -114,6 +120,7 @@ def strip_silicon_observables(
                 masked_cal_stations=None,
                 view_idx_encoding=enc,  # type: ignore[arg-type]
                 gen7_anchor_routing=use_g7_ar,
+                gen74_elliptical_anchor=use_g74_ell,
             )
         )
 
@@ -141,6 +148,7 @@ def strip_silicon_observables(
             stripped["spec_feat_clean"],
             sim_diffusion_um=stripped.get("sim_diffusion_um"),
             mc_provenance_id=stripped.get("mc_provenance_id"),
+            gen74_elliptical_anchor=use_g74_ell,
         )
         stripped["v_anchor_mm"] = g7_ar["v_anchor_mm"]
         stripped["o_route"] = g7_ar["o_route"]
@@ -150,10 +158,15 @@ def strip_silicon_observables(
         stripped["has_downstream_si_obs"] = g7_ar["has_downstream_si_obs"]
         stripped["first_real_st"] = g7_ar["first_real_st"]
         stripped["global_feat_clean"] = g7_ar["global_feat_clean"]
+        if "anchor_aniso_feat" in g7_ar:
+            stripped["anchor_aniso_feat"] = g7_ar["anchor_aniso_feat"]
+        else:
+            stripped.pop("anchor_aniso_feat", None)
         return stripped
 
     # When Gen7 anchor routing is explicitly disabled, drop any stale Gen7 routing key
     stripped.pop("first_real_st", None)
+    stripped.pop("anchor_aniso_feat", None)
 
     from analysis.flavour.gen6.data_pipeline import _get_geom_tensors
     _, st_z_t, bar_x_t, bar_y_t, _ = _get_geom_tensors(dev)

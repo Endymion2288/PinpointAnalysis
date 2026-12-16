@@ -15,9 +15,11 @@ Follows `roadmap/gen6/07_implementation_ready_technical_design.md` §2 and
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
+import functools
 import hashlib
 import importlib.util
 import json
+import threading
 import warnings
 from pathlib import Path
 from typing import Any, Literal, Mapping, TypedDict
@@ -161,6 +163,18 @@ class Gen6Config:
     jepa_2pass_asymmetric: bool = False
     enable_cautious_muon: bool = False
 
+    # Gen7.4 Opt-In Physics & Architecture Flags (all default False -> bit-exact Gen7.3 parity!)
+    gen74_head10_rnla: bool = False
+    gen74_elliptical_anchor: bool = False
+    gen74_hgpflow_mu_iso: bool = False
+    gen74_uncollapse_si_slots: bool = False
+    gen74_si_muon_d0_preshower: bool = False
+
+    # Gen7.4.1 Orthogonal Clean Physics & Calibration Flags (all default False -> bit-exact Gen7.3 parity!)
+    gen741_siclean: bool = False
+    gen741_calib_inbore: bool = False
+    gen741_scint3d: bool = False
+
     def __post_init__(self) -> None:
         if self.tier not in TIER_PRESETS:
             raise ValueError(f"Unknown tier {self.tier!r}; expected one of {tuple(TIER_PRESETS)}")
@@ -191,6 +205,19 @@ class Gen6Config:
             )
         if not (0.0 <= float(self.famo_primary_floor) < 1.0):
             raise ValueError(f"famo_primary_floor must be in [0, 1), got {self.famo_primary_floor}.")
+        # Gen7.4.1 vs legacy Gen7.4 mutual-exclusion guards
+        if self.gen741_siclean and (self.gen74_uncollapse_si_slots or self.gen74_si_muon_d0_preshower):
+            raise ValueError(
+                "gen741_siclean is mutually exclusive with gen74_uncollapse_si_slots / gen74_si_muon_d0_preshower."
+            )
+        if self.gen741_calib_inbore and (self.gen74_head10_rnla or self.gen74_hgpflow_mu_iso):
+            raise ValueError(
+                "gen741_calib_inbore is mutually exclusive with gen74_head10_rnla / gen74_hgpflow_mu_iso."
+            )
+        if self.gen741_scint3d and self.gen74_elliptical_anchor:
+            raise ValueError(
+                "gen741_scint3d is mutually exclusive with gen74_elliptical_anchor."
+            )
 
     @property
     def tier_depths(self) -> tuple[int, int, int, int]:
@@ -220,6 +247,14 @@ class Gen6Config:
             "famo_macro_step",
             "jepa_2pass_asymmetric",
             "enable_cautious_muon",
+            "gen74_head10_rnla",
+            "gen74_elliptical_anchor",
+            "gen74_hgpflow_mu_iso",
+            "gen74_uncollapse_si_slots",
+            "gen74_si_muon_d0_preshower",
+            "gen741_siclean",
+            "gen741_calib_inbore",
+            "gen741_scint3d",
         ):
             if d.get(k_opt) is False:
                 d.pop(k_opt, None)
@@ -336,6 +371,7 @@ class Gen6ObservableBatch(TypedDict, total=False):
     has_vtx_si_obs: torch.Tensor      # (B,)          bool    [Gen7 Module A: Front30 | Interm150]
     has_downstream_si_obs: torch.Tensor  # (B,)       bool    [Gen7 Module A: any Si cluster in planes 6..14]
     first_real_st: torch.Tensor       # (B,)          int64   [Gen7 Module A: backsplash-free shower start 0..54]
+    anchor_aniso_feat: torch.Tensor   # (B, 3)        float32 [Gen7.4: [cal_has_y_at_frs, log1p(sx/10), log1p(sy/10)]]
     mc_provenance_id: torch.Tensor    # (B,)          uint8   [0:dbbdb51, 1:48a9e3d]
     # Provenance & encoding guards (prevent double SiPM saturation / double ENC on cached R3 shards)
     bar_pe_is_saturated: torch.Tensor # (B,)          bool    [True for all R3 cache shards & 48a9e3d]
@@ -347,11 +383,16 @@ class Gen6Output(TypedDict, total=False):
 
     # Stage V immutable primary heads
     logits7: torch.Tensor                  # (B, 7)       float32
+    logits10: torch.Tensor                 # (B, 10)      float32 (Gen7.4 unified 10-class RN-LA head)
     probs4: torch.Tensor                   # (B, 4)       float32
     s_tau: torch.Tensor                    # (B,)         float32
     s_np: torch.Tensor                     # (B,)         float32
     proc5_logits: torch.Tensor             # (B, 5)       float32
     charm_logit: torch.Tensor              # (B,)         float32
+    charm_logit_e: torch.Tensor            # (B,)         float32 (Gen7.4 eCC charm log-odds)
+    charm_logit_mu: torch.Tensor           # (B,)         float32 (Gen7.4 muCC charm log-odds)
+    g_mu_iso: torch.Tensor                 # (B,)         float32 (Gen7.4 HGPflow InBore isolated-MIP gate)
+    g_mu_iso_logit: torch.Tensor           # (B,)         float32 (Gen7.4 HGPflow isolated-MIP logit)
     v_pv_mm: torch.Tensor                  # (B, 3)       float32 [mm]
     scale_pv_mm: torch.Tensor              # (B, 3)       float32 [mm]
     v_sv_mm: torch.Tensor                  # (B, 3)       float32 [mm]
@@ -359,6 +400,12 @@ class Gen6Output(TypedDict, total=False):
     scale_sv_mm: torch.Tensor              # (B, 3)       float32 [mm] (Gen7 dedicated quadrature SV scale)
     # Engine 0 full-pixel silicon, vertex & kink outputs
     w_phys: torch.Tensor                   # (N_tot_cl,)  float32
+    w_phys_logits: torch.Tensor            # (N_tot_cl,)  float32 (Gen7.4 supervised w_phys logits)
+    trk_origin_logits: torch.Tensor        # (B, M_trk, 5) float32 (Gen7.4 GN2 5-way track-origin)
+    trk_is_mu_logit: torch.Tensor          # (B, M_trk)   float32 (Gen7.4 GN2 prompt-muon track logit)
+    trk_signed_ip_sig: torch.Tensor        # (B, M_trk)   float32 (Gen7.4 lifetime-signed s_d0)
+    si_muon_d0_feat: torch.Tensor          # (B, 8)       float32 (Gen7.4 anisotropic Magnet-0 d0_mu_PV)
+    si_preshower_feat: torch.Tensor        # (B, 10)      float32 (Gen7.4 2.85 X0 preshower growth ratios)
     clean_cl_mask: torch.Tensor            # (N_tot_cl,)  bool
     srd_plane_logits: torch.Tensor         # (N_tot_cl, 1) float32
     subhit_xyz_mm: torch.Tensor            # (N_sub, 3)   float64/float32 [mm]
@@ -450,6 +497,9 @@ CANONICAL_TRAIN_META_KEYS: tuple[str, ...] = (
     "true_e_had_gev",
     "true_e_lep_gev",
     "true_p_vis_gev",
+    "true_pt_miss_gev",
+    "true_n_pi0",
+    "has_semilep_charm_nu",
     "true_nomad_cos_philH",
     "init_e_gev",
     "tau_decay_L3d_mm",
@@ -610,6 +660,72 @@ def select_gen6_amp_dtype(device: torch.device) -> torch.dtype | None:
     return torch.float16
 
 
+_INDUCTOR_GUARD_LOCK = threading.Lock()
+
+
+def _install_inductor_joint_graph_autocast_guard() -> bool:
+    """Idempotently wrap TorchInductor `joint_graph_passes` inside `torch._C._DisableAutocast()`.
+
+    Works around an upstream PyTorch 2.7.1 bug in `aot_autograd/jit_compile_runtime_wrappers.py:840`
+    where `partition_fn -> joint_graph_passes -> pad_mm` runs with outer `AutocastCUDA(bf16/fp16)` still
+    active, causing `bmm_replace` to downcast FP32 `autocast(enabled=False)` ops (e.g., `topodecay.py:1068`
+    `p_weak`) to BF16/FP16 in forward while already-traced backward reads/writes FP32 (2x buffer OOB!).
+    Falls back safely by disabling `torch._inductor.config.shape_padding` if unavailable.
+    """
+    with _INDUCTOR_GUARD_LOCK:
+        disable_ac = getattr(getattr(torch, "_C", None), "_DisableAutocast", None)
+        try:
+            import torch._inductor.compile_fx as _ind_compile_fx
+            import torch._inductor.fx_passes.joint_graph as _ind_joint_graph
+        except Exception as exc:
+            warnings.warn(
+                f"TorchInductor joint_graph_passes unavailable ({exc}); disabling shape_padding fallback.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            try:
+                import torch._inductor.config as _ind_cfg
+
+                _ind_cfg.shape_padding = False
+            except Exception:
+                pass
+            return False
+
+        jg_fn = getattr(_ind_joint_graph, "joint_graph_passes", None)
+        cfx_fn = getattr(_ind_compile_fx, "joint_graph_passes", None)
+        if disable_ac is None or not callable(disable_ac) or not callable(jg_fn) or not callable(cfx_fn):
+            warnings.warn(
+                "torch._C._DisableAutocast or joint_graph_passes unavailable; disabling Inductor shape_padding fallback.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            try:
+                import torch._inductor.config as _ind_cfg
+
+                _ind_cfg.shape_padding = False
+            except Exception:
+                pass
+            return False
+
+        def _wrap_fn(fn: Any) -> Any:
+            if getattr(fn, "_pinpoint_disable_autocast_wrapped", False):
+                return fn
+
+            @functools.wraps(fn)
+            def _guarded_joint_graph_passes(*args: Any, **kwargs: Any) -> Any:
+                with disable_ac():
+                    return fn(*args, **kwargs)
+
+            _guarded_joint_graph_passes._pinpoint_disable_autocast_wrapped = True  # type: ignore[attr-defined]
+            return _guarded_joint_graph_passes
+
+        wrapped_jg = _wrap_fn(jg_fn)
+        wrapped_cfx = wrapped_jg if (cfx_fn is jg_fn or cfx_fn is wrapped_jg) else _wrap_fn(cfx_fn)
+        _ind_joint_graph.joint_graph_passes = wrapped_jg  # type: ignore[assignment]
+        _ind_compile_fx.joint_graph_passes = wrapped_cfx  # type: ignore[assignment]
+        return True
+
+
 def maybe_compile_gen6_submodules(
     model: nn.Module,
     cfg: Gen6Config,
@@ -722,6 +838,8 @@ def maybe_compile_gen6_submodules(
             ("cal_encoder", getattr(model, "cal_encoder", None)),
             ("topodecay", getattr(model, "topodecay", None)),
         ]
+    _install_inductor_joint_graph_autocast_guard()
+
     for attr_name, submod in target_specs:
         if submod is None or not isinstance(submod, nn.Module):
             continue

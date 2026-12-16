@@ -112,6 +112,20 @@ class PinpointGen6UnifiedNet(nn.Module):
         )
         self._has_g7_ctx = self._is_g7_si or self._is_g7_spec or self._is_g7_cal
 
+        # Gen7.4 opt-in physics & architecture flags (all False by default -> bit-exact Gen7.3 parity!)
+        self._g74_head10_rnla = bool(getattr(c, "gen74_head10_rnla", False))
+        self._g74_elliptical_anchor = bool(getattr(c, "gen74_elliptical_anchor", False))
+        self._g74_hgpflow_mu_iso = bool(getattr(c, "gen74_hgpflow_mu_iso", False))
+        self._g74_uncollapse_si_slots = bool(getattr(c, "gen74_uncollapse_si_slots", False))
+        self._g74_si_muon_d0_preshower = bool(getattr(c, "gen74_si_muon_d0_preshower", False))
+        # Gen7.4.1 orthogonal clean physics & calibration flags
+        self._g741_siclean = bool(getattr(c, "gen741_siclean", False))
+        self._g741_calib_inbore = bool(getattr(c, "gen741_calib_inbore", False))
+        self._g741_scint3d = bool(getattr(c, "gen741_scint3d", False))
+        self._use_aniso_anchor = bool(self._g74_elliptical_anchor or self._g741_siclean or self._g741_scint3d)
+        self._use_si_muon_d0_preshower = bool(self._g74_si_muon_d0_preshower or self._g741_siclean)
+        self._use_signed_ip_asym = bool(self._g74_uncollapse_si_slots or self._g741_siclean)
+
         # ------------------------------------------------------------------
         # Stage I-Cal: All-54-Station Calorimeter Encoder (Legacy or Gen7 Module D)
         # ------------------------------------------------------------------
@@ -121,6 +135,9 @@ class PinpointGen6UnifiedNet(nn.Module):
                 n_layers=eng0_depth,
                 n_cal_subclusters=int(c.n_cal_subclusters),
                 dropout=float(c.dropout),
+                gen74_elliptical_anchor=self._g74_elliptical_anchor,
+                gen74_hgpflow_mu_iso=self._g74_hgpflow_mu_iso,
+                gen741_scint3d=self._g741_scint3d,
             )
         else:
             self.cal_encoder = MaskedStereoCalEncoder(
@@ -141,6 +158,8 @@ class PinpointGen6UnifiedNet(nn.Module):
             n_heads=4,
             dropout=float(c.dropout),
             gen7_spec_mode=str(getattr(c, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+            gen741_calib_inbore=self._g741_calib_inbore,
+            gen741_scint3d=self._g741_scint3d,
         )
 
         # ------------------------------------------------------------------
@@ -173,6 +192,9 @@ class PinpointGen6UnifiedNet(nn.Module):
                 n_layers=assoc_depth,
                 n_heads=n_heads_fuse,
                 dropout=float(c.dropout),
+                gen74_hgpflow_mu_iso=self._g74_hgpflow_mu_iso,
+                gen74_uncollapse_si_slots=self._g74_uncollapse_si_slots,
+                gen741_siclean=self._g741_siclean,
             )
         elif c.fusion_mode == "mcs_hgpf_uot":
             self.fusion = SplitMCSHGPFUOT(
@@ -228,6 +250,8 @@ class PinpointGen6UnifiedNet(nn.Module):
                 gen7_fusion_mode=str(c.gen7_fusion_mode),  # type: ignore[arg-type]
                 compute_lcag_logits=bool(getattr(c, "compute_lcag_logits", False)),
                 dropout=float(c.dropout),
+                gen74_uncollapse_si_slots=self._g74_uncollapse_si_slots,
+                gen741_siclean=self._g741_siclean,
             )
         else:
             self.topodecay = TopoDecayReasoner(
@@ -244,8 +268,40 @@ class PinpointGen6UnifiedNet(nn.Module):
         self.register_buffer("_eye3_fp64", torch.eye(3, dtype=torch.float64), persistent=False)
         self.register_buffer("_default_v_anchor", torch.tensor([[0.0, 0.0, -2400.0]], dtype=torch.float32), persistent=False)
 
+        # Gen7.4 HGPflow InBore isolated-MIP punch-through gate (sits immediately after Step 3 si_exit_encoder)
+        if self._g74_hgpflow_mu_iso:
+            mu_iso_in_dim = 10 + d_cal + d_cal + d_si
+            self.hgpflow_mu_iso_head: nn.Module | None = nn.Sequential(
+                RMSNorm(mu_iso_in_dim),
+                nn.Linear(mu_iso_in_dim, 128),
+                nn.SiLU(),
+                nn.Linear(128, 1),
+            )
+        else:
+            self.hgpflow_mu_iso_head = None
+
+        # Gen7.4.1 G741-B output-only InBore isolated-MIP auxiliary head (ZERO silicon input, NEVER re-injected!)
+        if self._g741_calib_inbore:
+            mu_iso_aux_in_dim = 10 + d_cal + d_cal
+            self.mu_iso_aux_head: nn.Module | None = nn.Sequential(
+                RMSNorm(mu_iso_aux_in_dim),
+                nn.Linear(mu_iso_aux_in_dim, 64),
+                nn.SiLU(),
+                nn.Linear(64, 1),
+            )
+        else:
+            self.mu_iso_aux_head = None
+
         # Compact global observable + foveal + IPT-Spec + kink context projector
         ctx_in_dim = (23 + 8 + 32 + 30 + 5 + 8 + 14 + 3) if self._has_g7_ctx else (23 + 8 + 32 + 30 + 5)
+        if self._g74_hgpflow_mu_iso:
+            ctx_in_dim += 1
+        if self._use_si_muon_d0_preshower:
+            ctx_in_dim += 18
+        if self._g741_calib_inbore:
+            ctx_in_dim += 10
+        if self._g741_scint3d:
+            ctx_in_dim += 12
         self.global_ctx_proj = nn.Sequential(
             RMSNorm(ctx_in_dim),
             nn.Linear(ctx_in_dim, 128),
@@ -308,6 +364,9 @@ class PinpointGen6UnifiedNet(nn.Module):
                 dropout=float(c.dropout),
                 min_scale_mm=float(c.ndive_sigma_reg_min_mm),
                 gen7_head_invcov_sv_scale=bool(getattr(c, "gen7_head_invcov_sv_scale", False)),
+                gen74_head10_rnla=self._g74_head10_rnla,
+                gen74_elliptical_anchor=self._g74_elliptical_anchor,
+                use_aniso_anchor=self._use_aniso_anchor,
             )
         else:
             self.heads = CleanMoE54StHeads(
@@ -318,6 +377,9 @@ class PinpointGen6UnifiedNet(nn.Module):
                 dropout=float(c.dropout),
                 min_scale_mm=float(c.ndive_sigma_reg_min_mm),
                 gen7_head_invcov_sv_scale=bool(getattr(c, "gen7_head_invcov_sv_scale", False)),
+                gen74_head10_rnla=self._g74_head10_rnla,
+                gen74_elliptical_anchor=self._g74_elliptical_anchor,
+                use_aniso_anchor=self._use_aniso_anchor,
             )
 
     def _unpack_calorimeter_grids(
@@ -369,7 +431,7 @@ class PinpointGen6UnifiedNet(nn.Module):
             if self._is_g7_si
             else self._eye3_fp64.view(1, 1, 3, 3).expand(bsz, n_v, 3, 3).clone()
         )
-        return {
+        empty_si: dict[str, torch.Tensor] = {
             "w_phys": torch.empty((0,), dtype=torch.float32, device=dev),
             "clean_cl_mask": torch.empty((0,), dtype=torch.bool, device=dev),
             "srd_plane_logits": torch.empty((0,), dtype=torch.float32, device=dev),
@@ -397,6 +459,17 @@ class PinpointGen6UnifiedNet(nn.Module):
             "z_si_s": torch.zeros((bsz, d_si), dtype=dtype, device=dev),
             "z_si_u": torch.zeros((bsz, d_si), dtype=dtype, device=dev),
         }
+        if self._use_signed_ip_asym:
+            empty_si["w_phys_logits"] = torch.empty((0,), dtype=torch.float32, device=dev)
+            empty_si["trk_origin_logits"] = torch.zeros((bsz, n_t, 5), dtype=torch.float32, device=dev)
+            empty_si["trk_is_mu_logit"] = torch.zeros((bsz, n_t), dtype=torch.float32, device=dev)
+            empty_si["trk_signed_ip_sig"] = torch.zeros((bsz, n_t), dtype=torch.float32, device=dev)
+            if self._g74_uncollapse_si_slots:
+                empty_si["trk_gn2_probs"] = torch.zeros((bsz, n_t, 6), dtype=torch.float32, device=dev)
+        if self._use_si_muon_d0_preshower:
+            empty_si["si_muon_d0_feat"] = torch.zeros((bsz, 8), dtype=torch.float32, device=dev)
+            empty_si["si_preshower_feat"] = torch.zeros((bsz, 10), dtype=torch.float32, device=dev)
+        return empty_si
 
     @staticmethod
     def _attach_derived_si_track_attrs(si_dict: dict[str, torch.Tensor], n_ev: int, dev: torch.device) -> dict[str, torch.Tensor]:
@@ -444,6 +517,7 @@ class PinpointGen6UnifiedNet(nn.Module):
         for k, v in si_act.items():
             if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n_act and k not in (
                 "w_phys",
+                "w_phys_logits",
                 "clean_cl_mask",
                 "srd_plane_logits",
                 "subhit_xyz_mm",
@@ -487,6 +561,7 @@ class PinpointGen6UnifiedNet(nn.Module):
         keep_b = has_si_obs.to(device=dev, dtype=torch.bool)
         per_cluster_keys = {
             "w_phys",
+            "w_phys_logits",
             "clean_cl_mask",
             "srd_plane_logits",
             "subhit_xyz_mm",
@@ -895,6 +970,7 @@ class PinpointGen6UnifiedNet(nn.Module):
         # 1. Unpack calorimeter grids & optional on-device Gen7 Module A anchor/routing fallback
         pe_grid_for_spec: torch.Tensor | None = None
         first_real_st_t: torch.Tensor | None = batch.get("first_real_st")
+        anchor_aniso_feat: torch.Tensor | None = batch.get("anchor_aniso_feat")
         has_vtx_si_obs: torch.Tensor = (
             batch["has_vtx_si_obs"].bool() if "has_vtx_si_obs" in batch else has_si_obs
         )
@@ -903,13 +979,17 @@ class PinpointGen6UnifiedNet(nn.Module):
         )
 
         # Unpack CSR/dense calorimeter grids when needed for Module A fallback, Gen7 cal, or Gen7 spec
+        need_module_a_recompute = bool(getattr(self.cfg, "gen7_anchor_routing", False)) and (
+            first_real_st_t is None
+            or "has_vtx_si_obs" not in batch
+            or has_downstream_si_obs is None
+            or (self._g74_elliptical_anchor and anchor_aniso_feat is None)
+        )
         need_eager_grid = (
             (_precomputed_cal_out is None)
             or (self._is_g7_spec and _precomputed_spec_out is None)
-            or (
-                bool(getattr(self.cfg, "gen7_anchor_routing", False))
-                and (first_real_st_t is None or "has_vtx_si_obs" not in batch or has_downstream_si_obs is None)
-            )
+            or need_module_a_recompute
+            or (self._g74_hgpflow_mu_iso and (not self._is_g7_cal))
         )
         pe_grid_u: torch.Tensor | None = None
         time_grid_u: torch.Tensor | None = None
@@ -947,9 +1027,7 @@ class PinpointGen6UnifiedNet(nn.Module):
 
         # On-device Module A recompute if gen7_anchor_routing=True and batch did not precompute it
         routing_recomputed = False
-        if bool(getattr(self.cfg, "gen7_anchor_routing", False)) and (
-            first_real_st_t is None or "has_vtx_si_obs" not in batch or has_downstream_si_obs is None
-        ):
+        if need_module_a_recompute:
             routing_recomputed = True
             assert pe_grid_u is not None and valid_grid_u is not None
             n_cl_cur = int(batch["cl_plane"].shape[0]) if "cl_plane" in batch else 0
@@ -984,6 +1062,7 @@ class PinpointGen6UnifiedNet(nn.Module):
                 spec_feat_clean,
                 sim_diffusion_um=batch.get("sim_diffusion_um"),
                 mc_provenance_id=batch.get("mc_provenance_id"),
+                gen74_elliptical_anchor=self._g74_elliptical_anchor,
             )
             o_route = g7_ar["o_route"]
             v_anchor_mm = g7_ar["v_anchor_mm"]
@@ -992,6 +1071,8 @@ class PinpointGen6UnifiedNet(nn.Module):
             has_vtx_si_obs = g7_ar["has_vtx_si_obs"]
             has_downstream_si_obs = g7_ar["has_downstream_si_obs"]
             first_real_st_t = g7_ar["first_real_st"]
+            if "anchor_aniso_feat" in g7_ar:
+                anchor_aniso_feat = g7_ar["anchor_aniso_feat"]
 
         # Derive has_downstream_si_obs safely if Gen7 split-path Si is active without Module A
         if has_downstream_si_obs is None:
@@ -1081,6 +1162,7 @@ class PinpointGen6UnifiedNet(nn.Module):
                 "ipt_trk_xyz_mm",
                 "ipt_trk_dir",
                 "ipt_trk_mask",
+                "n_ipt_cl",
             ):
                 si_out[k_ex] = exit_out[k_ex]
         else:
@@ -1088,6 +1170,118 @@ class PinpointGen6UnifiedNet(nn.Module):
                 batch, cal_out, spec_out, has_vtx_si_obs, v_anchor_mm, bsz, dev, trunk_dtype,
                 allow_precompact=(not routing_recomputed),
             )
+
+        # 3b. Gen7.4 HGPflow InBore Isolated-MIP Gate (runs right after Step 3 where cal, spec & exit_si all exist!)
+        g_mu_iso: torch.Tensor | None = None
+        g_mu_iso_logit: torch.Tensor | None = None
+        if self._g74_hgpflow_mu_iso and self.hgpflow_mu_iso_head is not None:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                if "rear_mu_iso_feat4" in cal_out:
+                    rear4 = cal_out["rear_mu_iso_feat4"].float()
+                elif pe_grid_u is not None and valid_grid_u is not None:
+                    pe_cln = pe_grid_u.float().clamp_min(0.0) * valid_grid_u.bool().float()
+                    r_pe = pe_cln[:, :, 42:, :]
+                    r_cnt = (r_pe > 15.0).float().sum(dim=(1, 2, 3))
+                    r_tot = r_pe.sum(dim=(1, 2, 3))
+                    t_tot = pe_cln.sum(dim=(1, 2, 3))
+                    r_ef = r_tot / t_tot.clamp_min(1.0)
+                    r_iso = r_pe.amax(dim=-1).sum(dim=(1, 2)) / r_tot.clamp_min(1.0)
+                    rear4 = torch.stack([r_cnt / 300.0, r_iso, r_ef, torch.log1p(r_tot) / 14.0], dim=-1)
+                else:
+                    rear4 = torch.zeros((bsz, 4), dtype=torch.float32, device=dev)
+                n_sp_h = spec_valid.float().sum(dim=1) / 32.0
+                sp_st_i = spec_station.to(device=dev, dtype=torch.int64)
+                n_s0 = (spec_valid & (sp_st_i == 0)).float().sum(dim=1) / 16.0
+                n_s2 = (spec_valid & (sp_st_i == 2)).float().sum(dim=1) / 16.0
+                n_ipt_cl_f = si_out.get("n_ipt_cl", torch.zeros((bsz,), dtype=torch.float32, device=dev)).float()
+                ipt_chi2_t = si_out.get("ipt_spec_chi2")
+                min_ipt_chi2 = (
+                    ipt_chi2_t.float().amin(dim=1).clamp(0.0, 100.0)
+                    if ipt_chi2_t is not None
+                    else torch.full((bsz,), 100.0, dtype=torch.float32, device=dev)
+                )
+                cal_e_t = cal_out.get("cal_e_tot_gev", torch.zeros((bsz,), dtype=torch.float32, device=dev)).float().clamp_min(0.0)
+                p_sp_t = torch.linalg.vector_norm(spec_out["pmu_xyz_gev"].float(), dim=-1).clamp_min(0.0)
+                e_cal_ratio = cal_e_t / (cal_e_t + p_sp_t + 1.0)
+                z_ex_m = (
+                    si_out.get("z_exit_si", torch.zeros((bsz, self.cfg.d_si), dtype=torch.float32, device=dev)).float()
+                    * has_downstream_si_obs.float().unsqueeze(-1)
+                )
+                mu_iso_scal = torch.cat(
+                    [
+                        rear4,
+                        torch.stack(
+                            [
+                                n_sp_h,
+                                n_s0,
+                                n_s2,
+                                torch.log1p(n_ipt_cl_f.clamp_min(0.0)) / 6.0,
+                                torch.log1p(min_ipt_chi2) / 8.0,
+                                e_cal_ratio,
+                            ],
+                            dim=-1,
+                        ),
+                    ],
+                    dim=-1,
+                )  # (B, 10)
+                mu_iso_in = torch.cat(
+                    [mu_iso_scal, cal_out["z_cal_s"].float(), spec_out["z_spec_s"].float(), z_ex_m],
+                    dim=-1,
+                )
+            # Evaluate linear head outside nested autocast(enabled=False) (PyTorch 2.7.1 sm_90 guard)
+            g_mu_iso_raw = self.hgpflow_mu_iso_head(mu_iso_in.to(trunk_dtype)).squeeze(-1)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                g_mu_iso_logit = g_mu_iso_raw.float()
+                has_ib_mu = spec_out["has_inbore_muon"].float()
+                g_mu_iso = torch.sigmoid(g_mu_iso_logit) * has_ib_mu
+                if "cos_non_inbore" in cal_out and "cos_phi_muH" in cal_out:
+                    cos_non_ib = cal_out["cos_non_inbore"].float()
+                    cos_mu_ib = cal_out["cos_phi_muH"].float()
+                    cal_out["nomad_cos_philH"] = g_mu_iso * cos_mu_ib + (1.0 - g_mu_iso) * cos_non_ib
+
+        # 3c. Gen7.4.1 G741-B Pure-Observable InBore NOMAD Kinematics (6D) & Output-Only mu_iso_aux_head
+        inbore_nomad_feat: torch.Tensor | None = None
+        mu_iso_aux_logit: torch.Tensor | None = None
+        if self._g741_calib_inbore:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                has_ib_b = spec_out["has_inbore_muon"].float()
+                pmu_xyz_b = spec_out["pmu_xyz_gev"].float()
+                p_mu_b = torch.linalg.vector_norm(pmu_xyz_b, dim=-1).clamp_min(0.0)
+                e_cal_b = cal_out.get("cal_e_tot_gev", torch.zeros((bsz,), dtype=torch.float32, device=dev)).float().clamp_min(0.0)
+                z_mu_b = (p_mu_b / (p_mu_b + e_cal_b + 1.0)).clamp(0.0, 1.0)
+                pt_mu_v = pmu_xyz_b[:, :2]
+                pt_mu_b = torch.linalg.vector_norm(pt_mu_v, dim=-1).clamp_min(0.0)
+                pt_had_v = cal_out.get("cal_pt_had_gev", torch.zeros((bsz, 2), dtype=torch.float32, device=dev)).float()
+                pt_had_b = torch.linalg.vector_norm(pt_had_v, dim=-1).clamp_min(0.0)
+                pt_tot_v = cal_out.get("cal_pt_tot_gev", pt_had_v + pt_mu_v).float()
+                pt_tot_b = torch.linalg.vector_norm(pt_tot_v, dim=-1).clamp_min(0.0)
+                qt_v = pt_mu_v - z_mu_b.unsqueeze(-1) * pt_tot_v
+                q_t_b = torch.linalg.vector_norm(qt_v, dim=-1).clamp_min(0.0)
+                cos_mu_b = cal_out.get("cos_phi_muH", torch.zeros((bsz,), dtype=torch.float32, device=dev)).float().clamp(-1.0, 1.0)
+                inbore_nomad_feat = torch.stack(
+                    [
+                        z_mu_b,
+                        torch.log1p(q_t_b) / 4.0,
+                        torch.log1p(pt_tot_b) / 4.0,
+                        torch.log1p(pt_mu_b) / 4.0,
+                        (pt_mu_b / (pt_had_b + 0.5)).clamp(0.0, 10.0) / 5.0,
+                        cos_mu_b,
+                    ],
+                    dim=-1,
+                ) * has_ib_b.unsqueeze(-1)
+                rear_corr4 = spec_out.get(
+                    "spec_rear_corridor_feat", torch.zeros((bsz, 4), dtype=torch.float32, device=dev)
+                ).float()
+                mu_scal10 = torch.cat([rear_corr4, inbore_nomad_feat], dim=-1)
+                mu_scal_n = mu_scal10 * torch.rsqrt(mu_scal10.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * 2.5
+                mu_aux_in = torch.cat(
+                    [mu_scal_n, cal_out["z_cal_s"].float(), spec_out["z_spec_s"].float()],
+                    dim=-1,
+                )
+            # Evaluate linear head OUTSIDE nested autocast(enabled=False) (PyTorch 2.7.1 sm_90 guard);
+            # strictly output-only auxiliary prediction (NEVER re-injected into nomad_cos_philH, s_g, or ctx_parts!)
+            if self.mu_iso_aux_head is not None:
+                mu_iso_aux_logit = self.mu_iso_aux_head(mu_aux_in.to(trunk_dtype)).squeeze(-1).float()
 
         # 4. Stage III: Particle-level cross-modal association (Gen7 FlexFusion or Legacy)
         # Pass slim fixed-key (B, ...) dicts into compiled Gen7 submodules (ZERO unread varlen cluster tensors!)
@@ -1105,6 +1299,18 @@ class PinpointGen6UnifiedNet(nn.Module):
                 "z_si_s": si_out["z_si_s"],
                 "z_si_u": si_out["z_si_u"],
             }
+            if self._g74_uncollapse_si_slots:
+                si_for_fusion["trk_signed_ip_sig"] = si_out.get(
+                    "trk_signed_ip_sig", torch.zeros_like(si_out["trk_mask"], dtype=torch.float32)
+                )
+                si_for_fusion["trk_gn2_probs"] = si_out.get(
+                    "trk_gn2_probs",
+                    torch.zeros((bsz, int(si_out["trk_mask"].shape[1]), 6), dtype=torch.float32, device=dev),
+                )
+            elif self._g741_siclean:
+                si_for_fusion["trk_signed_ip_sig"] = si_out.get(
+                    "trk_signed_ip_sig", torch.zeros_like(si_out["trk_mask"], dtype=torch.float32)
+                )
             if self.si_exit_encoder is not None and "ipt_trk_feat" in si_out:
                 si_for_fusion["ipt_trk_feat"] = si_out["ipt_trk_feat"]
                 si_for_fusion["ipt_trk_xyz_mm"] = si_out["ipt_trk_xyz_mm"]
@@ -1130,6 +1336,8 @@ class PinpointGen6UnifiedNet(nn.Module):
                 "z_spec_s": spec_out["z_spec_s"],
                 "z_spec_u": spec_out["z_spec_u"],
             }
+            if self._g74_hgpflow_mu_iso and g_mu_iso is not None:
+                spec_for_fusion["g_mu_iso"] = g_mu_iso
             part_out = self.fusion(
                 si_for_fusion,
                 cal_for_fusion,
@@ -1161,6 +1369,11 @@ class PinpointGen6UnifiedNet(nn.Module):
                 "part_mask": part_out["part_mask"],
             }
             vtx_for_topo: dict[str, torch.Tensor] = {"vtx_xyz_mm": si_out["vtx_xyz_mm"]}
+            if self._use_signed_ip_asym:
+                vtx_for_topo["trk_signed_ip_sig"] = si_out.get(
+                    "trk_signed_ip_sig", torch.zeros_like(si_out["trk_mask"], dtype=torch.float32)
+                )
+                vtx_for_topo["trk_mask"] = si_out["trk_mask"]
             cal_for_topo: dict[str, torch.Tensor] = {
                 k: cal_out[k]
                 for k in (
@@ -1233,6 +1446,27 @@ class PinpointGen6UnifiedNet(nn.Module):
                 dim=-1,
             )
             ctx_parts.extend([ipt_nb, spec_mt14, cal_cos3])
+        if self._g74_hgpflow_mu_iso:
+            g_iso_ctx = g_mu_iso if g_mu_iso is not None else torch.zeros((bsz,), dtype=torch.float32, device=dev)
+            ctx_parts.append(g_iso_ctx.unsqueeze(-1))
+        if self._use_si_muon_d0_preshower:
+            mu_d0_f = si_out.get("si_muon_d0_feat", torch.zeros((bsz, 8), dtype=torch.float32, device=dev)).float()
+            ps_f = si_out.get("si_preshower_feat", torch.zeros((bsz, 10), dtype=torch.float32, device=dev)).float()
+            mu_d0_f = torch.where(torch.isfinite(mu_d0_f), mu_d0_f, torch.zeros_like(mu_d0_f)).clamp(-20.0, 20.0) * has_vtx_m
+            ps_f = torch.where(torch.isfinite(ps_f), ps_f, torch.zeros_like(ps_f)).clamp(-20.0, 20.0) * has_vtx_m
+            ctx_parts.extend([mu_d0_f, ps_f])
+        if self._g741_calib_inbore:
+            ib_nom6 = inbore_nomad_feat if inbore_nomad_feat is not None else torch.zeros((bsz, 6), dtype=torch.float32, device=dev)
+            sp_rc4 = spec_out.get("spec_rear_corridor_feat", torch.zeros((bsz, 4), dtype=torch.float32, device=dev)).float()
+            ib_nom6 = torch.where(torch.isfinite(ib_nom6), ib_nom6, torch.zeros_like(ib_nom6)).clamp(-20.0, 20.0)
+            sp_rc4 = torch.where(torch.isfinite(sp_rc4), sp_rc4, torch.zeros_like(sp_rc4)).clamp(-20.0, 20.0)
+            ctx_parts.extend([ib_nom6, sp_rc4])
+        if self._g741_scint3d:
+            cal_h6 = cal_out.get("cal_hough_mip_feat", torch.zeros((bsz, 6), dtype=torch.float32, device=dev)).float()
+            sp_nb6 = spec_out.get("spec_nonbore_feat", torch.zeros((bsz, 6), dtype=torch.float32, device=dev)).float()
+            cal_h6 = torch.where(torch.isfinite(cal_h6), cal_h6, torch.zeros_like(cal_h6)).clamp(-20.0, 20.0)
+            sp_nb6 = torch.where(torch.isfinite(sp_nb6), sp_nb6, torch.zeros_like(sp_nb6)).clamp(-20.0, 20.0)
+            ctx_parts.extend([cal_h6, sp_nb6])
         ctx_raw = torch.cat(ctx_parts, dim=-1).to(trunk_dtype)
         z_ctx = self.global_ctx_proj(ctx_raw)
 
@@ -1293,6 +1527,37 @@ class PinpointGen6UnifiedNet(nn.Module):
             "sv_slots_mm": si_out["sv_slots_mm"],
             "vtx_flight_sig": si_out["vtx_flight_sig"],
         }
+        # Under gen741_siclean / gen741_scint3d, construct exact 3D anchor_aniso_feat from o_route & has_vtx_si_obs
+        # WITHOUT modifying v_anchor_mm (preserves Gate-A1 == 0.0 & Gate-A2 == 0.0!).
+        if anchor_aniso_feat is None and self._use_aniso_anchor:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                frs_a = (
+                    first_real_st_t.to(device=dev, dtype=torch.long)
+                    if first_real_st_t is not None
+                    else torch.round(o_route[:, 4].float() * 54.0).long()
+                )
+                has_y_a = (
+                    (frs_a >= 6)
+                    & (frs_a < 54)
+                    & (frs_a != 12)
+                    & (frs_a != 19)
+                    & (frs_a != 26)
+                    & (frs_a != 33)
+                    & (frs_a != 40)
+                    & (frs_a != 47)
+                )
+                use_si_a = has_vtx_si_obs.to(device=dev, dtype=torch.bool)
+                sx_a = torch.where(use_si_a, torch.full((bsz,), 2.0, device=dev), torch.full((bsz,), 5.0, device=dev))
+                sy_a = torch.where(
+                    use_si_a,
+                    torch.full((bsz,), 2.5, device=dev),
+                    torch.where(has_y_a, torch.full((bsz,), 5.0, device=dev), torch.full((bsz,), 26.0, device=dev)),
+                )
+                anchor_aniso_feat = torch.stack(
+                    [has_y_a.float(), torch.log1p(sx_a / 10.0), torch.log1p(sy_a / 10.0)],
+                    dim=-1,
+                )
+
         # Disable autocast OUTSIDE compiled `heads` so PV/SV/classification heads execute in exact
         # IEEE-FP32 (zero micron BF16 quantization, <20 us/batch, zero PyTorch 2.7.1 sm_90 addmm bug).
         with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -1305,6 +1570,7 @@ class PinpointGen6UnifiedNet(nn.Module):
                 topo_out["fastmtt_v2_feat"].float(),
                 vtx_dict=vtx_for_heads,
                 fmpe_post_stats=(fmpe_post_stats.float() if fmpe_post_stats is not None else None),
+                anchor_aniso_feat=(anchor_aniso_feat.float() if anchor_aniso_feat is not None else None),
             )
 
         # Derive 5D silicon micro-topology teacher target for FullPix -> ScintOnly LUPI distillation
@@ -1421,6 +1687,12 @@ class PinpointGen6UnifiedNet(nn.Module):
             "ndive_scale_pv_mm",
             "vtx_repulsion_loss",
             "ipt_nonbore_mu_feat",
+            "w_phys_logits",
+            "trk_origin_logits",
+            "trk_is_mu_logit",
+            "trk_signed_ip_sig",
+            "si_muon_d0_feat",
+            "si_preshower_feat",
         ):
             if k_opt in si_out:
                 out[k_opt] = si_out[k_opt]
@@ -1434,14 +1706,38 @@ class PinpointGen6UnifiedNet(nn.Module):
             "cos_phi_eH",
             "cos_phi_mipH",
             "rear_mip_trail_st_frac",
+            "cal_phys_aux_4",
+            "cal_hough_mip_feat",
         ):
             if k_opt in cal_out:
                 out[k_opt] = cal_out[k_opt]
         if "spec_multitrk_feat_g7" in spec_out:
             out["spec_multitrk_feat_g7"] = spec_out["spec_multitrk_feat_g7"]
-        for k_opt in ("router_z_loss", "moe_gate_mean", "moe_weights", "scale_sv_mm", "dv_sv_mm"):
+        if "spec_rear_corridor_feat" in spec_out:
+            out["spec_rear_corridor_feat"] = spec_out["spec_rear_corridor_feat"]
+        if "spec_nonbore_feat" in spec_out:
+            out["spec_nonbore_feat"] = spec_out["spec_nonbore_feat"]
+        if self._g741_calib_inbore or self._g741_scint3d:
+            out["pmu_xyz_gev"] = spec_out["pmu_xyz_gev"]
+            out["has_inbore_muon"] = spec_out["has_inbore_muon"]
+        if mu_iso_aux_logit is not None:
+            out["mu_iso_aux_logit"] = mu_iso_aux_logit
+        for k_opt in (
+            "router_z_loss",
+            "moe_gate_mean",
+            "moe_weights",
+            "scale_sv_mm",
+            "dv_sv_mm",
+            "logits10",
+            "charm_logit_e",
+            "charm_logit_mu",
+        ):
             if k_opt in head_out:
                 out[k_opt] = head_out[k_opt]
+        if g_mu_iso is not None:
+            out["g_mu_iso"] = g_mu_iso
+        if g_mu_iso_logit is not None:
+            out["g_mu_iso_logit"] = g_mu_iso_logit
         for k_opt in ("z_si_s", "z_si_u", "z_cal_s", "z_cal_u", "z_spec_s", "z_spec_u"):
             if k_opt in part_out:
                 out[k_opt] = part_out[k_opt]
@@ -1479,7 +1775,9 @@ class PinpointGen6UnifiedNet(nn.Module):
         """
         assert_pure_observable_batch(batch)
         stripped = strip_silicon_observables(
-            batch, gen7_anchor_routing=bool(getattr(self.cfg, "gen7_anchor_routing", False))
+            batch,
+            gen7_anchor_routing=bool(getattr(self.cfg, "gen7_anchor_routing", False)),
+            gen74_elliptical_anchor=self._g74_elliptical_anchor,
         )
         return self.forward(
             stripped,

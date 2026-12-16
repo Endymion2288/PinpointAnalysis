@@ -48,7 +48,10 @@ from analysis.flavour.gen6.data_pipeline import (
     make_synthetic_gen6_batch,
 )
 from analysis.flavour.gen6.digitizer_and_stress import DiffCMOSSensorAugmentor
-from analysis.flavour.gen6.encoders.silicon_gen7 import compute_gen7_hungarian_track_slot_loss
+from analysis.flavour.gen6.encoders.silicon_gen7 import (
+    compute_gen7_hungarian_track_slot_loss,
+    compute_is_vtx_trk_mask,
+)
 from analysis.flavour.gen6.fusion.varsurprise_lupi import slice_obs_batch_for_lupi, strip_silicon_observables
 from analysis.flavour.gen6.losses_and_opt import (
     DINOv3GramAnchorLoss,
@@ -85,6 +88,7 @@ class Phase1WSDTrainer:
         stable_frac: float = 0.75,
         min_lr_ratio: float = 0.02,
         decay_shape: str = "cosine_to_0p02",
+        regime_oversample_mults: tuple[float, float, float, float] | None = None,
     ) -> None:
         self.model = model
         self.cfg = cfg
@@ -105,10 +109,17 @@ class Phase1WSDTrainer:
             self.gram_teacher.eval()
 
         dev = next(model.parameters()).device
+        self._regime_inv_mult: torch.Tensor | None = (
+            1.0 / torch.tensor(regime_oversample_mults, dtype=torch.float32, device=dev).clamp_min(1e-6)
+            if regime_oversample_mults is not None
+            else None
+        )
         use_scaler = (dev.type == "cuda") and (amp_dtype == torch.float16)
         self.scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=use_scaler)
 
-        self.rnla_loss = DynamicRNLALoss().to(dev)
+        self.rnla_loss = DynamicRNLALoss(
+            gen741_calib_inbore=bool(getattr(cfg, "gen741_calib_inbore", False)),
+        ).to(dev)
         self.famo = PrimaryFlooredEMAFAMO(
             n_tasks=4, primary_floor=float(getattr(cfg, "famo_primary_floor", 0.45))
         ).to(dev)
@@ -157,6 +168,7 @@ class Phase1WSDTrainer:
         train_meta: Mapping[str, torch.Tensor],
         *,
         amp_dtype: torch.dtype | None = None,
+        update_prior: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the 4 non-negative physical loss groups `[L0, L1, L2, L3]` + `n_valid (4,)`."""
         dev = out["logits7"].device
@@ -194,6 +206,48 @@ class Phase1WSDTrainer:
             if "rn_log_u7" in train_meta
             else torch.zeros((bsz, 7), dtype=torch.float32, device=dev)
         )
+        if (
+            update_prior
+            and bool(getattr(self.cfg, "gen74_head10_rnla", False))
+            and self.model.training
+            and hasattr(self.model.heads, "update_log_prior_from_y10")
+        ):
+            y10_p, valid10_p = DynamicRNLALoss.build_y10_from_y7_charm(y7, charm_f)
+            is_lab_p = (
+                train_meta["is_labeled_mc"].bool().to(dev)
+                if "is_labeled_mc" in train_meta
+                else torch.ones((bsz,), dtype=torch.bool, device=dev)
+            )
+            idx10_p = torch.tensor([0, 0, 1, 1, 2, 2, 3, 4, 5, 6], dtype=torch.long, device=dev)
+            rn_log_u10_p = rn_log_u7.index_select(-1, idx10_p)
+            rn_u_y10 = rn_log_u10_p.gather(1, y10_p.clamp(0, 9).unsqueeze(-1)).squeeze(-1)
+            # Single inverse sampling weight 1/pi_y(x) = exp(-rn_log_u10[y10]) ONLY (never multiply by ht_weight!),
+            # divided by RegimeObservableOversampler multiplicity when --regime-oversample is active.
+            w_prior_p = torch.exp((-rn_u_y10).clamp(-10.0, 10.0))
+            if self._regime_inv_mult is not None:
+                if "regime_obs_id" in obs_batch:
+                    reg_id_p = obs_batch["regime_obs_id"].long().to(dev).clamp(0, 3)
+                elif "o_route" in obs_batch:
+                    o_r = obs_batch["o_route"].float().to(dev)
+                    reg_id_p = torch.where(
+                        o_r[:, 0] > 0.5,
+                        torch.zeros((bsz,), dtype=torch.long, device=dev),
+                        torch.where(
+                            o_r[:, 3] > 0.5,
+                            torch.full((bsz,), 3, dtype=torch.long, device=dev),
+                            torch.where(
+                                o_r[:, 1] > 0.5,
+                                torch.ones((bsz,), dtype=torch.long, device=dev),
+                                torch.full((bsz,), 2, dtype=torch.long, device=dev),
+                            ),
+                        ),
+                    )
+                else:
+                    reg_id_p = torch.full((bsz,), 2, dtype=torch.long, device=dev)
+                w_prior_p = w_prior_p * self._regime_inv_mult.to(dev).index_select(0, reg_id_p)
+            self.model.heads.update_log_prior_from_y10(
+                y10_p, valid10_p & is_lab_p, weights=w_prior_p, momentum=0.01
+            )
         if "has_front30_obs" in train_meta:
             has_f30 = train_meta["has_front30_obs"].bool().to(dev)
         elif "o_route" in obs_batch:
@@ -203,16 +257,58 @@ class Phase1WSDTrainer:
         else:
             has_f30 = torch.zeros((bsz,), dtype=torch.bool, device=dev)
 
+        is_g741_siclean = bool(getattr(self.cfg, "gen741_siclean", False))
+        is_g741_calib = bool(getattr(self.cfg, "gen741_calib_inbore", False))
+        is_g741_scint3d = bool(getattr(self.cfg, "gen741_scint3d", False))
+        is_lab_ev = (
+            train_meta["is_labeled_mc"].bool().to(dev)
+            if "is_labeled_mc" in train_meta
+            else torch.ones((bsz,), dtype=torch.bool, device=dev)
+        )
+        rescued_tau_mu = (
+            DynamicRNLALoss.compute_rescued_tau_mu(y4, train_meta, out, obs_batch)
+            if (is_g741_calib or is_g741_scint3d)
+            else torch.zeros((bsz,), dtype=torch.bool, device=dev)
+        )
+
         if "f30_si_logits7" in out and int(out["f30_si_logits7"].shape[0]) == bsz:
-            f30_m = (has_f30 & valid7).float()
-            f30_has = (f30_m.sum() > 0.5).float()
-            ce_f30 = F.cross_entropy(out["f30_si_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
-            l0_rnla = l0_rnla + 0.30 * f30_has * (ce_f30 * f30_m).sum() / f30_m.sum().clamp_min(1.0)
+            if is_g741_calib:
+                l_f30_cr = DynamicRNLALoss._chain_rule_7_to_4_ce_zerosync(
+                    out["f30_si_logits7"].float(),
+                    rn_log_u7,
+                    y7,
+                    y4,
+                    sample_weight=(has_f30 & is_lab_ev).float(),
+                    rescued_tau_mu=rescued_tau_mu,
+                    w_macro4=1.50,
+                    w_mu_sub=0.50,
+                    w_tau_sub=0.15,
+                )
+                l0_rnla = l0_rnla + 0.30 * l_f30_cr
+            else:
+                f30_m = (has_f30 & valid7).float()
+                f30_has = (f30_m.sum() > 0.5).float()
+                ce_f30 = F.cross_entropy(out["f30_si_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
+                l0_rnla = l0_rnla + 0.30 * f30_has * (ce_f30 * f30_m).sum() / f30_m.sum().clamp_min(1.0)
         if "cal_logits7" in out and int(out["cal_logits7"].shape[0]) == bsz:
-            v7_m = valid7.float()
-            v7_has = (v7_m.sum() > 0.5).float()
-            ce_cal = F.cross_entropy(out["cal_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
-            l0_rnla = l0_rnla + 0.15 * v7_has * (ce_cal * v7_m).sum() / v7_m.sum().clamp_min(1.0)
+            if is_g741_calib:
+                l_cal_cr = DynamicRNLALoss._chain_rule_7_to_4_ce_zerosync(
+                    out["cal_logits7"].float(),
+                    rn_log_u7,
+                    y7,
+                    y4,
+                    sample_weight=is_lab_ev.float(),
+                    rescued_tau_mu=rescued_tau_mu,
+                    w_macro4=1.50,
+                    w_mu_sub=0.50,
+                    w_tau_sub=0.15,
+                )
+                l0_rnla = l0_rnla + 0.15 * l_cal_cr
+            else:
+                v7_m = valid7.float()
+                v7_has = (v7_m.sum() > 0.5).float()
+                ce_cal = F.cross_entropy(out["cal_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
+                l0_rnla = l0_rnla + 0.15 * v7_has * (ce_cal * v7_m).sum() / v7_m.sum().clamp_min(1.0)
 
         is_g7_si = str(getattr(self.cfg, "gen7_si_mode", "legacy")) == "split_path_g7"
         is_g7_cal = str(getattr(self.cfg, "gen7_cal_mode", "legacy_1d_sub")) == "sparse_2d_bar_desat_g7"
@@ -244,17 +340,24 @@ class Phase1WSDTrainer:
         # FAMO EMA scale is NOT diluted by NDIVE loss, restoring 2x FAMO PV gradient to `pv_head_scint`!)
         l_nd_pv_aux: torch.Tensor | None = None
         if is_g7_si and pv_tgt is not None and "ndive_pv_mm" in out and "ndive_scale_pv_mm" in out:
-            n_trk_v = out["trk_mask"].bool().sum(dim=1) if "trk_mask" in out else torch.zeros((bsz,), dtype=torch.long, device=dev)
-            nd_m = (has_vtx_si & (n_trk_v >= 2)).float()
-            nd_has = (nd_m.sum() > 0.5).float()
-            l_nd_pv = student_t_vtx_nll_positive(
-                out["ndive_pv_mm"],
-                out["ndive_scale_pv_mm"],
-                pv_tgt,
-                min_scale_mm=float(self.cfg.ndive_sigma_reg_min_mm),
-                regime_obs_id=obs_batch.get("regime_obs_id"),
-            )
-            l_nd_pv_aux = 0.15 * nd_has * (l_nd_pv * nd_m).sum() / nd_m.sum().clamp_min(1.0)
+            if is_g741_siclean:
+                # Gen7.4.1 G741-A: Direct SmoothL1(ndive_pv_mm, true_pv_xyz_mm) on has_vtx_si_obs & labeled
+                nd_m = (has_vtx_si & is_lab_ev).float()
+                nd_has = (nd_m.sum() > 0.5).float()
+                l_nd_sl1 = F.smooth_l1_loss(out["ndive_pv_mm"].float(), pv_tgt, reduction="none").mean(dim=-1)
+                l_nd_pv_aux = 0.15 * nd_has * (l_nd_sl1 * nd_m).sum() / nd_m.sum().clamp_min(1.0)
+            else:
+                n_trk_v = out["trk_mask"].bool().sum(dim=1) if "trk_mask" in out else torch.zeros((bsz,), dtype=torch.long, device=dev)
+                nd_m = (has_vtx_si & (n_trk_v >= 2)).float()
+                nd_has = (nd_m.sum() > 0.5).float()
+                l_nd_pv = student_t_vtx_nll_positive(
+                    out["ndive_pv_mm"],
+                    out["ndive_scale_pv_mm"],
+                    pv_tgt,
+                    min_scale_mm=float(self.cfg.ndive_sigma_reg_min_mm),
+                    regime_obs_id=obs_batch.get("regime_obs_id"),
+                )
+                l_nd_pv_aux = 0.15 * nd_has * (l_nd_pv * nd_m).sum() / nd_m.sum().clamp_min(1.0)
 
         sv_flag_key = "has_true_sv" if "has_true_sv" in train_meta else ("true_sv_valid" if "true_sv_valid" in train_meta else None)
         if sv_flag_key is not None:
@@ -331,19 +434,26 @@ class Phase1WSDTrainer:
             e_vis_tgt = torch.sqrt((p_vis * p_vis).sum(dim=-1) + 1e-6)
 
         # Gen7 Module D: non-bore escaping muon mask & calorimeter deposited energy target (strictly train_meta!)
+        is_g74_mu_iso = bool(getattr(self.cfg, "gen74_hgpflow_mu_iso", False))
+        is_g74_uncollapse = bool(getattr(self.cfg, "gen74_uncollapse_si_slots", False))
         is_nonbore_mu = torch.zeros((bsz,), dtype=torch.bool, device=dev)
+        is_true_mu = torch.zeros((bsz,), dtype=torch.bool, device=dev)
+        tau_br_valid = torch.ones((bsz,), dtype=torch.bool, device=dev)
         has_mu_obs = (
             obs_batch["spec_feat_clean"][:, 0].to(dev) > 0.5
             if "spec_feat_clean" in obs_batch
             else torch.zeros((bsz,), dtype=torch.bool, device=dev)
         )
-        if is_g7_cal:
+        if is_g7_cal or is_g74_mu_iso or is_g741_calib or is_g741_scint3d:
             tau_br = (
                 train_meta["tau_branch"].long().to(dev)
                 if "tau_branch" in train_meta
                 else torch.full((bsz,), -1, dtype=torch.long, device=dev)
             )
-            is_nonbore_mu = ((y4 == 1) | ((y4 == 2) & (tau_br == 1))) & (~has_mu_obs)
+            if "tau_branch_valid" in train_meta:
+                tau_br_valid = train_meta["tau_branch_valid"].bool().to(dev)
+            is_true_mu = (y4 == 1) | ((y4 == 2) & tau_br_valid & (tau_br == 1))
+            is_nonbore_mu = is_true_mu & (~has_mu_obs)
 
         if e_vis_tgt is not None:
             if is_g7_cal:
@@ -422,11 +532,40 @@ class Phase1WSDTrainer:
             if is_g7_cal and "true_e_had_gev" in train_meta:
                 # Non-bore-muon-clean calorimeter deposited energy target (stops escaping muons dragging kappa_em up!)
                 e_had_t = train_meta["true_e_had_gev"].float().to(dev).clamp_min(0.0)
-                e_cal_dep_tgt = torch.where(is_nonbore_mu | has_mu_obs, e_had_t + 2.0, e_vis_tgt)
+                if is_g741_calib:
+                    # Gen7.4.1 G741-B: Exact truth-defined muon + delta-ray rescued tau->mu (Catch A)
+                    e_cal_dep_tgt = torch.where(
+                        is_true_mu | rescued_tau_mu,
+                        (e_had_t + 2.0).clamp_min(0.0),
+                        e_vis_tgt.clamp_min(0.0),
+                    )
+                elif is_g74_mu_iso:
+                    # Gen7.4: Strictly truth-defined is_true_mu (never starves punch-through eCC/NC/tau_had!)
+                    e_cal_dep_tgt = torch.where(is_true_mu, e_had_t + 2.0, e_vis_tgt)
+                else:
+                    e_cal_dep_tgt = torch.where(is_nonbore_mu | has_mu_obs, e_had_t + 2.0, e_vis_tgt)
                 l2_kin = l2_kin + 0.25 * F.smooth_l1_loss(torch.log1p(e_hat_gev), torch.log1p(e_cal_dep_tgt))
             else:
                 l2_kin = l2_kin + 0.25 * F.smooth_l1_loss(torch.log1p(e_hat_gev), torch.log1p(e_vis_tgt))
             n_v2 = max(n_v2, float(bsz))
+
+        # Gen7.4 HGPflow InBore isolated-MIP punch-through gate supervision (0.30 * BCE on has_inbore_muon & labeled!)
+        n_v2_iso_t: torch.Tensor | None = None
+        if is_g74_mu_iso and "g_mu_iso_logit" in out:
+            is_lab_iso = (
+                train_meta["is_labeled_mc"].bool().to(dev)
+                if "is_labeled_mc" in train_meta
+                else torch.ones((bsz,), dtype=torch.bool, device=dev)
+            )
+            tau_resolved_iso = (y4 != 2) | tau_br_valid
+            ib_m = (has_mu_obs & is_lab_iso & tau_resolved_iso).float()
+            ib_cnt = ib_m.sum()
+            ib_has = (ib_cnt > 0.5).float()
+            bce_iso = F.binary_cross_entropy_with_logits(
+                out["g_mu_iso_logit"].float(), is_true_mu.float(), reduction="none"
+            )
+            l2_kin = l2_kin + 0.30 * ib_has * (bce_iso * ib_m).sum() / ib_cnt.clamp_min(1.0)
+            n_v2_iso_t = ib_cnt.detach()
 
         # Gen7 Module D: Generalized cos(phi_lH) supervision on ALL CC events (y4 in {0, 1, 2})
         if is_g7_cal and "nomad_cos_philH" in out and "true_nomad_cos_philH" in train_meta:
@@ -531,6 +670,10 @@ class Phase1WSDTrainer:
         ):
             tid_h = train_meta["pix_dom_tid"].to(dev)
             pl_h = obs_batch["cl_plane"].to(dev)
+            use_gn2_h = is_g74_uncollapse or is_g741_siclean
+            ori_h = train_meta["pix_origin"].to(dev) if (use_gn2_h and "pix_origin" in train_meta) else None
+            pdg_h = train_meta["pix_dom_pdg"].to(dev) if (use_gn2_h and "pix_dom_pdg" in train_meta) else None
+            ptid_h = train_meta["pix_parent_tid"].to(dev) if (is_g741_siclean and "pix_parent_tid" in train_meta) else None
             if (
                 "active_si_cl_idx" in out
                 and "active_si_cl_mask" in out
@@ -539,10 +682,22 @@ class Phase1WSDTrainer:
                 idx_act_h = out["active_si_cl_idx"].long().to(dev)
                 tid_h = tid_h.index_select(0, idx_act_h)
                 pl_h = pl_h.index_select(0, idx_act_h)
+                if ori_h is not None and int(ori_h.shape[0]) == int(out["active_si_cl_mask"].shape[0]):
+                    ori_h = ori_h.index_select(0, idx_act_h)
+                if pdg_h is not None and int(pdg_h.shape[0]) == int(out["active_si_cl_mask"].shape[0]):
+                    pdg_h = pdg_h.index_select(0, idx_act_h)
+                if ptid_h is not None and int(ptid_h.shape[0]) == int(out["active_si_cl_mask"].shape[0]):
+                    ptid_h = ptid_h.index_select(0, idx_act_h)
             elif "active_si_cl_mask" in out and int(out["active_si_cl_mask"].shape[0]) == int(tid_h.shape[0]):
                 m_act_h = out["active_si_cl_mask"].bool().to(dev)
                 tid_h = tid_h[m_act_h]
                 pl_h = pl_h[m_act_h]
+                if ori_h is not None and int(ori_h.shape[0]) == int(m_act_h.shape[0]):
+                    ori_h = ori_h[m_act_h]
+                if pdg_h is not None and int(pdg_h.shape[0]) == int(m_act_h.shape[0]):
+                    pdg_h = pdg_h[m_act_h]
+                if ptid_h is not None and int(ptid_h.shape[0]) == int(m_act_h.shape[0]):
+                    ptid_h = ptid_h[m_act_h]
             ptr_h = (
                 out["active_si_cl_ptr"].long().to(dev)
                 if "active_si_cl_ptr" in out
@@ -553,15 +708,105 @@ class Phase1WSDTrainer:
                 if "active_si_ev_idx" in out
                 else torch.arange(max(0, int(ptr_h.shape[0]) - 1), dtype=torch.long, device=dev)
             )
-            l_hung = compute_gen7_hungarian_track_slot_loss(
-                out["trk_mask_logits"],
-                out["trk_exist_logits"],
-                pl_h,
-                ptr_h,
-                tid_h,
-                act_ev_h,
-            )
+            if use_gn2_h:
+                l_hung = compute_gen7_hungarian_track_slot_loss(
+                    out["trk_mask_logits"],
+                    out["trk_exist_logits"],
+                    pl_h,
+                    ptr_h,
+                    tid_h,
+                    act_ev_h,
+                    max_true_tracks=32,
+                    exist_pos_weight=2.0,
+                    trk_origin_logits=out.get("trk_origin_logits"),
+                    trk_is_mu_logit=out.get("trk_is_mu_logit"),
+                    pix_origin_act=ori_h,
+                    pix_dom_pdg_act=pdg_h,
+                    pix_parent_tid_act=ptid_h,
+                    filter_vtx_trk=is_g741_siclean,
+                )
+            else:
+                l_hung = compute_gen7_hungarian_track_slot_loss(
+                    out["trk_mask_logits"],
+                    out["trk_exist_logits"],
+                    pl_h,
+                    ptr_h,
+                    tid_h,
+                    act_ev_h,
+                )
             l3_topo = l3_topo + 0.80 * l_hung
+
+        # Gen7.4 / Gen7.4.1: Direct supervision on w_phys_logits (masked by per-cluster is_labeled_mc!)
+        if (is_g74_uncollapse or is_g741_siclean) and "w_phys_logits" in out and "pix_dom_tid" in train_meta:
+            wp_lg = out["w_phys_logits"].float()
+            wp_tid = train_meta["pix_dom_tid"].long().to(dev)
+            wp_ptid = train_meta["pix_parent_tid"].long().to(dev) if (is_g741_siclean and "pix_parent_tid" in train_meta) else None
+            wp_ori = train_meta["pix_origin"].long().to(dev) if (is_g741_siclean and "pix_origin" in train_meta) else None
+            wp_pdg = train_meta["pix_dom_pdg"].long().to(dev) if (is_g741_siclean and "pix_dom_pdg" in train_meta) else None
+            if (
+                "active_si_cl_idx" in out
+                and "active_si_cl_mask" in out
+                and int(out["active_si_cl_mask"].shape[0]) == int(wp_tid.shape[0])
+            ):
+                idx_wp = out["active_si_cl_idx"].long().to(dev)
+                n_raw_wp = int(out["active_si_cl_mask"].shape[0])
+                wp_tid = wp_tid.index_select(0, idx_wp)
+                if wp_ptid is not None and int(wp_ptid.shape[0]) == n_raw_wp:
+                    wp_ptid = wp_ptid.index_select(0, idx_wp)
+                if wp_ori is not None and int(wp_ori.shape[0]) == n_raw_wp:
+                    wp_ori = wp_ori.index_select(0, idx_wp)
+                if wp_pdg is not None and int(wp_pdg.shape[0]) == n_raw_wp:
+                    wp_pdg = wp_pdg.index_select(0, idx_wp)
+            elif "active_si_cl_mask" in out and int(out["active_si_cl_mask"].shape[0]) == int(wp_tid.shape[0]):
+                m_wp = out["active_si_cl_mask"].bool().to(dev)
+                n_raw_wp = int(m_wp.shape[0])
+                wp_tid = wp_tid[m_wp]
+                if wp_ptid is not None and int(wp_ptid.shape[0]) == n_raw_wp:
+                    wp_ptid = wp_ptid[m_wp]
+                if wp_ori is not None and int(wp_ori.shape[0]) == n_raw_wp:
+                    wp_ori = wp_ori[m_wp]
+                if wp_pdg is not None and int(wp_pdg.shape[0]) == n_raw_wp:
+                    wp_pdg = wp_pdg[m_wp]
+            n_cl_wp = int(wp_lg.shape[0])
+            if n_cl_wp > 0 and n_cl_wp == int(wp_tid.shape[0]):
+                if "is_labeled_mc" in train_meta:
+                    is_lab_wp = train_meta["is_labeled_mc"].bool().to(dev)
+                    if "active_si_cl_ptr" in out and "active_si_ev_idx" in out:
+                        ptr_wp = out["active_si_cl_ptr"].long().to(dev)
+                        ev_map_wp = out["active_si_ev_idx"].long().to(dev)
+                        cnt_wp = (ptr_wp[1:] - ptr_wp[:-1]).clamp_min(0)
+                        cl_ev_wp = torch.repeat_interleave(ev_map_wp, cnt_wp, output_size=n_cl_wp)
+                        wp_lab_m = is_lab_wp.index_select(0, cl_ev_wp).float()
+                    elif "batch_cl_ptr" in obs_batch:
+                        ptr_wp = obs_batch["batch_cl_ptr"].long().to(dev)
+                        cnt_wp = (ptr_wp[1:] - ptr_wp[:-1]).clamp_min(0)
+                        cl_ev_wp = torch.repeat_interleave(
+                            torch.arange(bsz, dtype=torch.long, device=dev), cnt_wp, output_size=n_cl_wp
+                        )
+                        wp_lab_m = is_lab_wp.index_select(0, cl_ev_wp).float()
+                    else:
+                        wp_lab_m = torch.ones((n_cl_wp,), dtype=torch.float32, device=dev)
+                else:
+                    wp_lab_m = torch.ones((n_cl_wp,), dtype=torch.float32, device=dev)
+                wp_cnt = wp_lab_m.sum()
+                wp_has = (wp_cnt > 0.5).float()
+                if (
+                    is_g741_siclean
+                    and wp_ptid is not None
+                    and wp_ori is not None
+                    and wp_pdg is not None
+                    and int(wp_ptid.shape[0]) == n_cl_wp
+                    and int(wp_ori.shape[0]) == n_cl_wp
+                    and int(wp_pdg.shape[0]) == n_cl_wp
+                ):
+                    wp_tgt = compute_is_vtx_trk_mask(wp_tid, wp_ptid, wp_ori, wp_pdg).float()
+                    pos_w12 = torch.tensor(12.0, dtype=torch.float32, device=dev)
+                    wp_bce = F.binary_cross_entropy_with_logits(wp_lg, wp_tgt, pos_weight=pos_w12, reduction="none")
+                    l3_topo = l3_topo + 0.80 * wp_has * (wp_bce * wp_lab_m).sum() / wp_cnt.clamp_min(1.0)
+                else:
+                    wp_tgt = (wp_tid > 0).float()
+                    wp_bce = F.binary_cross_entropy_with_logits(wp_lg, wp_tgt, reduction="none")
+                    l3_topo = l3_topo + 0.20 * wp_has * (wp_bce * wp_lab_m).sum() / wp_cnt.clamp_min(1.0)
         if l_nd_pv_aux is not None:
             l3_topo = l3_topo + l_nd_pv_aux
 
@@ -611,15 +856,76 @@ class Phase1WSDTrainer:
                         counts_cl,
                         output_size=n_cl_emb,
                     )
-                    cap = 2048 if is_g7_si else 256
-                    if n_cl_emb > cap:
-                        start = random.randint(0, n_cl_emb - cap)
-                        sl = slice(start, start + cap)
+                    sel_valid_s: torch.Tensor | None = None
+                    is_vtx_s: torch.Tensor | None = None
+                    if is_g74_uncollapse or is_g741_siclean:
+                        # Gen7.4 / Gen7.4.1: Zero-sync stratified per-event contrastive sampling (<=256/ev, cap 4096)
+                        is_vtx_emb: torch.Tensor | None = None
+                        if (
+                            is_g741_siclean
+                            and "pix_parent_tid" in train_meta
+                            and "pix_origin" in train_meta
+                            and "pix_dom_pdg" in train_meta
+                        ):
+                            ptid_e = train_meta["pix_parent_tid"].long().to(dev)
+                            ori_e = train_meta["pix_origin"].long().to(dev)
+                            pdg_e = train_meta["pix_dom_pdg"].long().to(dev)
+                            if (
+                                "active_si_cl_idx" in out
+                                and "active_si_cl_mask" in out
+                                and int(out["active_si_cl_mask"].shape[0]) == int(ptid_e.shape[0])
+                            ):
+                                idx_e = out["active_si_cl_idx"].long().to(dev)
+                                ptid_e = ptid_e.index_select(0, idx_e)
+                                ori_e = ori_e.index_select(0, idx_e)
+                                pdg_e = pdg_e.index_select(0, idx_e)
+                            elif "active_si_cl_mask" in out and int(out["active_si_cl_mask"].shape[0]) == int(ptid_e.shape[0]):
+                                m_e = out["active_si_cl_mask"].bool().to(dev)
+                                ptid_e = ptid_e[m_e]
+                                ori_e = ori_e[m_e]
+                                pdg_e = pdg_e[m_e]
+                            if int(ptid_e.shape[0]) == n_cl_emb and int(ori_e.shape[0]) == n_cl_emb and int(pdg_e.shape[0]) == n_cl_emb:
+                                is_vtx_emb = compute_is_vtx_trk_mask(dom_tid, ptid_e, ori_e, pdg_e)
+
+                        cap_g74 = 4096
+                        per_ev_cap = min(256, max(16, cap_g74 // max(1, n_ev_ptr)))
+                        if n_cl_emb > per_ev_cap:
+                            starts_ev = torch.cumsum(counts_cl, dim=0) - counts_cl
+                            rand_p = torch.rand((n_cl_emb,), device=dev, dtype=torch.float64)
+                            if is_vtx_emb is not None:
+                                # Prioritize is_vtx_trk clusters strictly ahead of clutter within every event!
+                                s_key = cl_ev.to(torch.float64) * 4.0 + (~is_vtx_emb).to(torch.float64) * 2.0 + rand_p
+                            else:
+                                s_key = cl_ev.to(torch.float64) * 2.0 + rand_p
+                            ord_c = torch.argsort(s_key)
+                            ev_ord = cl_ev.index_select(0, ord_c)
+                            rank_in_ev = torch.arange(n_cl_emb, device=dev, dtype=torch.long) - starts_ev.index_select(0, ev_ord)
+                            keep_m = rank_in_ev < per_ev_cap
+                            k_take = min(cap_g74, n_cl_emb, n_ev_ptr * per_ev_cap)
+                            prio = (~keep_m).float() * 2.0 + torch.rand((n_cl_emb,), device=dev, dtype=torch.float32)
+                            _, top_pos = torch.topk(prio, k=k_take, largest=False, sorted=False)
+                            sel_idx = ord_c.index_select(0, top_pos)
+                            sel_valid_s = keep_m.index_select(0, top_pos)
+                            emb_s = F.normalize(trk_emb.index_select(0, sel_idx), dim=-1, eps=1e-6)
+                            tid_s = dom_tid.index_select(0, sel_idx)
+                            ev_s = cl_ev.index_select(0, sel_idx)
+                            if is_vtx_emb is not None:
+                                is_vtx_s = is_vtx_emb.index_select(0, sel_idx)
+                        else:
+                            emb_s = F.normalize(trk_emb, dim=-1, eps=1e-6)
+                            tid_s = dom_tid
+                            ev_s = cl_ev
+                            is_vtx_s = is_vtx_emb
                     else:
-                        sl = slice(0, n_cl_emb)
-                    emb_s = F.normalize(trk_emb[sl], dim=-1, eps=1e-6)
-                    tid_s = dom_tid[sl]
-                    ev_s = cl_ev[sl]
+                        cap = 2048 if is_g7_si else 256
+                        if n_cl_emb > cap:
+                            start = random.randint(0, n_cl_emb - cap)
+                            sl = slice(start, start + cap)
+                        else:
+                            sl = slice(0, n_cl_emb)
+                        emb_s = F.normalize(trk_emb[sl], dim=-1, eps=1e-6)
+                        tid_s = dom_tid[sl]
+                        ev_s = cl_ev[sl]
                     m_len = int(emb_s.shape[0])
                     cos_mat = torch.matmul(emb_s, emb_s.transpose(0, 1))
                     not_diag = ~torch.eye(m_len, dtype=torch.bool, device=dev)
@@ -629,8 +935,14 @@ class Phase1WSDTrainer:
                         & (tid_s[:, None] > 0)
                         & (tid_s[None, :] > 0)
                     )
-                    pos_m = (same_ev_valid & (tid_s[:, None] == tid_s[None, :])).float()
-                    neg_m = (same_ev_valid & (tid_s[:, None] != tid_s[None, :])).float()
+                    if sel_valid_s is not None:
+                        same_ev_valid = same_ev_valid & sel_valid_s[:, None] & sel_valid_s[None, :]
+                    if is_vtx_s is not None:
+                        pos_m = (same_ev_valid & (tid_s[:, None] == tid_s[None, :]) & is_vtx_s[:, None] & is_vtx_s[None, :]).float()
+                        neg_m = (same_ev_valid & (tid_s[:, None] != tid_s[None, :]) & (is_vtx_s[:, None] | is_vtx_s[None, :])).float()
+                    else:
+                        pos_m = (same_ev_valid & (tid_s[:, None] == tid_s[None, :])).float()
+                        neg_m = (same_ev_valid & (tid_s[:, None] != tid_s[None, :])).float()
                     pos_cnt = pos_m.sum()
                     neg_cnt = neg_m.sum()
                     pos_loss = ((1.0 - cos_mat) * pos_m).sum() / pos_cnt.clamp_min(1.0)
@@ -659,6 +971,54 @@ class Phase1WSDTrainer:
             y44 = raw_y44.clamp(0, 43)
             ce44 = F.cross_entropy(out["sig44_logits"].float(), y44, reduction="none")
             l3_topo = l3_topo + 0.15 * (ce44 * is_lab).sum() / is_lab.sum().clamp_min(1.0)
+
+        # Gen7.4.1 G741-B: Output-only mu_iso_aux_logit supervision (0.50 * BCE on has_inbore_muon & labeled & resolved!)
+        tau_resolved_g741 = (y4 != 2) | tau_br_valid
+        if is_g741_calib and "mu_iso_aux_logit" in out:
+            has_semi_ch = (
+                train_meta["has_semilep_charm_nu"].bool().to(dev)
+                if "has_semilep_charm_nu" in train_meta
+                else torch.zeros((bsz,), dtype=torch.bool, device=dev)
+            )
+            is_real_bore_mu = is_true_mu | has_semi_ch | rescued_tau_mu
+            ib_aux_m = (has_mu_obs & is_lab_ev & tau_resolved_g741).float()
+            ib_aux_cnt = ib_aux_m.sum()
+            ib_aux_has = (ib_aux_cnt > 0.5).float()
+            bce_mu_aux = F.binary_cross_entropy_with_logits(
+                out["mu_iso_aux_logit"].float(), is_real_bore_mu.float(), reduction="none"
+            )
+            l3_topo = l3_topo + 0.50 * ib_aux_has * (bce_mu_aux * ib_aux_m).sum() / ib_aux_cnt.clamp_min(1.0)
+
+        # Gen7.4.1 G741-C: Output-only cal_phys_aux_4 supervision (weight 0.15, masked by is_labeled_mc!)
+        if is_g741_scint3d and "cal_phys_aux_4" in out:
+            cpa4 = out["cal_phys_aux_4"].float()  # (B, 4)
+            l_cpa = torch.zeros((), dtype=torch.float32, device=dev)
+            if "true_n_pi0" in train_meta:
+                n_pi0 = train_meta["true_n_pi0"].long().to(dev)
+                m_pi0 = ((y4 != 2) & (n_pi0 >= 0) & is_lab_ev).float()
+                cnt_pi0 = m_pi0.sum()
+                sl1_pi0 = F.smooth_l1_loss(cpa4[:, 0], torch.log1p(n_pi0.clamp_min(0).float()), reduction="none")
+                l_cpa = l_cpa + (cnt_pi0 > 0.5).float() * (sl1_pi0 * m_pi0).sum() / cnt_pi0.clamp_min(1.0)
+            if "true_e_had_gev" in train_meta and e_vis_tgt is not None:
+                e_had_c = train_meta["true_e_had_gev"].float().to(dev).clamp_min(0.0)
+                had_frac_t = (e_had_c / (e_vis_tgt.clamp_min(0.0) + 1.0)).clamp(0.0, 1.5)
+                m_hf = is_lab_ev.float()
+                cnt_hf = m_hf.sum()
+                sl1_hf = F.smooth_l1_loss(cpa4[:, 1], had_frac_t, reduction="none")
+                l_cpa = l_cpa + (cnt_hf > 0.5).float() * (sl1_hf * m_hf).sum() / cnt_hf.clamp_min(1.0)
+            if "true_pt_miss_gev" in train_meta:
+                ptm_t = train_meta["true_pt_miss_gev"].float().to(dev).clamp_min(0.0)
+                m_ptm = is_lab_ev.float()
+                cnt_ptm = m_ptm.sum()
+                sl1_ptm = F.smooth_l1_loss(cpa4[:, 2], torch.log1p(ptm_t), reduction="none")
+                l_cpa = l_cpa + (cnt_ptm > 0.5).float() * (sl1_ptm * m_ptm).sum() / cnt_ptm.clamp_min(1.0)
+            # [3] BCE vs is_nonbore_mu_tgt = is_true_mu & (~has_mu_obs), masked by (~has_mu_obs) & is_labeled_mc & tau_resolved
+            is_nonbore_mu_tgt = is_true_mu & (~has_mu_obs)
+            m_nbm = ((~has_mu_obs) & is_lab_ev & tau_resolved_g741).float()
+            cnt_nbm = m_nbm.sum()
+            bce_nbm = F.binary_cross_entropy_with_logits(cpa4[:, 3], is_nonbore_mu_tgt.float(), reduction="none")
+            l_cpa = l_cpa + (cnt_nbm > 0.5).float() * (bce_nbm * m_nbm).sum() / cnt_nbm.clamp_min(1.0)
+            l3_topo = l3_topo + 0.15 * l_cpa
         if self.enable_lupi_step and self.model.varsurprise is not None:
             has_si = obs_batch.get("has_si_obs", torch.zeros((bsz,), dtype=torch.bool, device=dev)).to(dev).bool()
             act_lupi_idx = torch.nonzero(has_si, as_tuple=False).squeeze(-1)
@@ -667,6 +1027,7 @@ class Phase1WSDTrainer:
                 stripped_act = strip_silicon_observables(
                     act_obs,
                     gen7_anchor_routing=bool(getattr(self.model.cfg, "gen7_anchor_routing", False)),
+                    gen74_elliptical_anchor=bool(getattr(self.model.cfg, "gen74_elliptical_anchor", False)),
                 )
                 spec_c = out.get("_cache_spec_out")
                 pre_spec = (
@@ -708,7 +1069,17 @@ class Phase1WSDTrainer:
         losses_4 = torch.stack(
             [l0_rnla.clamp_min(1e-4), l1_vtx.clamp_min(1e-4), l2_kin.clamp_min(1e-4), l3_topo.clamp_min(1e-4)]
         )
-        n_valid = torch.tensor([float(bsz), n_v1, n_v2, float(bsz)], dtype=torch.float32, device=dev)
+        n_v2_final = torch.tensor(n_v2, dtype=torch.float32, device=dev)
+        if n_v2_iso_t is not None:
+            n_v2_final = torch.maximum(n_v2_final, n_v2_iso_t.to(dtype=torch.float32, device=dev))
+        n_valid = torch.stack(
+            [
+                torch.tensor(float(bsz), dtype=torch.float32, device=dev),
+                torch.tensor(n_v1, dtype=torch.float32, device=dev),
+                n_v2_final,
+                torch.tensor(float(bsz), dtype=torch.float32, device=dev),
+            ]
+        )
         return losses_4, n_valid, rnla_diag
 
     def train_step(
@@ -784,7 +1155,9 @@ class Phase1WSDTrainer:
                     obs_batch,
                     _return_encoder_cache=need_lupi_cache,
                 )
-            losses_4_2, n_valid_2, _ = self.compute_four_losses(out2, obs_batch, train_meta, amp_dtype=eff_amp_dtype)
+            losses_4_2, n_valid_2, _ = self.compute_four_losses(
+                out2, obs_batch, train_meta, amp_dtype=eff_amp_dtype, update_prior=False
+            )
             active_2 = (n_valid_2 >= self.famo.min_valid_count).float()
             total_loss_2 = ((w_fixed / scale_fixed) * losses_4_2 * active_2).sum()
             if use_scaler:
@@ -810,7 +1183,7 @@ class Phase1WSDTrainer:
                 else:
                     self.optimizer.zero_grad(set_to_none=True)
                     self.nonfinite_grad_skips += 1
-                    if self.nonfinite_grad_skips <= 5 or (self.nonfinite_grad_skips % 50 == 0):
+                    if self.nonfinite_grad_skips <= 20 or (self.nonfinite_grad_skips % 10 == 0):
                         print(
                             f"[WARN][Phase1] Skipping SAM optimizer step at step={self.step_count}: "
                             f"non-finite grad norm (skips={self.nonfinite_grad_skips}).",
@@ -840,7 +1213,7 @@ class Phase1WSDTrainer:
                     else:
                         self.optimizer.zero_grad(set_to_none=True)
                         self.nonfinite_grad_skips += 1
-                        if self.nonfinite_grad_skips <= 5 or (self.nonfinite_grad_skips % 50 == 0):
+                        if self.nonfinite_grad_skips <= 20 or (self.nonfinite_grad_skips % 10 == 0):
                             print(
                                 f"[WARN][Phase1] Skipping optimizer step at step={self.step_count}: "
                                 f"non-finite grad norm (skips={self.nonfinite_grad_skips}).",
@@ -941,7 +1314,9 @@ def _collate_phase1_varlen(
 
 
 def _to_device_dict(d: Mapping[str, Any], dev: torch.device) -> dict[str, Any]:
-    return {k: (v.to(dev, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in d.items()}
+    # Synchronous H2D (non_blocking=False) avoids the H100 NVL torch=2.7.1+cu125 + triton=3.3.1
+    # async H2D race with compiled si_encoder (6-arm bisect 1614069/1614081/1614085; <0.05% PCIe overhead).
+    return {k: (v.to(dev, non_blocking=False) if isinstance(v, torch.Tensor) else v) for k, v in d.items()}
 
 
 def _materialize_phase1_metrics(step_out: Mapping[str, torch.Tensor]) -> dict[str, Any]:
@@ -1165,6 +1540,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 include_truth=True,
                 gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
                 gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                gen74_elliptical_anchor=bool(getattr(cfg, "gen74_elliptical_anchor", False)),
             )
             ds_cooldown = (
                 Gen6MmapR3Dataset(
@@ -1172,6 +1548,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     include_truth=True,
                     gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
                     gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                    gen74_elliptical_anchor=bool(getattr(cfg, "gen74_elliptical_anchor", False)),
                 )
                 if args.cooldown_shards
                 else ds_stable
@@ -1223,6 +1600,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         else:
             stable_frac = max(0.0, 1.0 - warmup_frac)
 
+        regime_oversample_mults: tuple[float, float, float, float] | None = None
+        if args.train_shards and bool(args.regime_oversample) and sampler_stable is not None:
+            regime_oversample_mults = (
+                float(sampler_stable.front30_mult),
+                float(sampler_stable.interm_mult),
+                float(sampler_stable.scintonly_mult),
+                float(sampler_stable.inbore_mult),
+            )
         trainer = Phase1WSDTrainer(
             model,
             cfg,
@@ -1238,6 +1623,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             warmup_frac=warmup_frac,
             stable_frac=stable_frac,
             decay_shape=decay_shape,
+            regime_oversample_mults=regime_oversample_mults,
         )
 
         start_epoch = 0
@@ -1320,7 +1706,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             loader_common: dict[str, Any] = {
                 "batch_size": int(args.batch_size),
                 "num_workers": n_workers,
-                "pin_memory": (dev.type == "cuda"),
+                # Disable pinned-memory async staging to prevent H100 NVL cu125 + triton 3.3.1 H2D race (bisect 1614085).
+                "pin_memory": False,
                 "persistent_workers": (n_workers > 0),
                 "collate_fn": _collate_phase1_varlen,
             }

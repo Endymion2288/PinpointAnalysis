@@ -163,13 +163,18 @@ def paired_mcnemar_test(
 
 
 def _compute_midranks(x: np.ndarray) -> np.ndarray:
-    order = np.argsort(x)
-    sorted_x = x[order]
-    n = x.size
+    x_arr = np.asarray(x, dtype=np.float64)
+    n = x_arr.size
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if not np.all(np.isfinite(x_arr)):
+        return np.full(n, np.nan, dtype=np.float64)
+    order = np.argsort(x_arr)
+    sorted_x = x_arr[order]
     ranks = np.empty(n, dtype=np.float64)
     i = 0
     while i < n:
-        j = i
+        j = i + 1
         while j < n and sorted_x[j] == sorted_x[i]:
             j += 1
         mid = 0.5 * (i + j - 1) + 1.0
@@ -209,6 +214,17 @@ def paired_delong_auroc_test(
     y = np.asarray(y_true_pos, dtype=bool)
     sa = np.asarray(score_a, dtype=np.float64)
     sb = np.asarray(score_b, dtype=np.float64)
+    if (not np.all(np.isfinite(sa))) or (not np.all(np.isfinite(sb))):
+        return {
+            "auc_a": float("nan"),
+            "auc_b": float("nan"),
+            "delta_auc": float("nan"),
+            "se_a": float("nan"),
+            "se_b": float("nan"),
+            "se_diff": float("nan"),
+            "z_stat": float("nan"),
+            "p_value": float("nan"),
+        }
     pos_idx = np.flatnonzero(y)
     neg_idx = np.flatnonzero(~y)
     if pos_idx.size < 2 or neg_idx.size < 2:
@@ -812,6 +828,7 @@ def evaluate_dataset(
         freeze_manifest_path=freeze_manifest_path,
         gen7_anchor_routing=bool(getattr(model_cfg, "gen7_anchor_routing", False)),
         gen7_spec_mode=str(getattr(model_cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+        gen74_elliptical_anchor=bool(getattr(model_cfg, "gen74_elliptical_anchor", False)),
     )
     n_workers = int(num_workers)
     loader = DataLoader(

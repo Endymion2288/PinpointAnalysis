@@ -150,6 +150,7 @@ def compute_gen7_anchor_and_routing(
     *,
     sim_diffusion_um: torch.Tensor | None = None,
     mc_provenance_id: torch.Tensor | None = None,
+    gen74_elliptical_anchor: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Gen7.2 Module A: Backsplash-free shower-start `first_real_st`, single-plane `edep_mip^2` Si
     / full-shower calorimeter `v_anchor_mm`, pure `Front30`/`Interm150` regimes, exclusive
@@ -332,6 +333,89 @@ def compute_gen7_anchor_and_routing(
         vx = torch.where(use_si_anch, si_wx_e1 / si_w_e1.clamp_min(1e-3), cal_x)
         vy = torch.where(use_si_anch, si_wy_e1 / si_w_e1.clamp_min(1e-3), cal_y)
         vz = torch.where(use_si_anch, pix_z_t[first_si_anch.clamp(0, N_PLANES_GEN6 - 1)], cal_z)
+
+        anchor_aniso_feat: torch.Tensor | None = None
+        if gen74_elliptical_anchor:
+            # Gen7.4: Strictly fallback-only anisotropic elliptical rescue on Front30 events where primary R=10 mm failed!
+            # ((x - cal_x)/10)^2 + ((y - cal_y)/40)^2 <= 1, peak-density +-6 mm Y-band via 32-bin 8mm histogram (ZERO sync!)
+            need_rescue = has_f30_g7 & (~use_si_anch)
+            use_rescue = torch.zeros((bsz,), dtype=torch.bool, device=device)
+            rx = cal_x
+            ry = cal_y
+            rz = cal_z
+            if n_cl_tot > 0:
+                ellip_c = (
+                    sig_mask_c
+                    & (pl_i64 < 6)
+                    & (((x_c - cal_x[ev_i64]) / 10.0).pow(2) + ((y_c - cal_y[ev_i64]) / 40.0).pow(2) <= 1.0)
+                )
+                # 32 bins of 8 mm covering [-140, +116] mm (> full 196 mm pixel sensor Y span)
+                y_bin = torch.floor((y_c + 140.0) / 8.0).to(torch.int64).clamp(0, 31)
+                flat_eb = ev_i64 * 32 + y_bin
+                hist_y = torch.zeros((bsz, 32), device=device, dtype=torch.float32)
+                hist_y.view(-1).scatter_add_(0, flat_eb, ellip_c.float())
+                win3_y = torch.nn.functional.avg_pool1d(hist_y.unsqueeze(1), kernel_size=3, stride=1, padding=1).squeeze(1) * 3.0
+                pk_bin = win3_y.argmax(dim=1)  # (B,)
+                y_pk_bin_c = -136.0 + 8.0 * pk_bin.float()
+                in_3bin = ellip_c & ((y_bin - pk_bin[ev_i64]).abs() <= 1)
+                w3b = in_3bin.float()
+                sum_w3b = torch.zeros((bsz,), device=device, dtype=torch.float32)
+                sum_wy3b = torch.zeros((bsz,), device=device, dtype=torch.float32)
+                sum_w3b.scatter_add_(0, ev_i64, w3b)
+                sum_wy3b.scatter_add_(0, ev_i64, w3b * y_c)
+                y_pk = torch.where(sum_w3b > 0.5, sum_wy3b / sum_w3b.clamp_min(1.0), y_pk_bin_c)
+
+                band_c = ellip_c & ((y_c - y_pk[ev_i64]).abs() <= 6.0)
+                band_pl_cnt = torch.zeros((bsz, N_PLANES_GEN6), device=device, dtype=torch.float32)
+                band_pl_cnt.view(-1).scatter_add_(0, flat_ep, band_c.float())
+                band_tot_cnt = band_pl_cnt[:, :6].sum(dim=1)
+                band_elig_2 = f30_planes_15 & (band_pl_cnt >= 2.0)
+                first_band_2 = torch.where(
+                    band_elig_2, pl_grid, torch.full_like(pl_grid, N_PLANES_GEN6)
+                ).amin(dim=1)
+                band_elig_1 = f30_planes_15 & (band_pl_cnt >= 1.0)
+                first_band_1 = torch.where(
+                    band_elig_1, pl_grid, torch.full_like(pl_grid, N_PLANES_GEN6)
+                ).amin(dim=1)
+                has_same_pl2 = first_band_2 < 6
+                res_pl = torch.where(has_same_pl2, first_band_2, first_band_1)
+                in_res = torch.where(has_same_pl2[ev_i64], band_c & (pl_i64 == first_band_2[ev_i64]), band_c)
+                e_res = e_mip_c.clamp(0.0, 20.0)
+                w_res_c = (e_res * e_res + 1e-4) * in_res.float()
+                res_w = torch.zeros((bsz,), device=device, dtype=torch.float32)
+                res_wx = torch.zeros((bsz,), device=device, dtype=torch.float32)
+                res_wy = torch.zeros((bsz,), device=device, dtype=torch.float32)
+                res_w.scatter_add_(0, ev_i64, w_res_c)
+                res_wx.scatter_add_(0, ev_i64, w_res_c * x_c)
+                res_wy.scatter_add_(0, ev_i64, w_res_c * y_c)
+                use_rescue = need_rescue & (band_tot_cnt >= 2.0) & (res_w > 1e-3) & (res_pl < 6)
+                rx = res_wx / res_w.clamp_min(1e-3)
+                ry = res_wy / res_w.clamp_min(1e-3)
+                rz = pix_z_t[res_pl.clamp(0, N_PLANES_GEN6 - 1)]
+
+            vx = torch.where(use_rescue, rx, vx)
+            vy = torch.where(use_rescue, ry, vy)
+            vz = torch.where(use_rescue, rz, vz)
+            use_si_final = use_si_anch | use_rescue
+            # Pinpoint_G4 geometry (DetectorConstruction.cc:328,396-409): all 12 PinpointBlocks (0..5 and
+            # intermediate 12,19,26,33,40,47) are X-only (zero Y-bars), station 54 is empty; only FortuneBlocks have Y.
+            has_y_at_frs = (
+                (first_real_st >= 6)
+                & (first_real_st < N_STATIONS_GEN6)
+                & ((first_real_st.unsqueeze(1) == s_inter_t.unsqueeze(0)).sum(dim=1) == 0)
+            )
+            cal_has_y_at_frs = has_y_at_frs.float()
+            sigma_x_est = torch.where(use_si_final, torch.full_like(vx, 2.0), torch.full_like(vx, 5.0))
+            sigma_y_est = torch.where(
+                use_si_final,
+                torch.full_like(vy, 2.5),
+                torch.where(has_y_at_frs, torch.full_like(vy, 5.0), torch.full_like(vy, 26.0)),
+            )
+            anchor_aniso_feat = torch.stack(
+                [cal_has_y_at_frs, torch.log1p(sigma_x_est / 10.0), torch.log1p(sigma_y_est / 10.0)],
+                dim=-1,
+            )
+
         v_anchor_mm = torch.stack([vx, vy, vz], dim=-1)
 
         o_route = torch.stack(
@@ -401,7 +485,7 @@ def compute_gen7_anchor_and_routing(
             dim=-1,
         )
 
-    return {
+    ret_ar: dict[str, torch.Tensor] = {
         "first_real_st": first_real_st,
         "v_anchor_mm": v_anchor_mm,
         "o_route": o_route,
@@ -411,6 +495,9 @@ def compute_gen7_anchor_and_routing(
         "has_downstream_si_obs": has_downstream_si_obs,
         "global_feat_clean": global_feat_clean,
     }
+    if anchor_aniso_feat is not None:
+        ret_ar["anchor_aniso_feat"] = anchor_aniso_feat
+    return ret_ar
 
 
 def derive_cl_raw_ptr(n_pix_peaks_or_morph: torch.Tensor) -> torch.Tensor:
@@ -721,12 +808,14 @@ class Gen6MmapR3Dataset(Dataset):
         freeze_manifest_path: str | Path | None = None,
         gen7_anchor_routing: bool = False,
         gen7_spec_mode: Literal["legacy_32", "stratified_96_multitrk"] = "legacy_32",
+        gen74_elliptical_anchor: bool = False,
     ) -> None:
         self.include_truth = bool(include_truth) and (not is_pure_ssl)
         self.is_pure_ssl = bool(is_pure_ssl)
         self.view_idx_encoding = view_idx_encoding
         self.gen7_anchor_routing = bool(gen7_anchor_routing)
         self.gen7_spec_mode = str(gen7_spec_mode)
+        self.gen74_elliptical_anchor = bool(gen74_elliptical_anchor)
         self._shards: list[_MmapShardHandle] = []
         self._cum_offsets: list[int] = [0]
         self.truncation_count: int = 0
@@ -958,6 +1047,7 @@ class Gen6MmapR3Dataset(Dataset):
                 _np_to_tensor(spec_feat, torch.float32).unsqueeze(0),
                 sim_diffusion_um=torch.tensor([sim_diff], dtype=torch.float32),
                 mc_provenance_id=torch.tensor([prov_id], dtype=torch.uint8),
+                gen74_elliptical_anchor=self.gen74_elliptical_anchor,
             )
             o_route = g7_ar["o_route"][0].numpy()
             v_anchor = g7_ar["v_anchor_mm"][0].numpy()
@@ -966,11 +1056,13 @@ class Gen6MmapR3Dataset(Dataset):
             has_vtx_si_obs_1 = has_si_obs
             has_downstream_si_obs_1 = bool(g7_ar["has_downstream_si_obs"][0].item())
             first_real_st_1 = int(g7_ar["first_real_st"][0].item())
+            anchor_aniso_1 = g7_ar["anchor_aniso_feat"][0].numpy() if "anchor_aniso_feat" in g7_ar else None
             global_feat = g7_ar["global_feat_clean"][0].numpy()
         else:
             has_vtx_si_obs_1 = None
             has_downstream_si_obs_1 = None
             first_real_st_1 = None
+            anchor_aniso_1 = None
 
         obs_item: dict[str, np.ndarray] = {
             "bar_pe_sat": bar_pe,
@@ -1000,6 +1092,8 @@ class Gen6MmapR3Dataset(Dataset):
             obs_item["has_vtx_si_obs"] = np.bool_(has_vtx_si_obs_1)
             obs_item["has_downstream_si_obs"] = np.bool_(has_downstream_si_obs_1)
             obs_item["first_real_st"] = np.int64(first_real_st_1)
+            if anchor_aniso_1 is not None:
+                obs_item["anchor_aniso_feat"] = anchor_aniso_1
 
         train_meta: dict[str, Any] = {"is_labeled_mc": not shard.is_pure_ssl}
         if shard.include_truth:
@@ -1013,6 +1107,7 @@ class Gen6MmapR3Dataset(Dataset):
             for tk in (
                 "label_4", "label_7", "bg_proc_id", "tau_branch", "tau_branch_valid",
                 "charm_flag", "is_w184", "region_true_id", "has_true_sv", "true_sv_valid",
+                "has_semilep_charm_nu", "true_n_pi0", "true_pt_miss_gev",
                 "sig44_label", "vertex_xyz_mm", "true_pv_xyz_mm", "true_sv_xyz_mm",
                 "true_e_vis_gev", "true_e_had_gev", "true_e_lep_gev", "true_p_vis_gev",
                 "true_nomad_cos_philH", "init_e_gev", "tau_decay_L3d_mm",
@@ -1597,6 +1692,7 @@ class Gen6MmapR3Dataset(Dataset):
                 spec_feat_t,
                 sim_diffusion_um=sim_diff_t,
                 mc_provenance_id=prov_t,
+                gen74_elliptical_anchor=self.gen74_elliptical_anchor,
             )
             obs_batch["v_anchor_mm"] = g7_ar["v_anchor_mm"]
             obs_batch["o_route"] = g7_ar["o_route"]
@@ -1606,6 +1702,8 @@ class Gen6MmapR3Dataset(Dataset):
             obs_batch["has_downstream_si_obs"] = g7_ar["has_downstream_si_obs"]
             obs_batch["first_real_st"] = g7_ar["first_real_st"]
             obs_batch["global_feat_clean"] = g7_ar["global_feat_clean"]
+            if "anchor_aniso_feat" in g7_ar:
+                obs_batch["anchor_aniso_feat"] = g7_ar["anchor_aniso_feat"]
             regime_np = g7_ar["regime_obs_id"].numpy()
             _attach_vtx_si_precompact_cpu(obs_batch)
 
@@ -1670,10 +1768,13 @@ class Gen6MmapR3Dataset(Dataset):
             ("region_true_id", np.int64, torch.int64, -1),
             ("has_true_sv", np.bool_, torch.bool, False),
             ("true_sv_valid", np.bool_, torch.bool, False),
+            ("has_semilep_charm_nu", np.bool_, torch.bool, False),
+            ("true_n_pi0", np.int64, torch.int64, -1),
             ("sig44_label", np.int64, torch.int64, -1),
             ("true_e_vis_gev", np.float32, torch.float32, 0.0),
             ("true_e_had_gev", np.float32, torch.float32, 0.0),
             ("true_e_lep_gev", np.float32, torch.float32, 0.0),
+            ("true_pt_miss_gev", np.float32, torch.float32, 0.0),
             ("true_nomad_cos_philH", np.float32, torch.float32, 0.0),
             ("init_e_gev", np.float32, torch.float32, 0.0),
             ("tau_decay_L3d_mm", np.float32, torch.float32, -1.0),
@@ -2022,10 +2123,13 @@ def _merge_precollated_gen6_batches(
         "region_true_id": (torch.int64, -1),
         "has_true_sv": (torch.bool, False),
         "true_sv_valid": (torch.bool, False),
+        "has_semilep_charm_nu": (torch.bool, False),
+        "true_n_pi0": (torch.int64, -1),
         "sig44_label": (torch.int64, -1),
         "true_e_vis_gev": (torch.float32, 0.0),
         "true_e_had_gev": (torch.float32, 0.0),
         "true_e_lep_gev": (torch.float32, 0.0),
+        "true_pt_miss_gev": (torch.float32, 0.0),
         "true_nomad_cos_philH": (torch.float32, 0.0),
         "init_e_gev": (torch.float32, 0.0),
         "tau_decay_L3d_mm": (torch.float32, -1.0),
@@ -2258,6 +2362,10 @@ def collate_gen6_r3_varlen(
         obs_batch["has_downstream_si_obs"] = torch.tensor([bool(o["has_downstream_si_obs"]) for o, _ in samples], dtype=torch.bool)
     if all("first_real_st" in o for o, _ in samples):
         obs_batch["first_real_st"] = torch.tensor([int(o["first_real_st"]) for o, _ in samples], dtype=torch.int64)
+    if all("anchor_aniso_feat" in o for o, _ in samples):
+        obs_batch["anchor_aniso_feat"] = torch.stack(
+            [_to_writable_tensor(o["anchor_aniso_feat"], dtype=torch.float32) for o, _ in samples], dim=0
+        )
     if "has_vtx_si_obs" in obs_batch:
         _attach_vtx_si_precompact_cpu(obs_batch)
 
@@ -2298,10 +2406,13 @@ def collate_gen6_r3_varlen(
         ("region_true_id", torch.int64, -1),
         ("has_true_sv", torch.bool, False),
         ("true_sv_valid", torch.bool, False),
+        ("has_semilep_charm_nu", torch.bool, False),
+        ("true_n_pi0", torch.int64, -1),
         ("sig44_label", torch.int64, -1),
         ("true_e_vis_gev", torch.float32, 0.0),
         ("true_e_had_gev", torch.float32, 0.0),
         ("true_e_lep_gev", torch.float32, 0.0),
+        ("true_pt_miss_gev", torch.float32, 0.0),
         ("true_nomad_cos_philH", torch.float32, 0.0),
         ("init_e_gev", torch.float32, 0.0),
         ("tau_decay_L3d_mm", torch.float32, -1.0),
@@ -2314,7 +2425,14 @@ def collate_gen6_r3_varlen(
     present_keys = set().union(*(m.keys() for _, m in samples))
     for k, dt, fill in scalar_truth_specs:
         if k in present_keys:
-            vals = [m[k].item() if isinstance(m.get(k), np.ndarray) and m[k].ndim == 0 else m.get(k, fill) for _, m in samples]
+            vals = [
+                (
+                    bool(m[k])
+                    if isinstance(m.get(k), np.bool_)
+                    else (m[k].item() if isinstance(m.get(k), np.ndarray) and m[k].ndim == 0 else m.get(k, fill))
+                )
+                for _, m in samples
+            ]
             meta_out[k] = torch.tensor(vals, dtype=dt)
     if "sig44_label" in meta_out:
         s44_t = meta_out["sig44_label"]
@@ -2643,6 +2761,7 @@ def apply_zero_leakage_online_mask(
     masked_cal_stations: torch.Tensor | None = None,  # (B, 54) bool: True = MASKED (hidden!)
     view_idx_encoding: Literal["linear40", "bit6"] = "linear40",
     gen7_anchor_routing: bool | None = None,
+    gen74_elliptical_anchor: bool | None = None,
 ) -> Gen6ObservableBatch:
     """Strict anti-masking-leakage operator $\\Pi_M(X)$ for Phase-0C `SRD-PixelJEPA` & `SuperJEPA`.
 
@@ -2817,6 +2936,11 @@ def apply_zero_leakage_online_mask(
         if gen7_anchor_routing is not None
         else (("first_real_st" in batch) or ("has_vtx_si_obs" in batch))
     )
+    use_g74_ell = (
+        bool(gen74_elliptical_anchor)
+        if gen74_elliptical_anchor is not None
+        else ("anchor_aniso_feat" in batch)
+    )
     if use_g7_ar:
         g7_ar = compute_gen7_anchor_and_routing(
             pe_grid_vis,
@@ -2829,6 +2953,7 @@ def apply_zero_leakage_online_mask(
             batch["spec_feat_clean"],
             sim_diffusion_um=batch.get("sim_diffusion_um"),
             mc_provenance_id=batch.get("mc_provenance_id"),
+            gen74_elliptical_anchor=use_g74_ell,
         )
         out["v_anchor_mm"] = g7_ar["v_anchor_mm"]
         out["o_route"] = g7_ar["o_route"]
@@ -2838,10 +2963,14 @@ def apply_zero_leakage_online_mask(
         out["first_real_st"] = g7_ar["first_real_st"]
         out["regime_obs_id"] = g7_ar["regime_obs_id"]
         out["global_feat_clean"] = g7_ar["global_feat_clean"]
+        if "anchor_aniso_feat" in g7_ar:
+            out["anchor_aniso_feat"] = g7_ar["anchor_aniso_feat"]
+        else:
+            out.pop("anchor_aniso_feat", None)
         return out  # type: ignore[return-value]
 
     # When Gen7 anchor routing is explicitly disabled, ensure stale Gen7 routing keys are removed
-    for _stale_g7_k in ("first_real_st", "has_vtx_si_obs", "has_downstream_si_obs"):
+    for _stale_g7_k in ("first_real_st", "has_vtx_si_obs", "has_downstream_si_obs", "anchor_aniso_feat"):
         out.pop(_stale_g7_k, None)
 
     st_pe_vis = pe_grid_vis.sum(dim=(1, 3))  # (B, 54)

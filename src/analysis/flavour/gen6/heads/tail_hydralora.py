@@ -424,9 +424,10 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         hf = h_l0.float()
         if self.feature_mode == "rich_pre_moe":
             assert self.aux_norm is not None and self.aux_proj is not None
-            z_trunk = hf[..., : self.d_trunk]
-            aux_raw = hf[..., self.d_trunk :]
-            h = z_trunk + self.aux_proj(self.aux_norm(aux_raw))
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                z_trunk = hf[..., : self.d_trunk].float()
+                aux_raw = hf[..., self.d_trunk :].float()
+                h = z_trunk + self.aux_proj(self.aux_norm(aux_raw))
         else:
             h = hf
 
@@ -561,6 +562,12 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
         )
         supports_lcag_gate = hasattr(self.frozen_stage1_model, "topodecay")
         use_fullpix_si = bool(getattr(self.frozen_stage1_model, "use_fullpix_si", False))
+        is_g7_si = bool(getattr(self.frozen_stage1_model, "_is_g7_si", False))
+        _s1_cfg = getattr(self.frozen_stage1_model, "cfg", None)
+        has_g74_si_cal_spec = bool(getattr(_s1_cfg, "gen74_si_muon_d0_preshower", False)) or bool(
+            getattr(_s1_cfg, "gen741_siclean", False)
+        )
+        has_g74_mu_iso = bool(getattr(_s1_cfg, "gen74_hgpflow_mu_iso", False))
         t0 = time.perf_counter()
         batches_done = 0
 
@@ -631,12 +638,18 @@ class SpectralTailHydraLoRAWrapper(nn.Module):
                         if ((not spec_changed) and ((not is_g7_spec) or (not cal_changed)))
                         else None
                     )
-                    pre_cal = dig0_cal_c if ((not cal_changed) and (not spec_changed)) else None
+                    pre_cal = (
+                        dig0_cal_c
+                        if ((not cal_changed) and (not spec_changed) and (not (has_g74_mu_iso and si_changed)))
+                        else None
+                    )
                     # CleanDualSiEncoder does not read cal_coarse_axis / cal_front_bar_e -> si_out is
-                    # strictly invariant to calorimeter shifts; FullPixFrontend reads cal_out when cal changes.
+                    # strictly invariant to calorimeter shifts; FullPixFrontend / Gen7VertexSiFrontend /
+                    # Gen7.4 muon-d0+preshower & mu_iso read cal_out/spec_out when cal or spec changes.
+                    si_depends_on_cal = use_fullpix_si or is_g7_si or has_g74_si_cal_spec or has_g74_mu_iso
                     pre_si = (
                         dig0_si_c
-                        if ((not si_changed) and (not spec_changed) and ((not use_fullpix_si) or (not cal_changed)))
+                        if ((not si_changed) and (not spec_changed) and ((not si_depends_on_cal) or (not cal_changed)))
                         else None
                     )
                     return self.frozen_stage1_model(

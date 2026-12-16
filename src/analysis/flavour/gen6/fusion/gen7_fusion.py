@@ -209,12 +209,18 @@ class Gen7CrossModalFlexFusion(nn.Module):
         n_layers: int = 2,
         n_heads: int = 8,
         dropout: float = 0.08,
+        gen74_hgpflow_mu_iso: bool = False,
+        gen74_uncollapse_si_slots: bool = False,
+        gen741_siclean: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = int(d_fuse)
         self.n_particle_slots = int(n_particle_slots)
         self.n_heads = n_heads if d_fuse % n_heads == 0 else 4
         self.head_dim = d_fuse // self.n_heads
+        self.gen74_hgpflow_mu_iso = bool(gen74_hgpflow_mu_iso)
+        self.gen74_uncollapse_si_slots = bool(gen74_uncollapse_si_slots)
+        self.gen741_siclean = bool(gen741_siclean)
 
         knots, rho, i0 = _build_cum_x0_knots()
         self.register_buffer("_x0_knots", torch.tensor(knots, dtype=torch.float32), persistent=False)
@@ -222,9 +228,12 @@ class Gen7CrossModalFlexFusion(nn.Module):
         self.register_buffer("_x0_i0", torch.tensor(i0, dtype=torch.float32), persistent=False)
 
         # Modality input projections -> d_fuse
-        self.si_proj = nn.Sequential(RMSNorm(d_si + 7), nn.Linear(d_si + 7, d_fuse), RMSNorm(d_fuse))
+        # Gen7.4.1 G741-A appends ONLY pure-geometric asinh(trk_signed_ip_sig/2) (+1 dim, NO trk_gn2_probs shortcut!)
+        si_in_d = d_si + (14 if self.gen74_uncollapse_si_slots else (8 if self.gen741_siclean else 7))
+        spec_in_d = d_spec + (9 if self.gen74_hgpflow_mu_iso else 8)
+        self.si_proj = nn.Sequential(RMSNorm(si_in_d), nn.Linear(si_in_d, d_fuse), RMSNorm(d_fuse))
         self.cal_proj = nn.Sequential(RMSNorm(d_cal + 9), nn.Linear(d_cal + 9, d_fuse), RMSNorm(d_fuse))
-        self.spec_proj = nn.Sequential(RMSNorm(d_spec + 8), nn.Linear(d_spec + 8, d_fuse), RMSNorm(d_fuse))
+        self.spec_proj = nn.Sequential(RMSNorm(spec_in_d), nn.Linear(spec_in_d, d_fuse), RMSNorm(d_fuse))
         self.ipt_proj = nn.Sequential(RMSNorm(d_si + 6), nn.Linear(d_si + 6, d_fuse), RMSNorm(d_fuse))
         self.mod_emb = nn.Embedding(4, d_fuse)
 
@@ -328,6 +337,16 @@ class Gen7CrossModalFlexFusion(nn.Module):
             ],
             dim=-1,
         )
+        if self.gen74_uncollapse_si_slots:
+            trk_sip = si_out.get("trk_signed_ip_sig", torch.zeros_like(trk_ip)).float()
+            trk_gn2 = si_out.get(
+                "trk_gn2_probs",
+                torch.zeros((bsz, int(trk_m.shape[1]), 6), dtype=torch.float32, device=dev),
+            ).float()
+            si_g = torch.cat([si_g, torch.asinh(trk_sip / 2.0).unsqueeze(-1), trk_gn2], dim=-1)
+        elif self.gen741_siclean:
+            trk_sip = si_out.get("trk_signed_ip_sig", torch.zeros_like(trk_ip)).float()
+            si_g = torch.cat([si_g, torch.asinh(trk_sip / 2.0).unsqueeze(-1)], dim=-1)
         h_si = self.si_proj(torch.cat([trk_f, si_g.to(dtype)], dim=-1)) + self.mod_emb.weight[0].to(dtype)
         h_si = h_si * trk_m.to(dtype).unsqueeze(-1)
         z_si = trk_st[..., 2]
@@ -375,6 +394,9 @@ class Gen7CrossModalFlexFusion(nn.Module):
             ],
             dim=-1,
         )
+        if self.gen74_hgpflow_mu_iso:
+            g_iso_sp = spec_out.get("g_mu_iso", torch.zeros((bsz,), dtype=torch.float32, device=dev)).float()
+            s_g = torch.cat([s_g, g_iso_sp.view(bsz, 1, 1).expand(bsz, int(s_m.shape[1]), 1)], dim=-1)
         h_spec = self.spec_proj(torch.cat([s_f, s_g.to(dtype)], dim=-1)) + self.mod_emb.weight[2].to(dtype)
         h_spec = h_spec * s_m.to(dtype).unsqueeze(-1)
         z_spec = s_xyz[..., 2]
@@ -852,11 +874,16 @@ class Gen7TopoDecayReasoner(nn.Module):
         gen7_fusion_mode: Literal["static_mipart_32", "flash_lgatr_32"] = "static_mipart_32",
         compute_lcag_logits: bool = False,
         dropout: float = 0.08,
+        gen74_uncollapse_si_slots: bool = False,
+        gen741_siclean: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = int(d_fuse)
         self.gen7_fusion_mode = str(gen7_fusion_mode)
         self.compute_lcag_logits = bool(compute_lcag_logits)
+        self.gen74_uncollapse_si_slots = bool(gen74_uncollapse_si_slots)
+        self.gen741_siclean = bool(gen741_siclean)
+        self._use_signed_ip_asym = bool(self.gen74_uncollapse_si_slots or self.gen741_siclean)
 
         if gen7_fusion_mode == "flash_lgatr_32":
             self.backbone: nn.Module = Gen7FlashLGATr(
@@ -891,11 +918,12 @@ class Gen7TopoDecayReasoner(nn.Module):
         self.kin_par_in_norm = RMSNorm(d_fuse)
         self.kin_par_compress = nn.Linear(d_fuse, 32)
         self.kin_par_flat_norm = RMSNorm(7 * 32)
-        self.kin_scal_norm = RMSNorm(11)
-        # 7*32 + 8 (fastmtt) + 3 (cos_phi_eH, cos_phi_mipH, rear_mip_trail_st_frac) = 235 -> 128
+        kin_scal_dim = 15 if self._use_signed_ip_asym else 11
+        self.kin_scal_norm = RMSNorm(kin_scal_dim)
+        # 7*32 + 8 (fastmtt) + 3 (cos_phi_eH, cos_phi_mipH, rear_mip_trail_st_frac) [+ 4 signed IP asym] -> 128
         self.kin_proj = nn.Sequential(
-            RMSNorm(7 * 32 + 11),
-            nn.Linear(7 * 32 + 11, 128),
+            RMSNorm(7 * 32 + kin_scal_dim),
+            nn.Linear(7 * 32 + kin_scal_dim, 128),
             nn.SiLU(),
             nn.Dropout(dropout),
             nn.Linear(128, 128),
@@ -1023,6 +1051,29 @@ class Gen7TopoDecayReasoner(nn.Module):
                 [fastmtt_v2_feat, cos_eH.unsqueeze(-1), cos_mipH.unsqueeze(-1), rear_mip.unsqueeze(-1)],
                 dim=-1,
             )
+            if self._use_signed_ip_asym:
+                if "trk_signed_ip_sig" in vtx_dict and "trk_mask" in vtx_dict:
+                    sip = vtx_dict["trk_signed_ip_sig"].float()
+                    tm_v = vtx_dict["trk_mask"].bool()
+                    tm_f = tm_v.float()
+                    n_tv = tm_f.sum(dim=1)
+                    has_tv = (n_tv > 0.5).float()
+                    sip_mean = (sip * tm_f).sum(dim=1) / n_tv.clamp_min(1.0)
+                    sip_max = torch.where(tm_v, sip, torch.full_like(sip, -1e4)).amax(dim=1) * has_tv
+                    sip_min = torch.where(tm_v, sip, torch.full_like(sip, 1e4)).amin(dim=1) * has_tv
+                    sip_pos_frac = ((sip > 0.0) & tm_v).float().sum(dim=1) / n_tv.clamp_min(1.0)
+                    sip_sum4 = torch.stack(
+                        [
+                            sip_mean.clamp(-30.0, 30.0) / 10.0,
+                            sip_max.clamp(-30.0, 30.0) / 10.0,
+                            sip_min.clamp(-30.0, 30.0) / 10.0,
+                            sip_pos_frac,
+                        ],
+                        dim=-1,
+                    ) * has_tv.unsqueeze(-1)
+                else:
+                    sip_sum4 = torch.zeros((bsz, 4), dtype=torch.float32, device=dev)
+                kin_scalars = torch.cat([kin_scalars, sip_sum4], dim=-1)
 
             w_i_n = F.normalize(self.p_iso.weight.float(), dim=-1, eps=1e-6)
             w_b_n = F.normalize(self.p_bulk.weight.float(), dim=-1, eps=1e-6)

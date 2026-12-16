@@ -923,6 +923,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 include_truth=True,
                 gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
                 gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                gen74_elliptical_anchor=bool(getattr(cfg, "gen74_elliptical_anchor", False)),
             )
             if len(ds) > 0:
                 n_workers = int(args.num_workers)
@@ -1010,6 +1011,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     include_truth=True,
                     gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
                     gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                    gen74_elliptical_anchor=bool(getattr(cfg, "gen74_elliptical_anchor", False)),
                 )
                 if len(val_ds) > 0:
                     n_workers_v = int(args.num_workers)

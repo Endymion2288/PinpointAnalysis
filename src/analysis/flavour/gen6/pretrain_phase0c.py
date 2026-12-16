@@ -214,6 +214,7 @@ def apply_zero_leak_masking(
     pitch_x_mm: float = PITCH_X_MM,
     pitch_y_mm: float = PITCH_Y_MM,
     gen7_anchor_routing: bool | None = None,
+    gen74_elliptical_anchor: bool | None = None,
 ) -> dict[str, torch.Tensor]:
     """Construct zero-leakage visible context batch Pi_M(X) for Phase-0C SRD-PixelJEPA / SuperJEPA.
 
@@ -260,6 +261,7 @@ def apply_zero_leak_masking(
                 masked_cal_stations=m_cal,
                 view_idx_encoding=enc,  # type: ignore[arg-type]
                 gen7_anchor_routing=gen7_anchor_routing,
+                gen74_elliptical_anchor=gen74_elliptical_anchor,
             )
         )
 
@@ -334,6 +336,11 @@ def apply_zero_leak_masking(
         if gen7_anchor_routing is not None
         else (("first_real_st" in batch) or ("has_vtx_si_obs" in batch))
     )
+    use_g74_ell = (
+        bool(gen74_elliptical_anchor)
+        if gen74_elliptical_anchor is not None
+        else ("anchor_aniso_feat" in batch)
+    )
     if use_g7_ar:
         cl_p_v = vis.get("cl_plane", torch.zeros((0,), dtype=torch.uint8, device=dev))
         cl_ptr_v = vis.get("batch_cl_ptr", torch.zeros((bsz + 1,), dtype=torch.int64, device=dev)).long()
@@ -362,6 +369,7 @@ def apply_zero_leak_masking(
             sp_clean,
             sim_diffusion_um=vis.get("sim_diffusion_um"),
             mc_provenance_id=vis.get("mc_provenance_id"),
+            gen74_elliptical_anchor=use_g74_ell,
         )
         vis["v_anchor_mm"] = g7_ar["v_anchor_mm"]
         vis["o_route"] = g7_ar["o_route"]
@@ -371,9 +379,13 @@ def apply_zero_leak_masking(
         vis["first_real_st"] = g7_ar["first_real_st"]
         vis["regime_obs_id"] = g7_ar["regime_obs_id"]
         vis["global_feat_clean"] = g7_ar["global_feat_clean"]
+        if "anchor_aniso_feat" in g7_ar:
+            vis["anchor_aniso_feat"] = g7_ar["anchor_aniso_feat"]
+        else:
+            vis.pop("anchor_aniso_feat", None)
         return vis
 
-    for _stale_k in ("first_real_st", "has_vtx_si_obs", "has_downstream_si_obs"):
+    for _stale_k in ("first_real_st", "has_vtx_si_obs", "has_downstream_si_obs", "anchor_aniso_feat"):
         vis.pop(_stale_k, None)
     reg_id = vis.get("regime_obs_id", torch.full((bsz,), 2, dtype=torch.long, device=dev))
     v_anc_new, o_route_new, has_si_new = recompute_observables_from_visible(
@@ -851,6 +863,7 @@ class Phase0CPretrainWrapper(nn.Module):
             pitch_x_mm=self.cfg.pitch_x_mm,
             pitch_y_mm=self.cfg.pitch_y_mm,
             gen7_anchor_routing=bool(getattr(self.cfg, "gen7_anchor_routing", False)),
+            gen74_elliptical_anchor=bool(getattr(self.cfg, "gen74_elliptical_anchor", False)),
         )
         need_lupi_ctx_cache = use_2pass and (model.varsurprise is not None)
         out_ctx = model(vis_batch, compute_lcag_logits=False, _return_encoder_cache=need_lupi_ctx_cache)
@@ -1100,7 +1113,9 @@ class Phase0CPretrainWrapper(nn.Module):
             if int(act_lupi_idx.shape[0]) > 0:
                 act_obs = slice_obs_batch_for_lupi(online_batch, act_lupi_idx)
                 stripped_act = strip_silicon_observables(
-                    act_obs, gen7_anchor_routing=bool(getattr(self.cfg, "gen7_anchor_routing", False))
+                    act_obs,
+                    gen7_anchor_routing=bool(getattr(self.cfg, "gen7_anchor_routing", False)),
+                    gen74_elliptical_anchor=bool(getattr(self.cfg, "gen74_elliptical_anchor", False)),
                 )
                 spec_c = out_online.get("_cache_spec_out")
                 pre_spec = (
@@ -1271,7 +1286,8 @@ def _collate_phase0c_varlen(
 
 
 def _to_device_dict(d: Mapping[str, Any], dev: torch.device) -> dict[str, Any]:
-    return {k: (v.to(dev, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in d.items()}
+    # Synchronous H2D (non_blocking=False) matches train_phase1_wsd.py v2 (H100 NVL cu125 + triton 3.3.1 race guard).
+    return {k: (v.to(dev, non_blocking=False) if isinstance(v, torch.Tensor) else v) for k, v in d.items()}
 
 
 def _materialize_phase0c_losses(diag: Mapping[str, torch.Tensor]) -> dict[str, float]:
@@ -1475,6 +1491,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 include_truth=True,
                 gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
                 gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                gen74_elliptical_anchor=bool(getattr(cfg, "gen74_elliptical_anchor", False)),
             )
             ssl_ds = (
                 Gen6MmapR3Dataset(
@@ -1482,6 +1499,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     is_pure_ssl=True,
                     gen7_anchor_routing=bool(getattr(cfg, "gen7_anchor_routing", False)),
                     gen7_spec_mode=str(getattr(cfg, "gen7_spec_mode", "legacy_32")),  # type: ignore[arg-type]
+                    gen74_elliptical_anchor=bool(getattr(cfg, "gen74_elliptical_anchor", False)),
                 )
                 if args.ssl_shards
                 else None
@@ -1678,7 +1696,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     mixed_ds,
                     batch_sampler=sampler,
                     num_workers=n_workers,
-                    pin_memory=(dev.type == "cuda"),
+                    # Disable pinned-memory async staging to match train_phase1_wsd.py v2 alongside torch.compile.
+                    pin_memory=False,
                     persistent_workers=(n_workers > 0),
                     prefetch_factor=(2 if n_workers > 0 else None),
                     collate_fn=_collate_mixed_ssl_tagged,
@@ -1690,7 +1709,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     shuffle=True,
                     drop_last=drop_last_lab,
                     num_workers=n_workers,
-                    pin_memory=(dev.type == "cuda"),
+                    # Disable pinned-memory async staging to match train_phase1_wsd.py v2 alongside torch.compile.
+                    pin_memory=False,
                     persistent_workers=(n_workers > 0),
                     prefetch_factor=(2 if n_workers > 0 else None),
                     collate_fn=_collate_phase0c_varlen,

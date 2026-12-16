@@ -362,6 +362,7 @@ MUON_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "embed",
     "stem",
     "logits7",
+    "logits10",
     "proc5",
     "charm",
     "pv_head",
@@ -374,6 +375,12 @@ MUON_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "sophon44",
     "kink_head",
     "energy_head",
+    "mu_iso_aux_head",
+    "cal_phys_aux_head",
+    "trk_origin_head",
+    "trk_is_mu_head",
+    "w_phys_head",
+    "w_phys_dens_head",
 )
 
 
@@ -422,8 +429,19 @@ def _infer_llrd_depth(name: str) -> int:
     if (
         first_tok in ("heads", "head", "top_tail_blocks", "tail_head", "delta_head", "aux_proj", "aux_norm")
         or first_tok.startswith("tail_")
-        or bool(tokens & {"heads", "ple", "moe", "tail", "logits7", "proc5", "charm", "sophon44"})
-        or any(k in lower for k in ("proj_logits", "proj_proc", "proj_charm", "tail_"))
+        or bool(tokens & {"heads", "ple", "moe", "tail", "logits7", "logits10", "proc5", "charm", "sophon44"})
+        or any(
+            k in lower
+            for k in (
+                "proj_logits",
+                "proj_proc",
+                "proj_charm",
+                "tail_",
+                "mu_iso_aux_head",
+                "cal_phys_aux_head",
+                "w_phys_dens_head",
+            )
+        )
     ):
         return 0
     if bool(tokens & {"topo", "topodecay", "lcag", "fastmtt", "fmpe"}) or any(
@@ -1342,12 +1360,175 @@ class DynamicRNLALoss(nn.Module):
         ratio_loss_weight: float = 0.15,
         charm_loss_weight: float = 0.18,
         charm_pos_weight: float = 3.0,
+        gen741_calib_inbore: bool = False,
+        w_mu_sub: float = 0.50,
+        w_tau_sub: float = 0.15,
     ) -> None:
         super().__init__()
         self.marginal_4_weight = float(marginal_4_weight)
         self.ratio_loss_weight = float(ratio_loss_weight)
         self.charm_loss_weight = float(charm_loss_weight)
         self.charm_pos_weight = float(charm_pos_weight)
+        self.gen741_calib_inbore = bool(gen741_calib_inbore)
+        self.w_mu_sub = float(w_mu_sub)
+        self.w_tau_sub = float(w_tau_sub)
+
+    @staticmethod
+    def compute_rescued_tau_mu(
+        y4: torch.Tensor,
+        train_meta: Mapping[str, torch.Tensor],
+        out: Mapping[str, torch.Tensor],
+        obs_batch: Mapping[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Exact Gen7.4.1 delta-ray tau->mu rescue mask (Catch A: ONLY flips tau_branch 1->0, NEVER tau_had!)."""
+        dev = y4.device
+        tau_br = (
+            train_meta["tau_branch"].long().to(dev)
+            if "tau_branch" in train_meta
+            else torch.full_like(y4, -1)
+        )
+        tau_br_valid = (
+            train_meta["tau_branch_valid"].bool().to(dev)
+            if "tau_branch_valid" in train_meta
+            else torch.ones_like(y4, dtype=torch.bool)
+        )
+        e_lep = (
+            train_meta["true_e_lep_gev"].float().to(dev).clamp_min(0.0)
+            if "true_e_lep_gev" in train_meta
+            else torch.zeros_like(y4, dtype=torch.float32)
+        )
+        if "pmu_xyz_gev" in out:
+            p_mu_obs = torch.linalg.vector_norm(out["pmu_xyz_gev"].float().to(dev), dim=-1).clamp_min(0.0)
+        elif obs_batch is not None and "spec_feat_clean" in obs_batch:
+            sf = obs_batch["spec_feat_clean"].float().to(dev)
+            has_t = (sf[:, 0] > 0.5).float()
+            p_mu_obs = torch.expm1((sf[:, 3] * 8.0).clamp(0.0, 8.0)).clamp(0.0, 2400.0) * has_t
+        else:
+            p_mu_obs = torch.zeros_like(y4, dtype=torch.float32)
+        return (
+            (y4 == 2)
+            & tau_br_valid
+            & (tau_br == 0)
+            & (e_lep > 5.0)
+            & (p_mu_obs > 0.65 * e_lep)
+            & (p_mu_obs < 1.35 * e_lep)
+        )
+
+    @staticmethod
+    def _chain_rule_7_to_4_ce_zerosync(
+        logits7: torch.Tensor,
+        rn_log_u7: torch.Tensor,
+        label_7: torch.Tensor,
+        label_4: torch.Tensor,
+        *,
+        sample_weight: torch.Tensor | None = None,
+        rescued_tau_mu: torch.Tensor | None = None,
+        w_macro4: float = 1.50,
+        w_mu_sub: float = 0.50,
+        w_tau_sub: float = 0.15,
+    ) -> torch.Tensor:
+        """Exact Gen7.4.1 Chain-Rule Decomposed RN-LA CE (ZERO macro-4 prior shift for ANY w_mu, w_tau >= 0!).
+
+        Because sub-branch terms depend strictly on intra-group differences (z_2 - z_1) and
+        (z_4 - z_3, z_5 - z_3), their analytic gradient wrt macro-4 logits m = (z_0, lse(z_1:3),
+        lse(z_3:6), z_6) is IDENTICALLY ZERO per sample!
+        """
+        z = logits7.float()
+        z_tilde = z + rn_log_u7.float()
+        y7 = label_7.long()
+        y4 = label_4.long().clamp(0, 3)
+        valid7 = (y7 >= 0) & (y7 < 7)
+
+        log_p7_t = F.log_softmax(z_tilde, dim=-1)
+        log_p4_t = torch.stack(
+            [
+                log_p7_t[:, 0],
+                torch.logsumexp(log_p7_t[:, 1:3], dim=-1),
+                torch.logsumexp(log_p7_t[:, 3:6], dim=-1),
+                log_p7_t[:, 6],
+            ],
+            dim=-1,
+        )
+        ce4_per = F.nll_loss(log_p4_t, y4, reduction="none")
+
+        y7_clean = torch.where(rescued_tau_mu, torch.full_like(y7, 4), y7) if rescued_tau_mu is not None else y7
+        ce_mu_sub = F.cross_entropy(z_tilde[:, 1:3], (y7 - 1).clamp(0, 1), reduction="none")
+        ce_tau_sub = F.cross_entropy(z_tilde[:, 3:6], (y7_clean - 3).clamp(0, 2), reduction="none")
+        m_mu = ((y4 == 1) & valid7 & (y7 >= 1) & (y7 <= 2)).float()
+        m_tau = ((y4 == 2) & valid7 & (y7_clean >= 3) & (y7_clean <= 5)).float()
+
+        per = float(w_macro4) * ce4_per + float(w_mu_sub) * m_mu * ce_mu_sub + float(w_tau_sub) * m_tau * ce_tau_sub
+        if sample_weight is None:
+            return per.mean()
+        w = sample_weight.float().clamp_min(0.0)
+        has_w = (w.sum() > 0.5).float()
+        return has_w * (per * w).sum() / w.sum().clamp_min(1e-6)
+
+    @staticmethod
+    def _unbiased_focus_process_ratio_zerosync(
+        proc5_logits: torch.Tensor,
+        pid6: torch.Tensor,
+        s_tau_detach: torch.Tensor,
+        rn_log_u7: torch.Tensor,
+        *,
+        sample_weight: torch.Tensor | None = None,
+        l2_reg: float = 2e-4,
+    ) -> torch.Tensor:
+        """Gen7.4.1 Unbiased-Focus 5-Background Density-Ratio Loss (fixes Catch D & Stage-1B Jensen bias!).
+
+        Dividing by unweighted class counts `is_sig.sum()` & `is_bg_c.sum()` cancels `focus_n(x)`
+        pointwise identically at the Bayes optimum; harmonic-mean log-prior centering
+        `log_pi_k = log(sum w_k) - logsumexp(log(w_k) - u_k)` is exact for arbitrary x-varying Stage-1B
+        retention `pi_k(x) = exp(u_k(x))`, and `2e-4 * lg5^2` keeps tails bounded without bias!
+        """
+        lg5 = proc5_logits.float()  # (B, 5)
+        w_lab = sample_weight.float().clamp_min(0.0) if sample_weight is not None else torch.ones_like(lg5[:, 0])
+        is_sig = ((pid6 == 0).float()) * w_lab
+        focus = torch.sigmoid(s_tau_detach.float()) + 0.15
+        focus_n = focus / focus.mean().detach().clamp_min(0.1)
+        w_sig = is_sig * focus_n
+        sig_denom = is_sig.sum().clamp_min(1.0)
+        has_sig = (is_sig.sum() > 0.5).float()
+
+        u_tau = rn_log_u7[:, 3].float()
+        sig_m = is_sig > 0.5
+        lse_neg_u_sig = torch.logsumexp(
+            torch.where(
+                sig_m,
+                torch.log(is_sig.clamp_min(1e-12)) + (-u_tau).clamp(-20.0, 20.0),
+                torch.full_like(u_tau, -1e9),
+            ),
+            dim=0,
+        )
+        log_pi_sig = torch.where(has_sig > 0.5, torch.log(sig_denom) - lse_neg_u_sig, torch.zeros_like(sig_denom))
+        bg_u_cols = (0, 0, 1, 1, 6)
+
+        total = torch.zeros((), dtype=torch.float32, device=lg5.device)
+        active_c = torch.zeros((), dtype=torch.float32, device=lg5.device)
+        for c in range(5):
+            is_bg_c = ((pid6 == (c + 1)).float()) * w_lab
+            bg_denom = is_bg_c.sum().clamp_min(1.0)
+            has_bg_c = (is_bg_c.sum() > 0.5).float()
+            has_both_c = has_sig * has_bg_c
+            u_bg_c = rn_log_u7[:, bg_u_cols[c]].float()
+            bg_m = is_bg_c > 0.5
+            lse_neg_u_bg = torch.logsumexp(
+                torch.where(
+                    bg_m,
+                    torch.log(is_bg_c.clamp_min(1e-12)) + (-u_bg_c).clamp(-20.0, 20.0),
+                    torch.full_like(u_bg_c, -1e9),
+                ),
+                dim=0,
+            )
+            log_pi_bg_c = torch.where(has_bg_c > 0.5, torch.log(bg_denom) - lse_neg_u_bg, torch.zeros_like(bg_denom))
+            delta_x = has_both_c * ((u_tau - u_bg_c) - (log_pi_sig - log_pi_bg_c))
+            lg5_c = lg5[:, c] + delta_x
+            w_bg = is_bg_c * focus_n
+            l_sig_c = (F.softplus(-lg5_c) * w_sig).sum() / sig_denom
+            l_bg_c = (F.softplus(lg5_c) * w_bg).sum() / bg_denom
+            total = total + has_both_c * 0.5 * (l_sig_c + l_bg_c)
+            active_c = active_c + has_both_c
+        return total / active_c.clamp_min(1.0) + float(l2_reg) * (lg5.pow(2)).mean()
 
     @staticmethod
     def _menon_7_to_4_ce_zerosync(
@@ -1412,6 +1593,39 @@ class DynamicRNLALoss(nn.Module):
             active_c = active_c + has_both_c
         return total / active_c.clamp_min(1.0)
 
+    @staticmethod
+    def build_y10_from_y7_charm(
+        label_7: torch.Tensor,
+        charm_flag: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build exhaustive 10-class targets strictly from `(label_7, charm_flag)` (NEVER `bg_proc_id`!).
+
+        Class order: `0:eCC_l, 1:eCC_c, 2:mu-_l, 3:mu-_c, 4:mu+_l, 5:mu+_c, 6:tau_e, 7:tau_mu, 8:tau_had, 9:NC`.
+        All `tau+charm` events map strictly to `{6, 7, 8}`; unresolved `y7 < 0` gets `valid10=False, y10=-1`.
+        """
+        y7 = label_7.long()
+        ch = (charm_flag.float() > 0.5).long()
+        valid10 = (y7 >= 0) & (y7 < 7)
+        y10 = torch.where(
+            y7 == 0,
+            ch,
+            torch.where(
+                y7 == 1,
+                2 + ch,
+                torch.where(
+                    y7 == 2,
+                    4 + ch,
+                    torch.where(
+                        (y7 >= 3) & (y7 <= 5),
+                        y7 + 3,
+                        torch.full_like(y7, 9),
+                    ),
+                ),
+            ),
+        )
+        y10 = torch.where(valid10, y10, torch.full_like(y10, -1))
+        return y10, valid10
+
     def forward(
         self,
         out: Mapping[str, torch.Tensor],
@@ -1437,6 +1651,112 @@ class DynamicRNLALoss(nn.Module):
                 if "rn_log_u7" in train_meta
                 else torch.zeros_like(logits7)
             )
+            if "logits10" in out:
+                # Gen7.4 unified 10-class strictly proper Theorem 3.1 RN-LA loss (no conflicting proc5/charm BCE!):
+                # Because `lg10_train = lg10 + rn_log_u10` already adjusts for `ln(pi_c(x))`, sample weights MUST
+                # remain unit (`w_lab` only, matching the 7-class path below — NEVER multiply by `ht_weight`!).
+                lg10 = out["logits10"].float()
+                ch = (
+                    train_meta["charm_flag"].float().to(dev)
+                    if "charm_flag" in train_meta
+                    else torch.zeros_like(y4, dtype=torch.float32)
+                )
+                y10, valid10 = self.build_y10_from_y7_charm(y7, ch)
+                idx10 = torch.tensor([0, 0, 1, 1, 2, 2, 3, 4, 5, 6], dtype=torch.long, device=dev)
+                rn_log_u10 = rn_log_u7.index_select(-1, idx10)
+                lg10_train = lg10 + rn_log_u10
+                y10_safe = y10.clamp(0, 9)
+                ce10_per = F.cross_entropy(lg10_train, y10_safe, reduction="none")
+                log_p10 = F.log_softmax(lg10_train, dim=-1)
+                log_p4 = torch.stack(
+                    [
+                        torch.logsumexp(log_p10[:, 0:2], dim=-1),
+                        torch.logsumexp(log_p10[:, 2:6], dim=-1),
+                        torch.logsumexp(log_p10[:, 6:9], dim=-1),
+                        log_p10[:, 9],
+                    ],
+                    dim=-1,
+                )
+                ce4_per = F.nll_loss(log_p4, y4.clamp(0, 3), reduction="none")
+                per = torch.where(valid10, ce10_per, ce4_per)
+                w_lab = (
+                    train_meta["is_labeled_mc"].float().to(dev)
+                    if "is_labeled_mc" in train_meta
+                    else torch.ones_like(per)
+                )
+                has_lab = (w_lab.sum() > 0.5).float()
+                w_den = w_lab.sum().clamp_min(1e-6)
+                l_ce10 = has_lab * (per * w_lab).sum() / w_den
+                l_ce4 = has_lab * (ce4_per * w_lab).sum() / w_den
+                total = l_ce10 + self.marginal_4_weight * l_ce4
+                z0 = torch.zeros((), dtype=torch.float32, device=dev)
+                return total, {
+                    "rnla_ce": l_ce10.detach(),
+                    "rnla_ratio": z0,
+                    "rnla_charm": z0,
+                }
+            if self.gen741_calib_inbore:
+                # Gen7.4.1 G741-B: Exact Chain-Rule RN-LA + Gauge z-loss + Symmetric Centered-Logit L2 + Unbiased proc5
+                w_lab = (
+                    train_meta["is_labeled_mc"].float().to(dev)
+                    if "is_labeled_mc" in train_meta
+                    else torch.ones_like(y4, dtype=torch.float32)
+                )
+                rescued_tau_mu = self.compute_rescued_tau_mu(y4, train_meta, out)
+                l_ce_base = self._chain_rule_7_to_4_ce_zerosync(
+                    logits7,
+                    rn_log_u7,
+                    y7,
+                    y4,
+                    sample_weight=w_lab,
+                    rescued_tau_mu=rescued_tau_mu,
+                    w_macro4=1.50,
+                    w_mu_sub=self.w_mu_sub,
+                    w_tau_sub=self.w_tau_sub,
+                )
+                l_z = 1e-4 * (torch.logsumexp(logits7, dim=-1).pow(2)).mean()
+                l_ce = l_ce_base + l_z
+
+                bg_pid = (
+                    train_meta["bg_proc_id"].long().to(dev)
+                    if "bg_proc_id" in train_meta
+                    else torch.where(y4 == 3, torch.full_like(y4, 4), y4.clamp(0, 3))
+                )
+                pid6 = torch.where(y4 == 2, torch.zeros_like(y4), (bg_pid + 1).clamp(1, 5))
+                l_ratio = self._unbiased_focus_process_ratio_zerosync(
+                    out["proc5_logits"],
+                    pid6,
+                    out["s_tau"].detach(),
+                    rn_log_u7,
+                    sample_weight=w_lab,
+                    l2_reg=2e-4,
+                )
+
+                ch = (
+                    train_meta["charm_flag"].float().to(dev)
+                    if "charm_flag" in train_meta
+                    else torch.zeros_like(y4, dtype=torch.float32)
+                )
+                if "has_front30_obs" in train_meta:
+                    has_f30 = train_meta["has_front30_obs"].bool().to(dev)
+                elif "o_route" in out:
+                    has_f30 = out["o_route"][:, 0].to(dev) > 0.5
+                else:
+                    has_f30 = torch.zeros_like(y4, dtype=torch.bool)
+                charm_m = ((has_f30 | (y4 != 2)).float()) * w_lab
+                has_ch = (charm_m.sum() > 0.5).float()
+                pos_w = torch.tensor(self.charm_pos_weight, dtype=torch.float32, device=dev)
+                l_charm_per = F.binary_cross_entropy_with_logits(
+                    out["charm_logit"].float(), ch, pos_weight=pos_w, reduction="none"
+                )
+                l_charm = has_ch * (l_charm_per * charm_m).sum() / charm_m.sum().clamp_min(1.0)
+
+                total = l_ce + self.ratio_loss_weight * l_ratio + self.charm_loss_weight * l_charm
+                return total, {
+                    "rnla_ce": l_ce.detach(),
+                    "rnla_ratio": l_ratio.detach(),
+                    "rnla_charm": l_charm.detach(),
+                }
             logits7_train = logits7 + rn_log_u7
             l_ce = self._menon_7_to_4_ce_zerosync(logits7_train, y7, y4, self.marginal_4_weight)
 

@@ -1,0 +1,87 @@
+# Gen7.4-Small Head-to-Head Flagship G74-AB-LGATr (Flash-L-GATr Cl(1,3) M=32 + All Gen7.4 Packages G74-A + G74-B)
+tier: small_8m_centroid
+d_si: 128
+d_cal: 128
+d_fuse: 256
+n_trk_slots: 48
+n_vtx_slots: 9
+n_cal_subclusters: 64
+n_spec_slots: 8
+n_particle_slots: 32
+
+enable_p0_clean_fixes: true
+pitch_x_mm: 0.020800
+pitch_y_mm: 0.022800
+ndive_sigma_reg_min_mm: 0.0025
+enforce_sct_smearing: true
+enable_renyi_time_cleanse: true
+dark_safe_mip_thr: 0.24
+
+fullpix_encoder_mode: centroid_only
+vertex_kink_mode: floorless_triplet_ndive2
+pixel_denoise_ssl_mode: edmamba_srd_pixjepa
+enable_diffsensor_fullpix_bridge: false
+pretrain_mode: superjepa_p0c
+cal_backbone: masked_stereo_nexus
+silicon_mode: ptv3_maskndive
+kalman_mode: clean_highland_fg
+fusion_mode: mcs_hgpf_uot
+enable_varsurprise_lupi: false
+decay_mode: topodecay_mipart
+decay_equiv: broken_plucker_gatr
+enable_taushell_fmpe: false
+mtl_head_mode: observable_film_ple
+stage2_mode: spectral_hydralora_inferno2
+
+# Full Gen7-Small G7-F Flash-L-GATr Base Flags
+gen7_anchor_routing: true
+gen7_si_mode: split_path_g7
+gen7_spec_mode: stratified_96_multitrk
+gen7_cal_mode: sparse_2d_bar_desat_g7
+gen7_fusion_mode: flash_lgatr_32
+gen7_head_invcov_sv_scale: true
+compute_lcag_logits: false
+compact_active_si_train: true
+famo_macro_step: true
+famo_primary_floor: 0.45
+jepa_2pass_asymmetric: true
+enable_cautious_muon: false
+
+# Full Gen7.4 Package G74-AB Flags
+gen74_head10_rnla: true
+gen74_elliptical_anchor: true
+gen74_hgpflow_mu_iso: true
+gen74_uncollapse_si_slots: true
+gen74_si_muon_d0_preshower: true
+
+enable_torch_compile: true
+compile_mode: default
+dropout: 0.08
+
+optimizer:
+  type: hybrid_muon_adamw
+  muon_group:
+    lr: 1.5e-3
+    momentum: 0.95
+    ns_steps: 5
+    weight_decay: 1.0e-2
+  adamw_group:
+    lr: 1.0e-3
+    betas: [0.9, 0.98]
+    weight_decay: 1.0e-2
+    llrd_decay: 0.85
+    cal_desat_lr_mult: 0.50
+  grad_clip_norm: 2.0
+
+schedule_wsd:
+  phase1a_stable:
+    dataset: gen6_oof_800k_k5
+    epochs: 5
+    warmup_frac: 0.08
+    lr_mode: constant_after_warmup
+    save_stable_ckpt: true
+  phase1b_cooldown:
+    dataset: gen6_oof_800k_k5
+    epochs: 3
+    decay_shape: cosine_to_0p02
+    enable_late_physics_sam: false
