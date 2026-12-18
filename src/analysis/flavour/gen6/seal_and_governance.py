@@ -59,6 +59,10 @@ GEN6_RETIRED_MODULI: frozenset[int] = frozenset({15})
 GEN6_SEALED_MODULI: frozenset[int] = frozenset({16, 17, 18, 19})
 
 _DEPRECATED_RE = re.compile(r"(?:^|[^0-9])1008[1-4](?:$|[^0-9])|v6_clean_v3|l2_ssl_300k")
+_DEPRECATED_TOKEN_RE = re.compile(r"v6_clean_v3|l2_ssl_300k")
+_DEPRECATED_RUN_RE = re.compile(r"(?:^|[^0-9])1008[1-4](?:$|[^0-9])")
+_NON_ALNUM_SPLIT_RE = re.compile(r"[^0-9a-z]+")
+_HEX_DIGEST_TOKEN_RE = re.compile(r"^[0-9a-f]{24,}$")
 _SHARD_RMOD_RE = re.compile(r"(?:^|[/\\._=-])r[_=-]?0?(1[2356789])(?:$|[/\\._-])")
 _MC8588_ALT_CHUNK_RE = re.compile(r"(?:^|[^0-9])(1008[5-8])[/\\]+0*(\d+)\.root$")
 _R15_NAME_RE = re.compile(r"dev_holdout|holdout_r15|r15_holdout")
@@ -145,8 +149,14 @@ def _check_single_gen6_path_str(
     norm = str(p).replace("\\", "/")
     low = norm.lower()
 
-    if _DEPRECATED_RE.search(low) is not None:
+    if _DEPRECATED_TOKEN_RE.search(low) is not None:
         raise SealViolationError(f"Deprecated/forbidden dataset path in Gen6: {norm}")
+    if "1008" in low:
+        for tok in _NON_ALNUM_SPLIT_RE.split(low):
+            if not tok or _HEX_DIGEST_TOKEN_RE.match(tok) is not None:
+                continue
+            if _DEPRECATED_RUN_RE.search(tok) is not None:
+                raise SealViolationError(f"Deprecated/forbidden dataset path in Gen6: {norm}")
 
     if _R15_NAME_RE.search(low) is not None:
         raise SealViolationError(f"Retired Gen5 holdout (r==15) is permanently blocked in Gen6: {norm}")

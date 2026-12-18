@@ -34,6 +34,8 @@ from analysis.flavour.gen6.encoders.silicon_fullpix import PinpointFullPixFronte
 from analysis.flavour.gen6.encoders.silicon_gen7 import (
     FastExitIPTIntermEncoder,
     Gen7VertexSiFrontend,
+    cmos_physics_pregate_active_si,
+    compute_cmos_physics_keep_mask,
 )
 from analysis.flavour.gen6.encoders.spectrometer import CleanSmearedSpectrometerEncoder
 from analysis.flavour.gen6.fusion.gen7_fusion import (
@@ -122,6 +124,9 @@ class PinpointGen6UnifiedNet(nn.Module):
         self._g741_siclean = bool(getattr(c, "gen741_siclean", False))
         self._g741_calib_inbore = bool(getattr(c, "gen741_calib_inbore", False))
         self._g741_scint3d = bool(getattr(c, "gen741_scint3d", False))
+        # Gen7.5 orthogonal physics & hardware-universal flags
+        self._g75_lgatr_mv_rmsnorm = bool(getattr(c, "gen75_lgatr_mv_rmsnorm", False))
+        self._g75_cmos_gate_irls_ndive = bool(getattr(c, "gen75_cmos_gate_irls_ndive", False))
         self._use_aniso_anchor = bool(self._g74_elliptical_anchor or self._g741_siclean or self._g741_scint3d)
         self._use_si_muon_d0_preshower = bool(self._g74_si_muon_d0_preshower or self._g741_siclean)
         self._use_signed_ip_asym = bool(self._g74_uncollapse_si_slots or self._g741_siclean)
@@ -168,7 +173,9 @@ class PinpointGen6UnifiedNet(nn.Module):
         if self._is_g7_si:
             self.use_fullpix_si = True
             self.si_exit_encoder: FastExitIPTIntermEncoder | None = FastExitIPTIntermEncoder(
-                d_si=d_si, n_ipt_out=4
+                d_si=d_si,
+                n_ipt_out=4,
+                cmos_pregate=self._g75_cmos_gate_irls_ndive,
             )
             self.si_encoder: nn.Module = Gen7VertexSiFrontend.from_config(c)
         else:
@@ -252,6 +259,7 @@ class PinpointGen6UnifiedNet(nn.Module):
                 dropout=float(c.dropout),
                 gen74_uncollapse_si_slots=self._g74_uncollapse_si_slots,
                 gen741_siclean=self._g741_siclean,
+                gen75_lgatr_mv_rmsnorm=self._g75_lgatr_mv_rmsnorm,
             )
         else:
             self.topodecay = TopoDecayReasoner(
@@ -759,15 +767,25 @@ class PinpointGen6UnifiedNet(nn.Module):
             raw_sp = batch["raw_subpix_rcq"]
             n_sp_tot = int(raw_sp.shape[0])
             used_ev_ptr = False
-            if n_sp_tot > 0 and "ev_raw_ptr" in batch and int(batch["ev_raw_ptr"].shape[0]) == bsz + 1:
-                ev_sp_ptr = batch["ev_raw_ptr"].to(device=dev, dtype=torch.int64)
-                sp_diffs = ev_sp_ptr[1:] - ev_sp_ptr[:-1]
-                # Guard against zero-filled placeholder or mismatched ev_raw_ptr
-                if (
-                    int(ev_sp_ptr[0].item()) == 0
-                    and int(ev_sp_ptr[-1].item()) == n_sp_tot
-                    and bool((sp_diffs >= 0).all().item())
-                ):
+            ev_raw_in = batch.get("ev_raw_ptr")
+            if (
+                n_sp_tot > 0
+                and isinstance(ev_raw_in, torch.Tensor)
+                and ev_raw_in.ndim == 1
+                and int(ev_raw_in.shape[0]) == bsz + 1
+            ):
+                ev_sp_ptr_src = ev_raw_in.to(dtype=torch.int64)
+                # Guard against zero-filled placeholder, mismatched end, or non-monotone / int64-wraparound
+                # ev_raw_ptr in a single boolean check (0 GPU syncs on CPU; 1 scalar sync instead of 3 on GPU).
+                valid_ev_ptr = bool(
+                    (
+                        (ev_sp_ptr_src[0] == 0)
+                        & (ev_sp_ptr_src[-1] == n_sp_tot)
+                        & (ev_sp_ptr_src[1:] >= ev_sp_ptr_src[:-1]).all()
+                    ).item()
+                )
+                if valid_ev_ptr:
+                    sp_diffs = (ev_sp_ptr_src[1:] - ev_sp_ptr_src[:-1]).to(device=dev)
                     sp_ev = torch.repeat_interleave(
                         torch.arange(bsz, device=dev, dtype=torch.int64), sp_diffs, output_size=n_sp_tot
                     )
@@ -809,6 +827,7 @@ class PinpointGen6UnifiedNet(nn.Module):
         dtype: torch.dtype,
         *,
         allow_precompact: bool = True,
+        skip_cmos_pregate: bool = False,
     ) -> dict[str, torch.Tensor]:
         if "cl_plane" not in batch or int(batch["cl_plane"].shape[0]) == 0 or "batch_cl_ptr" not in batch:
             return self._empty_si_out(bsz, dev, dtype)
@@ -843,6 +862,17 @@ class PinpointGen6UnifiedNet(nn.Module):
                     empty_out["active_si_ev_idx"] = act_idx
                     return empty_out
                 if n_act < bsz:
+                    if self._g75_cmos_gate_irls_ndive and (not skip_cmos_pregate):
+                        si_batch, cmos_local_idx, cmos_cl_ptr = cmos_physics_pregate_active_si(si_batch, n_act, dev)
+                        if cl_keep_idx is not None:
+                            cl_keep_idx = cl_keep_idx.index_select(0, cmos_local_idx)
+                        else:
+                            cl_keep_idx = cmos_local_idx
+                        if keep_cl_mask is not None:
+                            keep_cl_mask = torch.zeros_like(keep_cl_mask)
+                            if int(cl_keep_idx.shape[0]) > 0:
+                                keep_cl_mask.scatter_(0, cl_keep_idx, True)
+                        act_cl_ptr = cmos_cl_ptr
                     spec_act = {
                         k: (v.index_select(0, act_idx) if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == bsz else v)
                         for k, v in spec_out.items()
@@ -867,6 +897,15 @@ class PinpointGen6UnifiedNet(nn.Module):
 
             si_batch_full: dict[str, Any] = dict(batch)
             si_batch_full["v_anchor_mm"] = v_anchor_mm
+            cmos_full_mask: torch.Tensor | None = None
+            cmos_full_idx: torch.Tensor | None = None
+            cmos_full_ptr: torch.Tensor | None = None
+            if self._g75_cmos_gate_irls_ndive and (not skip_cmos_pregate):
+                n_cl_orig_full = int(batch["cl_plane"].shape[0])
+                si_batch_full, cmos_full_idx, cmos_full_ptr = cmos_physics_pregate_active_si(si_batch_full, bsz, dev)
+                cmos_full_mask = torch.zeros((n_cl_orig_full,), dtype=torch.bool, device=dev)
+                if int(cmos_full_idx.shape[0]) > 0:
+                    cmos_full_mask.scatter_(0, cmos_full_idx, True)
             si_full = self.si_encoder(
                 si_batch_full,
                 cal_coarse_axis=cal_out["cal_coarse_axis"],
@@ -875,16 +914,23 @@ class PinpointGen6UnifiedNet(nn.Module):
             )
             si_full = self._attach_derived_si_track_attrs(si_full, bsz, dev)
             masked_full = self._mask_si_out_by_has_si(si_full, has_si_obs, bsz, dev, dtype)
+            if cmos_full_mask is not None and cmos_full_idx is not None and cmos_full_ptr is not None:
+                masked_full["active_si_cl_mask"] = cmos_full_mask
+                masked_full["active_si_cl_idx"] = cmos_full_idx
+                masked_full["active_si_cl_ptr"] = cmos_full_ptr
             if self._is_g7_si:
                 masked_full["active_si_ev_idx"] = torch.arange(bsz, device=dev, dtype=torch.int64)
             return masked_full
 
         # Compacted active-Si pointer (`0 < n_ptr_ev < bsz`):
-        # Map compacted entries cleanly to exact active_si_idx or ascending `has_si_obs` positions
-        # using pure-tensor zero-sync argsort (ZERO `.nonzero()` / `.item()` / `.any()` sync!).
-        n_use = min(n_ptr_ev, bsz)
+        # Fail fast if `batch_cl_ptr` declares more events than `bsz`, otherwise map
+        # compacted entries cleanly to exact `active_si_idx` or ascending `has_si_obs`
+        # positions using pure-tensor zero-sync argsort (ZERO `.nonzero()` / `.item()` / `.any()` sync!).
+        if n_ptr_ev > bsz:
+            raise ValueError(f"Malformed batch_cl_ptr: n_ptr_ev={n_ptr_ev} > bsz={bsz}")
+        n_use = n_ptr_ev
         if "active_si_idx" in batch and int(batch["active_si_idx"].shape[0]) == n_ptr_ev:
-            act_idx = batch["active_si_idx"].long().to(dev)[:n_use]
+            act_idx = batch["active_si_idx"].long().to(dev)
         else:
             ar = torch.arange(bsz, dtype=torch.long, device=dev)
             sort_key = (~has_si_obs.to(device=dev, dtype=torch.bool)).long() * bsz + ar
@@ -895,6 +941,15 @@ class PinpointGen6UnifiedNet(nn.Module):
         si_batch["v_anchor_mm"] = v_anchor_mm.index_select(0, act_idx)
         if "sim_diffusion_um" in batch and isinstance(batch["sim_diffusion_um"], torch.Tensor) and batch["sim_diffusion_um"].shape[0] == bsz:
             si_batch["sim_diffusion_um"] = batch["sim_diffusion_um"].index_select(0, act_idx)
+        cmos_pre_mask: torch.Tensor | None = None
+        cmos_pre_idx: torch.Tensor | None = None
+        cmos_pre_ptr: torch.Tensor | None = None
+        if self._g75_cmos_gate_irls_ndive and (not skip_cmos_pregate):
+            n_cl_orig_pre = int(batch["cl_plane"].shape[0])
+            si_batch, cmos_pre_idx, cmos_pre_ptr = cmos_physics_pregate_active_si(si_batch, n_use, dev)
+            cmos_pre_mask = torch.zeros((n_cl_orig_pre,), dtype=torch.bool, device=dev)
+            if int(cmos_pre_idx.shape[0]) > 0:
+                cmos_pre_mask.scatter_(0, cmos_pre_idx, True)
 
         spec_act = {
             k: (v.index_select(0, act_idx) if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == bsz else v)
@@ -909,6 +964,10 @@ class PinpointGen6UnifiedNet(nn.Module):
         si_act = self._attach_derived_si_track_attrs(si_act, n_use, dev)
         scattered = self._scatter_active_si(si_act, act_idx, bsz, dev, dtype)
         masked_pre = self._mask_si_out_by_has_si(scattered, has_si_obs, bsz, dev, dtype)
+        if cmos_pre_mask is not None and cmos_pre_idx is not None and cmos_pre_ptr is not None:
+            masked_pre["active_si_cl_mask"] = cmos_pre_mask
+            masked_pre["active_si_cl_idx"] = cmos_pre_idx
+            masked_pre["active_si_cl_ptr"] = cmos_pre_ptr
         if self._is_g7_si:
             masked_pre["active_si_ev_idx"] = act_idx
         return masked_pre
@@ -1025,26 +1084,76 @@ class PinpointGen6UnifiedNet(nn.Module):
                 pe_grid_u, time_grid_u, valid_grid_u = self._unpack_calorimeter_grids(batch, bsz, dev)
             pe_grid_for_spec = pe_grid_u
 
+        # Gen7.5 v4 S3: Single-pass CMOS dark/hot-col pre-gate for standard uncompacted batches
+        # (n_ptr_fwd == bsz). Runs ONCE before Module A / downstream / Path-1 / Path-2 so ~3M
+        # aug25 dark hits are stripped once and adjacent hot-column non-idempotence is avoided.
+        need_si_work = (
+            need_module_a_recompute
+            or (has_downstream_si_obs is None and self._is_g7_si)
+            or (_precomputed_si_out is None)
+        )
+        si_in_batch: Mapping[str, Any] = batch
+        cmos_orig_idx: torch.Tensor | None = None
+        cmos_full_ptr: torch.Tensor | None = None
+        n_cl_orig_fwd = 0
+        if (
+            self._g75_cmos_gate_irls_ndive
+            and need_si_work
+            and "cl_plane" in batch
+            and "batch_cl_ptr" in batch
+            and int(batch["cl_plane"].shape[0]) > 0
+            and (int(batch["batch_cl_ptr"].shape[0]) - 1) == bsz
+        ):
+            n_cl_orig_fwd = int(batch["cl_plane"].shape[0])
+            si_clean_b, cmos_orig_idx, cmos_full_ptr = cmos_physics_pregate_active_si(batch, bsz, dev)
+            if int(cmos_orig_idx.shape[0]) != n_cl_orig_fwd:
+                for _pk in (
+                    "vtx_si_act_idx",
+                    "vtx_si_cl_idx",
+                    "vtx_si_cl_mask",
+                    "vtx_si_cl_ptr",
+                    "vtx_si_sp_idx",
+                    "vtx_si_ev_raw_ptr",
+                ):
+                    si_clean_b.pop(_pk, None)
+            si_in_batch = si_clean_b
+
         # On-device Module A recompute if gen7_anchor_routing=True and batch did not precompute it
         routing_recomputed = False
         if need_module_a_recompute:
             routing_recomputed = True
             assert pe_grid_u is not None and valid_grid_u is not None
-            n_cl_cur = int(batch["cl_plane"].shape[0]) if "cl_plane" in batch else 0
-            if n_cl_cur > 0 and "batch_cl_ptr" in batch:
-                c_ptr_m = batch["batch_cl_ptr"].to(device=dev, dtype=torch.int64)
+            n_cl_cur = int(si_in_batch["cl_plane"].shape[0]) if "cl_plane" in si_in_batch else 0
+            if n_cl_cur > 0 and "batch_cl_ptr" in si_in_batch:
+                c_ptr_m = si_in_batch["batch_cl_ptr"].to(device=dev, dtype=torch.int64)
                 n_pm = int(c_ptr_m.shape[0]) - 1
                 if n_pm == bsz:
                     ev_m = torch.arange(bsz, device=dev, dtype=torch.int64)
-                elif "active_si_idx" in batch and int(batch["active_si_idx"].shape[0]) == n_pm:
-                    ev_m = batch["active_si_idx"].to(device=dev, dtype=torch.int64)
+                elif "active_si_idx" in si_in_batch and int(si_in_batch["active_si_idx"].shape[0]) == n_pm:
+                    ev_m = si_in_batch["active_si_idx"].to(device=dev, dtype=torch.int64)
                 else:
                     ev_m = torch.arange(max(n_pm, 1), device=dev, dtype=torch.int64).clamp_max(max(bsz - 1, 0))[:n_pm]
                 cl_ev_m = torch.repeat_interleave(ev_m, (c_ptr_m[1:] - c_ptr_m[:-1]).clamp_min(0), output_size=n_cl_cur)
-                cl_pl_m = batch["cl_plane"]
-                cl_col_m = batch["cl_peak_col"]
-                cl_row_m = batch["cl_peak_row"]
-                cl_mo_m = batch["cl_morph_feat"]
+                cl_pl_m = si_in_batch["cl_plane"]
+                cl_col_m = si_in_batch["cl_peak_col"]
+                cl_row_m = si_in_batch["cl_peak_row"]
+                cl_mo_m = si_in_batch["cl_morph_feat"]
+                if self._g75_cmos_gate_irls_ndive and cmos_orig_idx is None:
+                    keep_m = compute_cmos_physics_keep_mask(cl_col_m, cl_row_m, cl_mo_m, cl_ev_m, bsz)
+                    k_idx_m = torch.nonzero(keep_m, as_tuple=False).squeeze(-1)
+                    cl_ev_m = cl_ev_m.index_select(0, k_idx_m)
+                    cl_pl_m = cl_pl_m.index_select(0, k_idx_m)
+                    cl_col_m = (
+                        cl_col_m.contiguous().view(torch.int16).index_select(0, k_idx_m).view(torch.uint16)
+                        if cl_col_m.dtype == torch.uint16
+                        else cl_col_m.index_select(0, k_idx_m)
+                    )
+                    cl_row_m = (
+                        cl_row_m.contiguous().view(torch.int16).index_select(0, k_idx_m).view(torch.uint16)
+                        if cl_row_m.dtype == torch.uint16
+                        else cl_row_m.index_select(0, k_idx_m)
+                    )
+                    cl_mo_m = cl_mo_m.index_select(0, k_idx_m)
             else:
                 cl_ev_m = torch.empty((0,), dtype=torch.int64, device=dev)
                 cl_pl_m = torch.empty((0,), dtype=torch.uint8, device=dev)
@@ -1076,19 +1185,29 @@ class PinpointGen6UnifiedNet(nn.Module):
 
         # Derive has_downstream_si_obs safely if Gen7 split-path Si is active without Module A
         if has_downstream_si_obs is None:
-            if self._is_g7_si and "cl_plane" in batch and int(batch["cl_plane"].shape[0]) > 0 and "batch_cl_ptr" in batch:
-                c_ptr_d = batch["batch_cl_ptr"].to(device=dev, dtype=torch.int64)
+            if (
+                self._is_g7_si
+                and "cl_plane" in si_in_batch
+                and int(si_in_batch["cl_plane"].shape[0]) > 0
+                and "batch_cl_ptr" in si_in_batch
+            ):
+                c_ptr_d = si_in_batch["batch_cl_ptr"].to(device=dev, dtype=torch.int64)
                 n_pd = int(c_ptr_d.shape[0]) - 1
-                n_cld = int(batch["cl_plane"].shape[0])
+                n_cld = int(si_in_batch["cl_plane"].shape[0])
                 if n_pd == bsz:
                     ev_d = torch.arange(bsz, device=dev, dtype=torch.int64)
-                elif "active_si_idx" in batch and int(batch["active_si_idx"].shape[0]) == n_pd:
-                    ev_d = batch["active_si_idx"].to(device=dev, dtype=torch.int64)
+                elif "active_si_idx" in si_in_batch and int(si_in_batch["active_si_idx"].shape[0]) == n_pd:
+                    ev_d = si_in_batch["active_si_idx"].to(device=dev, dtype=torch.int64)
                 else:
                     ev_d = torch.arange(max(n_pd, 1), device=dev, dtype=torch.int64).clamp_max(max(bsz - 1, 0))[:n_pd]
                 cl_ev_d = torch.repeat_interleave(ev_d, (c_ptr_d[1:] - c_ptr_d[:-1]).clamp_min(0), output_size=n_cld)
                 down_cnt = torch.zeros((bsz,), dtype=torch.float32, device=dev)
-                down_cnt.scatter_add_(0, cl_ev_d, (batch["cl_plane"].to(device=dev, dtype=torch.int64) >= 6).float())
+                down_m = si_in_batch["cl_plane"].to(device=dev, dtype=torch.int64) >= 6
+                if self._g75_cmos_gate_irls_ndive and cmos_orig_idx is None:
+                    down_m = down_m & compute_cmos_physics_keep_mask(
+                        si_in_batch["cl_peak_col"], si_in_batch["cl_peak_row"], si_in_batch["cl_morph_feat"], cl_ev_d, bsz
+                    )
+                down_cnt.scatter_add_(0, cl_ev_d, down_m.float())
                 has_downstream_si_obs = down_cnt > 0.5
             else:
                 has_downstream_si_obs = has_vtx_si_obs
@@ -1144,12 +1263,24 @@ class PinpointGen6UnifiedNet(nn.Module):
         elif self._is_g7_si and self.si_exit_encoder is not None:
             # Path 1: runs on ALL has_downstream_si_obs events (un-zeroing 99.88% InBore & 34% ScintOnly muCC!)
             exit_out = self.si_exit_encoder(
-                batch, spec_out, has_downstream_si_obs, out_dtype=trunk_dtype
+                si_in_batch,
+                spec_out,
+                has_downstream_si_obs,
+                out_dtype=trunk_dtype,
+                skip_cmos_pregate=(cmos_orig_idx is not None),
             )
             # Path 2: compacted strictly to has_vtx_si_obs events
             si_out = self._run_silicon(
-                batch, cal_out, spec_out, has_vtx_si_obs, v_anchor_mm, bsz, dev, trunk_dtype,
+                si_in_batch,
+                cal_out,
+                spec_out,
+                has_vtx_si_obs,
+                v_anchor_mm,
+                bsz,
+                dev,
+                trunk_dtype,
                 allow_precompact=(not routing_recomputed),
+                skip_cmos_pregate=(cmos_orig_idx is not None),
             )
             # Merge Path 1 outputs WITHOUT masking by has_vtx_si_obs (already strictly masked by has_downstream_si_obs!)
             for k_ex in (
@@ -1167,9 +1298,40 @@ class PinpointGen6UnifiedNet(nn.Module):
                 si_out[k_ex] = exit_out[k_ex]
         else:
             si_out = self._run_silicon(
-                batch, cal_out, spec_out, has_vtx_si_obs, v_anchor_mm, bsz, dev, trunk_dtype,
+                si_in_batch,
+                cal_out,
+                spec_out,
+                has_vtx_si_obs,
+                v_anchor_mm,
+                bsz,
+                dev,
+                trunk_dtype,
                 allow_precompact=(not routing_recomputed),
+                skip_cmos_pregate=(cmos_orig_idx is not None),
             )
+
+        if _precomputed_si_out is None and cmos_orig_idx is not None:
+            if "active_si_cl_idx" in si_out:
+                loc_i = si_out["active_si_cl_idx"]
+                orig_i = cmos_orig_idx.index_select(0, loc_i) if int(loc_i.shape[0]) > 0 else loc_i
+            else:
+                orig_i = cmos_orig_idx
+            orig_m = torch.zeros((n_cl_orig_fwd,), dtype=torch.bool, device=dev)
+            if int(orig_i.shape[0]) > 0:
+                orig_m.scatter_(0, orig_i, True)
+            si_out["active_si_cl_idx"] = orig_i
+            si_out["active_si_cl_mask"] = orig_m
+            if "active_si_cl_ptr" not in si_out:
+                if int(cmos_orig_idx.shape[0]) == 0:
+                    if "active_si_ev_idx" not in si_out and self._is_g7_si:
+                        si_out["active_si_ev_idx"] = torch.nonzero(
+                            has_vtx_si_obs.to(dev, torch.bool), as_tuple=False
+                        ).squeeze(-1)
+                    n_ev_p = int(si_out["active_si_ev_idx"].shape[0]) if "active_si_ev_idx" in si_out else bsz
+                    si_out["active_si_cl_ptr"] = torch.zeros((n_ev_p + 1,), dtype=torch.int64, device=dev)
+                else:
+                    assert cmos_full_ptr is not None
+                    si_out["active_si_cl_ptr"] = cmos_full_ptr
 
         # 3b. Gen7.4 HGPflow InBore Isolated-MIP Gate (runs right after Step 3 where cal, spec & exit_si all exist!)
         g_mu_iso: torch.Tensor | None = None

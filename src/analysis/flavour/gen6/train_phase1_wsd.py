@@ -22,6 +22,8 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
@@ -47,7 +49,10 @@ from analysis.flavour.gen6.data_pipeline import (
     decode_bar_view_idx,
     make_synthetic_gen6_batch,
 )
-from analysis.flavour.gen6.digitizer_and_stress import DiffCMOSSensorAugmentor
+from analysis.flavour.gen6.digitizer_and_stress import (
+    DiffCMOSSensorAugmentor,
+    inject_pixdark_and_hot_columns_with_meta,
+)
 from analysis.flavour.gen6.encoders.silicon_gen7 import (
     compute_gen7_hungarian_track_slot_loss,
     compute_is_vtx_trk_mask,
@@ -101,6 +106,7 @@ class Phase1WSDTrainer:
         self.amp_dtype = amp_dtype
         self.step_count = 0
         self.nonfinite_grad_skips = 0
+        self.last_step_skipped = False
 
         self.gram_teacher = gram_teacher
         if self.gram_teacher is not None:
@@ -119,6 +125,7 @@ class Phase1WSDTrainer:
 
         self.rnla_loss = DynamicRNLALoss(
             gen741_calib_inbore=bool(getattr(cfg, "gen741_calib_inbore", False)),
+            gen75_clean_taumu_unbiased_proc5=bool(getattr(cfg, "gen75_clean_taumu_unbiased_proc5", False)),
         ).to(dev)
         self.famo = PrimaryFlooredEMAFAMO(
             n_tasks=4, primary_floor=float(getattr(cfg, "famo_primary_floor", 0.45))
@@ -159,6 +166,8 @@ class Phase1WSDTrainer:
             min_lr_ratio=float(min_lr_ratio),
             decay_shape=str(decay_shape),
         )
+        self.scheduler.step(0)
+        self.scheduler.last_step = 0
         self.sam = PhysicsSAM(self.optimizer, rho=sam_rho)
 
     def compute_four_losses(
@@ -185,7 +194,7 @@ class Phase1WSDTrainer:
         )
 
         # L0: Exact Theorem 3.1 Dynamic RN-LA primary loss + Unimodal Aux Losses (Wang 2020)
-        l0_rnla, rnla_diag = self.rnla_loss(out, train_meta)
+        l0_rnla, rnla_diag = self.rnla_loss(out, train_meta, obs_batch=obs_batch)
         y7 = (
             train_meta["label_7"].long().to(dev)
             if "label_7" in train_meta
@@ -260,6 +269,7 @@ class Phase1WSDTrainer:
         is_g741_siclean = bool(getattr(self.cfg, "gen741_siclean", False))
         is_g741_calib = bool(getattr(self.cfg, "gen741_calib_inbore", False))
         is_g741_scint3d = bool(getattr(self.cfg, "gen741_scint3d", False))
+        is_g75_taumu = bool(getattr(self.cfg, "gen75_clean_taumu_unbiased_proc5", False))
         is_lab_ev = (
             train_meta["is_labeled_mc"].bool().to(dev)
             if "is_labeled_mc" in train_meta
@@ -267,8 +277,13 @@ class Phase1WSDTrainer:
         )
         rescued_tau_mu = (
             DynamicRNLALoss.compute_rescued_tau_mu(y4, train_meta, out, obs_batch)
-            if (is_g741_calib or is_g741_scint3d)
+            if (is_g741_calib or is_g741_scint3d or is_g75_taumu)
             else torch.zeros((bsz,), dtype=torch.bool, device=dev)
+        )
+        y7_aux_safe = (
+            torch.where(rescued_tau_mu, torch.full_like(y7, 4), y7).clamp(0, 6)
+            if is_g75_taumu
+            else y7_safe
         )
 
         if "f30_si_logits7" in out and int(out["f30_si_logits7"].shape[0]) == bsz:
@@ -288,7 +303,7 @@ class Phase1WSDTrainer:
             else:
                 f30_m = (has_f30 & valid7).float()
                 f30_has = (f30_m.sum() > 0.5).float()
-                ce_f30 = F.cross_entropy(out["f30_si_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
+                ce_f30 = F.cross_entropy(out["f30_si_logits7"].float() + rn_log_u7, y7_aux_safe, reduction="none")
                 l0_rnla = l0_rnla + 0.30 * f30_has * (ce_f30 * f30_m).sum() / f30_m.sum().clamp_min(1.0)
         if "cal_logits7" in out and int(out["cal_logits7"].shape[0]) == bsz:
             if is_g741_calib:
@@ -307,7 +322,7 @@ class Phase1WSDTrainer:
             else:
                 v7_m = valid7.float()
                 v7_has = (v7_m.sum() > 0.5).float()
-                ce_cal = F.cross_entropy(out["cal_logits7"].float() + rn_log_u7, y7_safe, reduction="none")
+                ce_cal = F.cross_entropy(out["cal_logits7"].float() + rn_log_u7, y7_aux_safe, reduction="none")
                 l0_rnla = l0_rnla + 0.15 * v7_has * (ce_cal * v7_m).sum() / v7_m.sum().clamp_min(1.0)
 
         is_g7_si = str(getattr(self.cfg, "gen7_si_mode", "legacy")) == "split_path_g7"
@@ -1135,6 +1150,7 @@ class Phase1WSDTrainer:
             total_loss, famo_diag = self.famo(losses_4, n_valid)
         scaled_loss = total_loss / float(accum_n) if accum_n > 1 else total_loss
 
+        step_skipped = False
         sam_active = self.enable_late_sam and (self.step_count >= self.sam_start_step)
         if sam_active:
             # Because e_w = rho * g / ||g|| is exact scale-invariant ((S*g)/||S*g|| == g/||g||),
@@ -1166,11 +1182,15 @@ class Phase1WSDTrainer:
                 total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
                 self.sam.restore_weights()
                 if torch.isfinite(total_norm):
+                    prev_scale = float(self.scaler.get_scale())
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
-                    if self.scaler.get_scale() > 8192.0:
+                    cur_scale = float(self.scaler.get_scale())
+                    step_skipped = cur_scale < prev_scale
+                    if cur_scale > 8192.0:
                         self.scaler.update(8192.0)
                 else:
+                    step_skipped = True
                     self.optimizer.zero_grad(set_to_none=True)
                     self.nonfinite_grad_skips += 1
                     self.scaler.update(max(1.0, float(self.scaler.get_scale()) * 0.5))
@@ -1181,6 +1201,7 @@ class Phase1WSDTrainer:
                 if torch.isfinite(total_norm):
                     self.optimizer.step()
                 else:
+                    step_skipped = True
                     self.optimizer.zero_grad(set_to_none=True)
                     self.nonfinite_grad_skips += 1
                     if self.nonfinite_grad_skips <= 20 or (self.nonfinite_grad_skips % 10 == 0):
@@ -1196,11 +1217,15 @@ class Phase1WSDTrainer:
                     self.scaler.unscale_(self.optimizer)
                     total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
                     if torch.isfinite(total_norm):
+                        prev_scale = float(self.scaler.get_scale())
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
-                        if self.scaler.get_scale() > 8192.0:
+                        cur_scale = float(self.scaler.get_scale())
+                        step_skipped = cur_scale < prev_scale
+                        if cur_scale > 8192.0:
                             self.scaler.update(8192.0)
                     else:
+                        step_skipped = True
                         self.optimizer.zero_grad(set_to_none=True)
                         self.nonfinite_grad_skips += 1
                         self.scaler.update(max(1.0, float(self.scaler.get_scale()) * 0.5))
@@ -1211,6 +1236,7 @@ class Phase1WSDTrainer:
                     if torch.isfinite(total_norm):
                         self.optimizer.step()
                     else:
+                        step_skipped = True
                         self.optimizer.zero_grad(set_to_none=True)
                         self.nonfinite_grad_skips += 1
                         if self.nonfinite_grad_skips <= 20 or (self.nonfinite_grad_skips % 10 == 0):
@@ -1221,8 +1247,10 @@ class Phase1WSDTrainer:
                             )
 
         if is_accum_end:
-            self.scheduler.step(self.step_count)
             self.step_count += 1
+            self.scheduler.step(self.step_count)
+            self.scheduler.last_step = self.step_count
+        self.last_step_skipped = bool(step_skipped)
         ret: dict[str, torch.Tensor] = {
             "total_loss": total_loss.detach(),
             "losses_4": losses_4.detach(),
@@ -1448,8 +1476,53 @@ def _save_phase1_checkpoint(
     }
     if trainer.scaler.is_enabled():
         payload["scaler_state_dict"] = trainer.scaler.state_dict()
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, path)
+    stage_dir: str | None = None
+    cand_tmp = os.environ.get("TMPDIR")
+    if cand_tmp and os.path.isdir(cand_tmp) and os.access(cand_tmp, os.W_OK | os.X_OK):
+        try:
+            if os.stat(cand_tmp).st_dev != os.stat(path.parent).st_dev:
+                stage_dir = cand_tmp
+        except OSError:
+            stage_dir = None
+    local_tmp: Path | None = None
+    try:
+        if stage_dir is not None:
+            fd, ltmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=stage_dir)
+            os.close(fd)
+            local_tmp = Path(ltmp_str)
+            torch.save(payload, local_tmp)
+            expected_bytes = local_tmp.stat().st_size
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                    shutil.copyfile(local_tmp, tmp_path)
+                    got_bytes = tmp_path.stat().st_size
+                    if got_bytes != expected_bytes:
+                        raise OSError(f"Short checkpoint copy to {tmp_path}: {got_bytes} != {expected_bytes} bytes")
+                    os.replace(tmp_path, path)
+                    last_exc = None
+                    break
+                except (OSError, RuntimeError) as exc:
+                    last_exc = exc
+                    tmp_path.unlink(missing_ok=True)
+                    if attempt < 2:
+                        time.sleep(1.0 * (attempt + 1))
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            if last_exc is not None:
+                raise last_exc
+        else:
+            try:
+                torch.save(payload, tmp_path)
+                os.replace(tmp_path, path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+    finally:
+        if local_tmp is not None:
+            local_tmp.unlink(missing_ok=True)
     return str(path)
 
 
@@ -1527,7 +1600,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     print(f"  [Phase1] Skipped shape-mismatched pretrain key: {desc}", flush=True)
             gram_teacher = copy.deepcopy(model).eval()
 
-        augmentor = DiffCMOSSensorAugmentor().to(dev) if cfg.enable_diffsensor_fullpix_bridge else None
+        cmos_diff_aug_prob = float(getattr(cfg, "gen75_cmos_diff_aug_prob", 0.0))
+        augmentor = (
+            DiffCMOSSensorAugmentor().to(dev)
+            if (cfg.enable_diffsensor_fullpix_bridge or cmos_diff_aug_prob > 0.0)
+            else None
+        )
 
         n_epochs = max(0, epochs_stable) + max(0, epochs_cooldown)
         ds_stable: Gen6MmapR3Dataset | None = None
@@ -1631,6 +1709,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         last_metrics: dict[str, Any] = {}
         ema_state: dict[str, torch.Tensor] | None = None
         ema_updates = 0
+        ema_decay = float(p1b_cfg.get("ema_decay", 0.995))
+        if not (0.0 < ema_decay < 1.0):
+            raise ValueError(f"ema_decay must be in (0, 1), got {ema_decay}")
+        ema_start_epoch = max(0, n_epochs - ema_last_epochs) if ema_last_epochs > 0 else n_epochs
         if args.resume is not None and Path(args.resume).is_file():
             ckpt = torch.load(args.resume, map_location=dev, weights_only=False)
             ckpt_sha = ckpt.get("config_sha256")
@@ -1658,9 +1740,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     saved_base = sd_sched.get("base_lrs")
                     if isinstance(saved_base, (list, tuple)) and len(saved_base) == len(trainer.optimizer.param_groups):
                         trainer.scheduler.base_lrs = [float(x) for x in saved_base]
-                    if resumed_step > 0:
-                        trainer.scheduler.step(max(0, resumed_step - 1))
-                    trainer.scheduler.last_step = resumed_step
+                trainer.scheduler.step(resumed_step)
+                trainer.scheduler.last_step = resumed_step
             if "famo_state_dict" in ckpt:
                 trainer.famo.load_state_dict(ckpt["famo_state_dict"])
             if "scaler_state_dict" in ckpt and trainer.scaler.is_enabled():
@@ -1670,9 +1751,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         trainer.scaler.update(8192.0)
                     else:
                         trainer.scaler._init_scale = 8192.0
-            if ckpt.get("ema_state") is not None:
+            if start_epoch <= ema_start_epoch:
+                ema_state = None
+                ema_updates = 0
+            elif ckpt.get("ema_state") is not None:
                 ema_state = {k: v.to(dev) for k, v in ckpt["ema_state"].items()}
-            ema_updates = int(ckpt.get("ema_updates", 0))
+                ema_updates = int(ckpt.get("ema_updates", 0))
+            else:
+                ema_state = None
+                ema_updates = 0
             if isinstance(ckpt.get("last_metrics"), Mapping):
                 last_metrics = dict(ckpt["last_metrics"])
             _restore_rng_state(
@@ -1696,8 +1783,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             else None
         )
         latest_ckpt_path: str | None = None
-        ema_decay = 0.995
-        ema_start_epoch = max(0, n_epochs - ema_last_epochs) if ema_last_epochs > 0 else n_epochs
+        ema_f32_dst: list[torch.Tensor] = []
+        ema_f32_src: list[torch.Tensor] = []
+        ema_float_cast_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        ema_other_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        ema_pairs_ready = False
+        cmos_noise_aug_prob = float(getattr(cfg, "gen75_cmos_noise_aug_prob", 0.0))
         last_step_out: dict[str, torch.Tensor] | None = None
         logged_step = -1
 
@@ -1782,9 +1873,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
                     bsz_cur = int(obs_b["o_route"].shape[0])
                     obs_dev = _to_device_dict(obs_b, dev)
-                    if augmentor is not None:
-                        obs_dev = augmentor(obs_dev, sigma_target_um=getattr(cfg, "diffsensor_sigma_um", None))
+                    if augmentor is not None and (
+                        cfg.enable_diffsensor_fullpix_bridge
+                        or cmos_diff_aug_prob >= 1.0
+                        or random.random() < cmos_diff_aug_prob
+                    ):
+                        with torch.no_grad():
+                            obs_dev = augmentor(obs_dev, sigma_target_um=getattr(cfg, "diffsensor_sigma_um", None))
                     meta_dev = _to_device_dict(meta_b, dev)
+                    if cmos_noise_aug_prob > 0.0 and random.random() < cmos_noise_aug_prob:
+                        dr_aug = random.uniform(0.0, 2e-5)
+                        nhot_aug = random.randint(0, 12)
+                        obs_dev, meta_dev = inject_pixdark_and_hot_columns_with_meta(
+                            obs_dev,
+                            meta_dev,
+                            dark_rate=dr_aug,
+                            n_hot_columns=nhot_aug,
+                            random_hot_cols=True,
+                        )
                     step_out = trainer.train_step(
                         obs_dev,
                         meta_dev,
@@ -1797,20 +1903,39 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     ep_last_step_out = step_out
                     win_events += bsz_cur
 
-                    if is_accum_end and ema_last_epochs > 0 and ep >= ema_start_epoch:
+                    if is_accum_end and (not trainer.last_step_skipped) and ema_last_epochs > 0 and ep >= ema_start_epoch:
                         with torch.no_grad():
-                            sd_now = model.state_dict()
                             if ema_state is None:
+                                sd_now = model.state_dict()
                                 ema_state = {
                                     k: (v.detach().float().clone() if v.is_floating_point() else v.detach().clone())
                                     for k, v in sd_now.items()
                                 }
+                                ema_pairs_ready = False
                             else:
-                                for k, v in sd_now.items():
-                                    if v.is_floating_point():
-                                        ema_state[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
-                                    else:
-                                        ema_state[k].copy_(v.detach())
+                                if not ema_pairs_ready:
+                                    sd_now = model.state_dict()
+                                    ema_f32_dst.clear()
+                                    ema_f32_src.clear()
+                                    ema_float_cast_pairs.clear()
+                                    ema_other_pairs.clear()
+                                    for k, v in sd_now.items():
+                                        dst_t = ema_state[k]
+                                        if v.is_floating_point():
+                                            if dst_t.dtype == v.dtype and dst_t.device == v.device:
+                                                ema_f32_dst.append(dst_t)
+                                                ema_f32_src.append(v.detach())
+                                            else:
+                                                ema_float_cast_pairs.append((dst_t, v.detach()))
+                                        else:
+                                            ema_other_pairs.append((dst_t, v.detach()))
+                                    ema_pairs_ready = True
+                                if ema_f32_dst:
+                                    torch._foreach_lerp_(ema_f32_dst, ema_f32_src, 1.0 - ema_decay)
+                                for dst_t, src_t in ema_float_cast_pairs:
+                                    dst_t.mul_(ema_decay).add_(src_t.float(), alpha=1.0 - ema_decay)
+                                for dst_t, src_t in ema_other_pairs:
+                                    dst_t.copy_(src_t)
                             ema_updates += 1
 
                     if is_accum_end and log_every > 0 and (trainer.step_count % log_every == 0):
@@ -1984,6 +2109,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         "enable_late_sam": trainer.enable_late_sam,
                         "regime_oversample": bool(args.regime_oversample),
                         "grad_accum": grad_accum,
+                        "epochs_stable": epochs_stable,
+                        "epochs_cooldown": epochs_cooldown,
+                        "ema_decay": ema_decay,
                         "ema_updates": ema_updates,
                         "stable_checkpoint": stable_ckpt_path,
                         "latest_checkpoint": latest_ckpt_path,
@@ -2010,6 +2138,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "epochs_stable": epochs_stable,
             "epochs_cooldown": epochs_cooldown,
             "ema_applied": ema_state is not None,
+            "ema_decay": ema_decay,
             "ema_updates": ema_updates,
             "stable_checkpoint": stable_ckpt_path,
             "latest_checkpoint": latest_ckpt_path,

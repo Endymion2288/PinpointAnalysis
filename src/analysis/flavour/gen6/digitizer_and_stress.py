@@ -1418,10 +1418,12 @@ def inject_pixdark_and_hot_columns(
         dst_orig = new_ptr[ev_orig] + loc_orig
         out_pl[dst_orig] = cl_plane
         if cl_col.dtype == torch.uint16:
-            out_col.view(torch.int16)[dst_orig] = cl_col.view(torch.int16)
-            out_row.view(torch.int16)[dst_orig] = cl_row.view(torch.int16)
+            out_col.view(torch.int16)[dst_orig] = cl_col.contiguous().view(torch.int16)
         else:
             out_col[dst_orig] = cl_col
+        if cl_row.dtype == torch.uint16:
+            out_row.view(torch.int16)[dst_orig] = cl_row.contiguous().view(torch.int16)
+        else:
             out_row[dst_orig] = cl_row
         out_morph[dst_orig] = cl_morph
 
@@ -1436,10 +1438,12 @@ def inject_pixdark_and_hot_columns(
         d_r = torch.randint(0, PIXEL_NY, (tot_dark,), device=device, dtype=torch.int32, generator=gen)
         out_pl[dst_dark] = d_pl.to(cl_plane.dtype)
         if cl_col.dtype == torch.uint16:
-            out_col.view(torch.int16)[dst_dark] = d_c.to(torch.uint16).view(torch.int16)
-            out_row.view(torch.int16)[dst_dark] = d_r.to(torch.uint16).view(torch.int16)
+            out_col.view(torch.int16)[dst_dark] = d_c.to(torch.uint16).contiguous().view(torch.int16)
         else:
             out_col[dst_dark] = d_c.to(cl_col.dtype)
+        if cl_row.dtype == torch.uint16:
+            out_row.view(torch.int16)[dst_dark] = d_r.to(torch.uint16).contiguous().view(torch.int16)
+        else:
             out_row[dst_dark] = d_r.to(cl_row.dtype)
         out_morph[dst_dark, 0] = 1.0
         out_morph[dst_dark, 1] = 1.0
@@ -1458,10 +1462,12 @@ def inject_pixdark_and_hot_columns(
         h_pl = torch.randint(0, 15, (tot_hot,), device=device, dtype=torch.uint8, generator=gen)
         out_pl[dst_hot] = h_pl.to(cl_plane.dtype)
         if cl_col.dtype == torch.uint16:
-            out_col.view(torch.int16)[dst_hot] = h_c.to(torch.uint16).view(torch.int16)
-            out_row.view(torch.int16)[dst_hot] = h_r.to(torch.uint16).view(torch.int16)
+            out_col.view(torch.int16)[dst_hot] = h_c.to(torch.uint16).contiguous().view(torch.int16)
         else:
             out_col[dst_hot] = h_c.to(cl_col.dtype)
+        if cl_row.dtype == torch.uint16:
+            out_row.view(torch.int16)[dst_hot] = h_r.to(torch.uint16).contiguous().view(torch.int16)
+        else:
             out_row[dst_hot] = h_r.to(cl_row.dtype)
         out_morph[dst_hot, 0] = 1.0
         out_morph[dst_hot, 1] = 1.0
@@ -1478,6 +1484,176 @@ def inject_pixdark_and_hot_columns(
     for _pk in ("vtx_si_act_idx", "vtx_si_cl_idx", "vtx_si_cl_mask", "vtx_si_cl_ptr", "vtx_si_sp_idx", "vtx_si_ev_raw_ptr"):
         out.pop(_pk, None)
     return out  # type: ignore[return-value]
+
+
+def inject_pixdark_and_hot_columns_with_meta(
+    batch: Gen6ObservableBatch,
+    train_meta: Mapping[str, Any],
+    *,
+    dark_rate: float | torch.Tensor = 1e-5,
+    n_dark_per_event: int | None = None,
+    n_hot_columns: int = 0,
+    hot_col_edep_mip: float = 0.85,
+    random_hot_cols: bool = True,
+    rng_seed: int | None = None,
+) -> tuple[Gen6ObservableBatch, dict[str, Any]]:
+    """Inject realistic dark pixels & hot columns into `batch` AND expand per-cluster `train_meta`
+    tensors (`pix_dom_tid=0`, `pix_parent_tid=-1`, `pix_origin=-1`, `pix_dom_pdg=0`, `pix_parent_pdg=0`)
+    in exact lockstep so all per-cluster losses remain 100% aligned!
+
+    When `random_hot_cols=True` (default for Gen7.5 online training curriculum), hot column IDs are
+    sampled uniformly and independently per event across `[0, PIXEL_NX)` (zero StressGen6 column overfitting).
+    """
+    assert_pure_observable_batch(batch)
+    out: dict[str, Any] = dict(batch)
+    meta_out: dict[str, Any] = dict(train_meta)
+    if "cl_plane" not in batch or "batch_cl_ptr" not in batch:
+        return out, meta_out  # type: ignore[return-value]
+
+    cl_plane = batch["cl_plane"]
+    cl_col = batch["cl_peak_col"]
+    cl_row = batch["cl_peak_row"]
+    cl_morph = batch["cl_morph_feat"]
+    cl_ptr = batch["batch_cl_ptr"]
+    device = cl_plane.device
+    n_act = int(cl_ptr.shape[0]) - 1
+    if n_act <= 0:
+        return out, meta_out  # type: ignore[return-value]
+
+    gen = _make_torch_generator(device, rng_seed)
+    if n_dark_per_event is not None:
+        k_dark_ev = torch.full((n_act,), int(n_dark_per_event), device=device, dtype=torch.int64)
+    else:
+        dr_t = torch.as_tensor(dark_rate, device=device, dtype=torch.float32).clamp_min(0.0)
+        if dr_t.ndim == 0:
+            lam_ev = dr_t.expand(n_act) * (15.0 * float(PIXEL_TOTAL_PER_LAYER))
+        elif dr_t.shape[0] == n_act:
+            lam_ev = dr_t * (15.0 * float(PIXEL_TOTAL_PER_LAYER))
+        else:
+            lam_ev = dr_t.max().expand(n_act) * (15.0 * float(PIXEL_TOTAL_PER_LAYER))
+        k_dark_ev = torch.poisson(lam_ev, generator=gen).to(torch.int64)
+
+    hits_per_col = 12
+    k_hot_per_ev = int(n_hot_columns) * hits_per_col if n_hot_columns > 0 else 0
+    k_extra_ev = k_dark_ev + k_hot_per_ev
+    ev_dark = torch.repeat_interleave(torch.arange(n_act, device=device, dtype=torch.int64), k_dark_ev)
+    tot_dark = int(ev_dark.shape[0])
+    tot_hot = k_hot_per_ev * n_act
+    if tot_dark == 0 and tot_hot == 0:
+        if "cl_raw_ptr" in batch:
+            out["cl_raw_ptr"] = _derive_cl_raw_ptr_local(cl_morph)
+        return out, meta_out  # type: ignore[return-value]
+
+    orig_counts = (cl_ptr[1:] - cl_ptr[:-1]).to(device=device, dtype=torch.int64).clamp_min(0)
+    new_counts = orig_counts + k_extra_ev
+    new_ptr = torch.zeros(n_act + 1, device=device, dtype=torch.int64)
+    torch.cumsum(new_counts, dim=0, out=new_ptr[1:])
+    n_orig = int(cl_plane.shape[0])
+    total_cl = n_orig + tot_dark + tot_hot
+
+    out_pl = torch.empty((total_cl,), device=device, dtype=cl_plane.dtype)
+    out_col = torch.empty((total_cl,), device=device, dtype=cl_col.dtype)
+    out_row = torch.empty((total_cl,), device=device, dtype=cl_row.dtype)
+    out_morph = torch.zeros((total_cl, 8), device=device, dtype=cl_morph.dtype)
+
+    dst_orig: torch.Tensor | None = None
+    if n_orig > 0:
+        ev_orig = torch.repeat_interleave(
+            torch.arange(n_act, device=device, dtype=torch.int64), orig_counts, output_size=n_orig
+        )
+        loc_orig = torch.arange(n_orig, device=device, dtype=torch.int64) - cl_ptr.to(device=device, dtype=torch.int64)[ev_orig]
+        dst_orig = new_ptr[ev_orig] + loc_orig
+        out_pl[dst_orig] = cl_plane
+        if cl_col.dtype == torch.uint16:
+            out_col.view(torch.int16)[dst_orig] = cl_col.contiguous().view(torch.int16)
+        else:
+            out_col[dst_orig] = cl_col
+        if cl_row.dtype == torch.uint16:
+            out_row.view(torch.int16)[dst_orig] = cl_row.contiguous().view(torch.int16)
+        else:
+            out_row[dst_orig] = cl_row
+        out_morph[dst_orig] = cl_morph
+
+    if tot_dark > 0:
+        dark_cum = torch.zeros(n_act + 1, device=device, dtype=torch.int64)
+        torch.cumsum(k_dark_ev, dim=0, out=dark_cum[1:])
+        loc_dark = torch.arange(tot_dark, device=device, dtype=torch.int64) - dark_cum[ev_dark]
+        dst_dark = new_ptr[ev_dark] + orig_counts[ev_dark] + loc_dark
+
+        d_pl = torch.randint(0, 15, (tot_dark,), device=device, dtype=torch.uint8, generator=gen)
+        d_c = torch.randint(0, PIXEL_NX, (tot_dark,), device=device, dtype=torch.int32, generator=gen)
+        d_r = torch.randint(0, PIXEL_NY, (tot_dark,), device=device, dtype=torch.int32, generator=gen)
+        out_pl[dst_dark] = d_pl.to(cl_plane.dtype)
+        if cl_col.dtype == torch.uint16:
+            out_col.view(torch.int16)[dst_dark] = d_c.to(torch.uint16).contiguous().view(torch.int16)
+        else:
+            out_col[dst_dark] = d_c.to(cl_col.dtype)
+        if cl_row.dtype == torch.uint16:
+            out_row.view(torch.int16)[dst_dark] = d_r.to(torch.uint16).contiguous().view(torch.int16)
+        else:
+            out_row[dst_dark] = d_r.to(cl_row.dtype)
+        out_morph[dst_dark, 0] = 1.0
+        out_morph[dst_dark, 1] = 1.0
+        out_morph[dst_dark, 5] = float(PIXEL_THR_MIP)
+        out_morph[dst_dark, 6] = 1.0
+        out_morph[dst_dark, 7] = float((1 & 0x1F) | (1 << 5))
+
+    if tot_hot > 0:
+        ev_hot = torch.arange(n_act, device=device, dtype=torch.int64).repeat_interleave(k_hot_per_ev)
+        loc_hot = torch.arange(k_hot_per_ev, device=device, dtype=torch.int64).repeat(n_act)
+        dst_hot = new_ptr[ev_hot] + orig_counts[ev_hot] + k_dark_ev[ev_hot] + loc_hot
+
+        if random_hot_cols:
+            hot_col_ev = torch.randint(
+                0, PIXEL_NX, (n_act, int(n_hot_columns)), device=device, dtype=torch.int32, generator=gen
+            )
+            h_c = hot_col_ev.repeat_interleave(hits_per_col, dim=1).reshape(-1)
+        else:
+            hot_col_ids = torch.linspace(500, PIXEL_NX - 500, int(n_hot_columns), device=device).to(torch.int32)
+            h_c = hot_col_ids.repeat_interleave(hits_per_col).repeat(n_act)
+        h_r = torch.randint(0, PIXEL_NY, (tot_hot,), device=device, dtype=torch.int32, generator=gen)
+        h_pl = torch.randint(0, 15, (tot_hot,), device=device, dtype=torch.uint8, generator=gen)
+        out_pl[dst_hot] = h_pl.to(cl_plane.dtype)
+        if cl_col.dtype == torch.uint16:
+            out_col.view(torch.int16)[dst_hot] = h_c.to(torch.uint16).contiguous().view(torch.int16)
+        else:
+            out_col[dst_hot] = h_c.to(cl_col.dtype)
+        if cl_row.dtype == torch.uint16:
+            out_row.view(torch.int16)[dst_hot] = h_r.to(torch.uint16).contiguous().view(torch.int16)
+        else:
+            out_row[dst_hot] = h_r.to(cl_row.dtype)
+        out_morph[dst_hot, 0] = 1.0
+        out_morph[dst_hot, 1] = 1.0
+        out_morph[dst_hot, 5] = float(hot_col_edep_mip)
+        out_morph[dst_hot, 6] = 1.0
+        out_morph[dst_hot, 7] = float((1 & 0x1F) | (1 << 5))
+
+    # Expand per-cluster train_meta tensors in exact lockstep with dst_orig
+    _meta_defaults = (
+        ("pix_dom_tid", 0),
+        ("pix_parent_tid", -1),
+        ("pix_origin", -1),
+        ("pix_dom_pdg", 0),
+        ("pix_parent_pdg", 0),
+    )
+    for k_meta, def_val in _meta_defaults:
+        t_m = train_meta.get(k_meta)
+        if isinstance(t_m, torch.Tensor) and t_m.ndim == 1 and int(t_m.shape[0]) == n_orig:
+            eff_val = 255 if (def_val < 0 and t_m.dtype == torch.uint8) else def_val
+            new_m = torch.full((total_cl,), eff_val, device=t_m.device, dtype=t_m.dtype)
+            if dst_orig is not None:
+                new_m[dst_orig.to(t_m.device)] = t_m
+            meta_out[k_meta] = new_m
+
+    out["cl_plane"] = out_pl
+    out["cl_peak_col"] = out_col
+    out["cl_peak_row"] = out_row
+    out["cl_morph_feat"] = out_morph
+    out["batch_cl_ptr"] = new_ptr
+    out["cl_raw_ptr"] = _derive_cl_raw_ptr_local(out_morph)
+    for _pk in ("vtx_si_act_idx", "vtx_si_cl_idx", "vtx_si_cl_mask", "vtx_si_cl_ptr", "vtx_si_sp_idx", "vtx_si_ev_raw_ptr"):
+        out.pop(_pk, None)
+    return out, meta_out  # type: ignore[return-value]
 
 
 class StressGen6Realistic(nn.Module):

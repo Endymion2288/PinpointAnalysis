@@ -662,20 +662,71 @@ class Gen7StaticBiasMIParT(nn.Module):
         return self.out_norm(h) * part_mask.to(dtype).unsqueeze(-1)
 
 
+class Cl13EquivariantMVRMSNorm(nn.Module):
+    """Exact per-grade `Cl(1,3)` Multivector RMSNorm with Cartan-involution Euclidean spurion guard.
+
+    Computes per-grade `.abs()` Minkowski quadratic forms in IEEE-FP32 (eliminating cross-grade sign
+    cancellation) plus lab-frame timelike spurion term `alpha_null * ||X||_E^2 / 16` (`arXiv:2411.00446`
+    §2.3) so even strictly massless/null 4-vectors (`p^2 == 0`) remain tightly bounded in native FP16:
+      - `alpha_null == 0.0`: exact `SO^+(1,3)` Lorentz-equivariant (`< 1e-5` FP32).
+      - `alpha_null == 0.05`: exact `SO(3)` rotation-equivariant + spurion-covariant `SO^+(1,3)`,
+        with `|q_sig · k_sd| <= 640 << 65,504` (>100x FP16 margin).
+    """
+
+    def __init__(self, c_mv: int, *, eps: float = 1.0, alpha_null: float = 0.05) -> None:
+        super().__init__()
+        self.c_mv = int(c_mv)
+        self.eps = float(eps)
+        self.alpha_null = float(alpha_null)
+        # Blade-independent channel gain (4D -> automatically routed to AdamW, commutes with all Cl(1,3) rotors!)
+        self.gamma = nn.Parameter(torch.ones(1, 1, self.c_mv, 1, dtype=torch.float32))
+        inner_sig = torch.tensor(
+            [1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0],
+            dtype=torch.float32,
+        )
+        self.register_buffer("_inner_sig", inner_sig, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize multivector `x: (B, M, C, 16)` strictly in IEEE-FP32."""
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            xf = x.float()
+            sq = xf * xf
+            ms = sq * self._inner_sig.view(1, 1, 1, 16)
+            # Per-grade absolute Minkowski quadratic forms (zero cross-grade sign cancellation!)
+            g0 = ms[..., 0:1].abs()
+            g1 = ms[..., 1:5].sum(dim=-1, keepdim=True).abs()
+            g2 = ms[..., 5:11].sum(dim=-1, keepdim=True).abs()
+            g3 = ms[..., 11:15].sum(dim=-1, keepdim=True).abs()
+            g4 = ms[..., 15:16].abs()
+            s_mink = (g0 + g1 + g2 + g3 + g4).mean(dim=-2, keepdim=True)  # (B, M, 1, 1)
+            s_spur = sq.mean(dim=(-2, -1), keepdim=True)                  # (B, M, 1, 1)
+            inv_rms = torch.rsqrt(s_mink + self.alpha_null * s_spur + self.eps)
+            return xf * (self.gamma.float() * inv_rms)                    # (B, M, C, 16) float32
+
+
 class Gen7FlashLGATr(nn.Module):
     """Hardware-native `Cl(1,3)` Flash-L-GATr (`arXiv:2411.00446` Eq. 12):
     pre-multiplies `Q_mv` by `Cl(1,3)` inner-product metric signature `inner_sig` so multivector
-    attention maps 100% onto standard BF16 `F.scaled_dot_product_attention`, paired with a
+    attention maps 100% onto standard BF16/FP16 `F.scaled_dot_product_attention`, paired with a
     grade-sparse bilinear geometric product (`64` ops vs `4,096` Cayley!).
     """
 
-    def __init__(self, d_fuse: int = 256, c_mv: int = 8, n_layers: int = 2, n_heads: int = 4, dropout: float = 0.08) -> None:
+    def __init__(
+        self,
+        d_fuse: int = 256,
+        c_mv: int = 8,
+        n_layers: int = 2,
+        n_heads: int = 4,
+        dropout: float = 0.08,
+        mv_rmsnorm: bool = False,
+    ) -> None:
         super().__init__()
         self.d_fuse = int(d_fuse)
         self.c_mv = int(c_mv)
         self.n_heads = n_heads if c_mv % n_heads == 0 else 2
         self.c_per_head = c_mv // self.n_heads
         self.mv_dim = self.c_mv * 16
+        self.mv_rmsnorm = bool(mv_rmsnorm)
 
         # Exact Cl(1,3) (+,-,-,-) inner-product metric signature <x ~y>_0 across 16 basis blades
         # (verified vs arXiv:2411.00446 Eq. 12 & CL13_BASIS_MASKS in topodecay.py):
@@ -693,23 +744,30 @@ class Gen7FlashLGATr(nn.Module):
 
         self.layers = nn.ModuleList()
         for _ in range(max(1, int(n_layers))):
-            self.layers.append(
-                nn.ModuleDict(
-                    {
-                        "s_norm": RMSNorm(d_fuse),
-                        "mv_q": nn.Linear(c_mv, c_mv, bias=False),
-                        "mv_k": nn.Linear(c_mv, c_mv, bias=False),
-                        "mv_v": nn.Linear(c_mv, c_mv, bias=False),
-                        "mv_o": nn.Linear(c_mv, c_mv, bias=False),
-                        "gp_l": nn.Linear(c_mv, c_mv, bias=False),
-                        "gp_r": nn.Linear(c_mv, c_mv, bias=False),
-                        "gp_o": nn.Linear(c_mv, c_mv, bias=False),
-                        "s_mix": nn.Linear(d_fuse + c_mv * 4, d_fuse),
-                        "s_ffn_norm": RMSNorm(d_fuse),
-                        "s_ffn": SwiGLUFFN(d_fuse, hidden_dim=d_fuse * 2, dropout=dropout),
-                    }
-                )
-            )
+            layer_dict: dict[str, nn.Module] = {
+                "s_norm": RMSNorm(d_fuse),
+                "mv_q": nn.Linear(c_mv, c_mv, bias=False),
+                "mv_k": nn.Linear(c_mv, c_mv, bias=False),
+                "mv_v": nn.Linear(c_mv, c_mv, bias=False),
+                "mv_o": nn.Linear(c_mv, c_mv, bias=False),
+                "gp_l": nn.Linear(c_mv, c_mv, bias=False),
+                "gp_r": nn.Linear(c_mv, c_mv, bias=False),
+                "gp_o": nn.Linear(c_mv, c_mv, bias=False),
+                "s_mix": nn.Linear(d_fuse + c_mv * 4, d_fuse),
+                "s_ffn_norm": RMSNorm(d_fuse),
+                "s_ffn": SwiGLUFFN(d_fuse, hidden_dim=d_fuse * 2, dropout=dropout),
+            }
+            if self.mv_rmsnorm:
+                layer_dict["mv_norm_attn"] = Cl13EquivariantMVRMSNorm(self.c_mv)
+                layer_dict["q_mv_norm"] = Cl13EquivariantMVRMSNorm(self.c_per_head)
+                layer_dict["k_mv_norm"] = Cl13EquivariantMVRMSNorm(self.c_per_head)
+                layer_dict["mv_norm_gp_in"] = Cl13EquivariantMVRMSNorm(self.c_mv)
+                layer_dict["mv_norm_gp_out"] = Cl13EquivariantMVRMSNorm(self.c_mv)
+            self.layers.append(nn.ModuleDict(layer_dict))
+        if self.mv_rmsnorm:
+            self.mv_out_norm: Cl13EquivariantMVRMSNorm | None = Cl13EquivariantMVRMSNorm(self.c_mv)
+        else:
+            self.mv_out_norm = None
         self.out_proj = nn.Sequential(RMSNorm(d_fuse + c_mv * 4), nn.Linear(d_fuse + c_mv * 4, d_fuse), RMSNorm(d_fuse))
 
     @staticmethod
@@ -786,11 +844,21 @@ class Gen7FlashLGATr(nn.Module):
         sc_raw = self.in_mv_scale(part_feat)
         b_phys_raw = self.bias_proj(pair_18.to(dtype))
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            # Embed 4-momentum (linear Lorentz-equivariant scaling!) & centered displacement into Cl(1,3)
-            p4_n = part_p4.float() / 100.0                                  # (B, M, 4)
-            dr = (part_xyz.float() - v_pv_mm.float().unsqueeze(1)) / 100.0  # (B, M, 3)
+            if self.mv_rmsnorm:
+                # Gen7.5 Rung 1A-i: FP32 asinh radial/energy compression (linear <50 mm/GeV, O(0..4.8) at 3 TeV)
+                # preserves exact null 4-momentum direction & SO(3) equivariance while bounding dr^p << FP16 max!
+                sc = 4.0 * torch.tanh(sc_raw.float() / 4.0).view(bsz, n_p, self.c_mv, 3)
+                dr_raw = part_xyz.float() - v_pv_mm.float().unsqueeze(1)
+                dr_norm = torch.sqrt((dr_raw * dr_raw).sum(dim=-1, keepdim=True) + 1e-12)
+                dr = torch.asinh(dr_norm / 50.0) * (dr_raw / (dr_norm + 1e-6))
+                e0 = part_p4.float()[..., 0:1].clamp_min(0.0)
+                p4_n = torch.asinh(e0 / 50.0) * (part_p4.float() / (e0 + 1e-4))
+            else:
+                # Embed 4-momentum (linear Lorentz-equivariant scaling!) & centered displacement into Cl(1,3)
+                p4_n = part_p4.float() / 100.0                                  # (B, M, 4)
+                dr = (part_xyz.float() - v_pv_mm.float().unsqueeze(1)) / 100.0  # (B, M, 3)
+                sc = sc_raw.float().view(bsz, n_p, self.c_mv, 3)
             dr_4 = torch.cat([torch.zeros((bsz, n_p, 1), dtype=torch.float32, device=dev), dr], dim=-1)
-            sc = sc_raw.float().view(bsz, n_p, self.c_mv, 3)
 
             # Construct 16-blade Cl(1,3) multivector strictly out-of-place (ZERO select_scatter_default!)
             mv_s = sc[..., 0:1]                                                           # (B, M, C, 1)  blade 0
@@ -813,45 +881,89 @@ class Gen7FlashLGATr(nn.Module):
         pm_f = part_mask.float().view(bsz, n_p, 1, 1)
 
         for layer in self.layers:
-            # Channel-equivariant linear projections on multivector blades: (B, M, 16, C) -> (B, M, C, 16)
-            mv_t = mv.transpose(-1, -2).to(dtype)
-            q_mv = layer["mv_q"](mv_t).transpose(-1, -2)  # (B, M, C, 16)
-            k_mv = layer["mv_k"](mv_t).transpose(-1, -2)
-            v_mv = layer["mv_v"](mv_t).transpose(-1, -2)
+            if self.mv_rmsnorm:
+                # Pre-attention FP32 MV-RMSNorm -> channel-equivariant Q/K/V (OUTSIDE autocast(False)!)
+                mv_in = layer["mv_norm_attn"](mv)
+                mv_t = mv_in.transpose(-1, -2).to(dtype)
+                q_mv = layer["mv_q"](mv_t).transpose(-1, -2)  # (B, M, C, 16)
+                k_mv = layer["mv_k"](mv_t).transpose(-1, -2)
+                v_mv = layer["mv_v"](mv_t).transpose(-1, -2)
 
-            # Pre-multiply Q_mv by Cl(1,3) metric signature -> exact Flash/SDPA inner-product attention!
-            k_sd = k_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
-            v_sd = v_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
-            q_sig = (q_mv.float() * sig).to(k_sd.dtype).reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
-            ao = F.scaled_dot_product_attention(q_sig, k_sd, v_sd, attn_mask=eff_bias.to(k_sd.dtype))
-            ao_mv = ao.transpose(1, 2).reshape(bsz, n_p, self.c_mv, 16)
-            ao_mv = layer["mv_o"](ao_mv.transpose(-1, -2)).transpose(-1, -2).float()
-            mv = (mv + 0.25 * ao_mv) * pm_f
+                # Per-head FP32 QK MV-RMSNorm bounds |q_sig . k_sd| << 65,504 even on pure null 4-vectors!
+                q_h = (
+                    q_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head, 16)
+                    .transpose(1, 2)
+                    .reshape(bsz * self.n_heads, n_p, self.c_per_head, 16)
+                )
+                k_h = (
+                    k_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head, 16)
+                    .transpose(1, 2)
+                    .reshape(bsz * self.n_heads, n_p, self.c_per_head, 16)
+                )
+                q_h = layer["q_mv_norm"](q_h)
+                k_h = layer["k_mv_norm"](k_h)
+                v_sd = v_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
+                q_sig = (q_h * sig).to(v_sd.dtype).reshape(bsz, self.n_heads, n_p, self.c_per_head * 16)
+                k_sd = k_h.to(v_sd.dtype).reshape(bsz, self.n_heads, n_p, self.c_per_head * 16)
+                ao = F.scaled_dot_product_attention(q_sig, k_sd, v_sd, attn_mask=eff_bias.to(v_sd.dtype))
+                ao_mv = ao.transpose(1, 2).reshape(bsz, n_p, self.c_mv, 16)
+                ao_mv = layer["mv_o"](ao_mv.transpose(-1, -2)).transpose(-1, -2).float()
+                mv = (mv + 0.25 * ao_mv) * pm_f
 
-            # Grade-sparse geometric product in strict IEEE-FP32 light-cone guard: apply the tiny (C, C)
-            # channel-equivariant weights via pure FP32 pointwise broadcast-mul-sum (0 `nn.Linear`/`addmm`
-            # inside `autocast(False)` -> immune to PyTorch 2.7.1 sm_90 bug, 0 state_dict change, AND
-            # preserves 1 TeV boost invariance without 7-bit BF16 E^2-pz^2 cancellation!).
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
-                w_l = layer["gp_l"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
-                w_r = layer["gp_r"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
-                w_o = layer["gp_o"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
-                ga = (mv.unsqueeze(2) * w_l).sum(dim=3)
-                gb = (mv.unsqueeze(2) * w_r).sum(dim=3)
-                gp = self._grade_sparse_gp_fp32(ga, gb)
-                # Strict Lorentz-invariant Minkowski inner-product normalization: |<gp ~gp>_0|
-                gp_mink_sq = ((gp * gp) * sig).sum(dim=-1, keepdim=True).abs()
-                gp_norm = torch.rsqrt(gp_mink_sq + 1.0)
-                gp_scaled = gp * gp_norm
-                gp_out = (gp_scaled.unsqueeze(2) * w_o).sum(dim=3)
-                mv = (mv + 0.25 * gp_out) * pm_f
-                inv_4c = self._mv_grade_invariants_fp32(mv)
+                # Grade-sparse geometric product in strict IEEE-FP32 with pre/post MV-RMSNorm
+                with torch.amp.autocast(device_type=dev.type, enabled=False):
+                    mv_gp = layer["mv_norm_gp_in"](mv)
+                    w_l = layer["gp_l"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
+                    w_r = layer["gp_r"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
+                    w_o = layer["gp_o"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
+                    ga = (mv_gp.unsqueeze(2) * w_l).sum(dim=3)
+                    gb = (mv_gp.unsqueeze(2) * w_r).sum(dim=3)
+                    gp = self._grade_sparse_gp_fp32(ga, gb)
+                    gp_scaled = layer["mv_norm_gp_out"](gp)
+                    gp_out = (gp_scaled.unsqueeze(2) * w_o).sum(dim=3)
+                    mv = (mv + 0.25 * gp_out) * pm_f
+                    inv_4c = self._mv_grade_invariants_fp32(mv)
+            else:
+                # Channel-equivariant linear projections on multivector blades: (B, M, 16, C) -> (B, M, C, 16)
+                mv_t = mv.transpose(-1, -2).to(dtype)
+                q_mv = layer["mv_q"](mv_t).transpose(-1, -2)  # (B, M, C, 16)
+                k_mv = layer["mv_k"](mv_t).transpose(-1, -2)
+                v_mv = layer["mv_v"](mv_t).transpose(-1, -2)
+
+                # Pre-multiply Q_mv by Cl(1,3) metric signature -> exact Flash/SDPA inner-product attention!
+                k_sd = k_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
+                v_sd = v_mv.reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
+                q_sig = (q_mv.float() * sig).to(k_sd.dtype).reshape(bsz, n_p, self.n_heads, self.c_per_head * 16).transpose(1, 2)
+                ao = F.scaled_dot_product_attention(q_sig, k_sd, v_sd, attn_mask=eff_bias.to(k_sd.dtype))
+                ao_mv = ao.transpose(1, 2).reshape(bsz, n_p, self.c_mv, 16)
+                ao_mv = layer["mv_o"](ao_mv.transpose(-1, -2)).transpose(-1, -2).float()
+                mv = (mv + 0.25 * ao_mv) * pm_f
+
+                # Grade-sparse geometric product in strict IEEE-FP32 light-cone guard: apply the tiny (C, C)
+                # channel-equivariant weights via pure FP32 pointwise broadcast-mul-sum (0 `nn.Linear`/`addmm`
+                # inside `autocast(False)` -> immune to PyTorch 2.7.1 sm_90 bug, 0 state_dict change, AND
+                # preserves 1 TeV boost invariance without 7-bit BF16 E^2-pz^2 cancellation!).
+                with torch.amp.autocast(device_type=dev.type, enabled=False):
+                    w_l = layer["gp_l"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
+                    w_r = layer["gp_r"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
+                    w_o = layer["gp_o"].weight.float().view(1, 1, self.c_mv, self.c_mv, 1)
+                    ga = (mv.unsqueeze(2) * w_l).sum(dim=3)
+                    gb = (mv.unsqueeze(2) * w_r).sum(dim=3)
+                    gp = self._grade_sparse_gp_fp32(ga, gb)
+                    # Strict Lorentz-invariant Minkowski inner-product normalization: |<gp ~gp>_0|
+                    gp_mink_sq = ((gp * gp) * sig).sum(dim=-1, keepdim=True).abs()
+                    gp_norm = torch.rsqrt(gp_mink_sq + 1.0)
+                    gp_scaled = gp * gp_norm
+                    gp_out = (gp_scaled.unsqueeze(2) * w_o).sum(dim=3)
+                    mv = (mv + 0.25 * gp_out) * pm_f
+                    inv_4c = self._mv_grade_invariants_fp32(mv)
 
             s_h = s_h + layer["s_mix"](torch.cat([layer["s_norm"](s_h), inv_4c.to(dtype)], dim=-1))
             s_h = (s_h + layer["s_ffn"](layer["s_ffn_norm"](s_h))) * part_mask.to(dtype).unsqueeze(-1)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            inv_final = self._mv_grade_invariants_fp32(mv)
+            mv_out = self.mv_out_norm(mv) if self.mv_out_norm is not None else mv
+            inv_final = self._mv_grade_invariants_fp32(mv_out)
         return self.out_proj(torch.cat([s_h, inv_final.to(dtype)], dim=-1)) * part_mask.to(dtype).unsqueeze(-1)
 
 
@@ -876,6 +988,7 @@ class Gen7TopoDecayReasoner(nn.Module):
         dropout: float = 0.08,
         gen74_uncollapse_si_slots: bool = False,
         gen741_siclean: bool = False,
+        gen75_lgatr_mv_rmsnorm: bool = False,
     ) -> None:
         super().__init__()
         self.d_fuse = int(d_fuse)
@@ -883,11 +996,17 @@ class Gen7TopoDecayReasoner(nn.Module):
         self.compute_lcag_logits = bool(compute_lcag_logits)
         self.gen74_uncollapse_si_slots = bool(gen74_uncollapse_si_slots)
         self.gen741_siclean = bool(gen741_siclean)
+        self.gen75_lgatr_mv_rmsnorm = bool(gen75_lgatr_mv_rmsnorm)
         self._use_signed_ip_asym = bool(self.gen74_uncollapse_si_slots or self.gen741_siclean)
 
         if gen7_fusion_mode == "flash_lgatr_32":
             self.backbone: nn.Module = Gen7FlashLGATr(
-                d_fuse=d_fuse, c_mv=8, n_layers=n_layers, n_heads=4, dropout=dropout
+                d_fuse=d_fuse,
+                c_mv=8,
+                n_layers=n_layers,
+                n_heads=4,
+                dropout=dropout,
+                mv_rmsnorm=self.gen75_lgatr_mv_rmsnorm,
             )
             self._is_lgatr = True
         else:

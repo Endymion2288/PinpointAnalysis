@@ -175,6 +175,13 @@ class Gen6Config:
     gen741_calib_inbore: bool = False
     gen741_scint3d: bool = False
 
+    # Gen7.5 Orthogonal Physics & Hardware-Universal Flags (all default off -> bit-exact Gen7.4.1/Gen7.3 parity!)
+    gen75_lgatr_mv_rmsnorm: bool = False          # Rung 1A-i: Cl(1,3) MV-RMSNorm + asinh embedding (native MI100 FP16)
+    gen75_clean_taumu_unbiased_proc5: bool = False # Rung 1B: y7 delta-ray rescue (w_tau_sub=1.0) + unbiased NWJ-guarded proc5
+    gen75_cmos_gate_irls_ndive: bool = False      # Rung 2: CMOS dark/hot-col pre-gate + Cauchy-IRLS axis-SV NDIVE-v3
+    gen75_cmos_noise_aug_prob: float = 0.0        # Rung 2 opt-in online dark/hot-col training curriculum (0.0 or 0.25)
+    gen75_cmos_diff_aug_prob: float = 0.0         # v4 P2 opt-in online DiffCMOSSensorAugmentor prob (decoupled from fullpix bridge)
+
     def __post_init__(self) -> None:
         if self.tier not in TIER_PRESETS:
             raise ValueError(f"Unknown tier {self.tier!r}; expected one of {tuple(TIER_PRESETS)}")
@@ -218,6 +225,19 @@ class Gen6Config:
             raise ValueError(
                 "gen741_scint3d is mutually exclusive with gen74_elliptical_anchor."
             )
+        # Gen7.5 mutual-exclusion & range guards
+        if self.gen75_clean_taumu_unbiased_proc5 and (self.gen741_calib_inbore or self.gen74_head10_rnla):
+            raise ValueError(
+                "gen75_clean_taumu_unbiased_proc5 is mutually exclusive with gen741_calib_inbore / gen74_head10_rnla."
+            )
+        if not (0.0 <= float(self.gen75_cmos_noise_aug_prob) <= 1.0):
+            raise ValueError(
+                f"gen75_cmos_noise_aug_prob must be in [0, 1], got {self.gen75_cmos_noise_aug_prob}."
+            )
+        if not (0.0 <= float(self.gen75_cmos_diff_aug_prob) <= 1.0):
+            raise ValueError(
+                f"gen75_cmos_diff_aug_prob must be in [0, 1], got {self.gen75_cmos_diff_aug_prob}."
+            )
 
     @property
     def tier_depths(self) -> tuple[int, int, int, int]:
@@ -255,6 +275,9 @@ class Gen6Config:
             "gen741_siclean",
             "gen741_calib_inbore",
             "gen741_scint3d",
+            "gen75_lgatr_mv_rmsnorm",
+            "gen75_clean_taumu_unbiased_proc5",
+            "gen75_cmos_gate_irls_ndive",
         ):
             if d.get(k_opt) is False:
                 d.pop(k_opt, None)
@@ -271,6 +294,10 @@ class Gen6Config:
                 d.pop(k_str, None)
         if abs(float(d.get("famo_primary_floor", 0.45)) - 0.45) <= 1e-12:
             d.pop("famo_primary_floor", None)
+        if abs(float(d.get("gen75_cmos_noise_aug_prob", 0.0))) <= 1e-12:
+            d.pop("gen75_cmos_noise_aug_prob", None)
+        if abs(float(d.get("gen75_cmos_diff_aug_prob", 0.0))) <= 1e-12:
+            d.pop("gen75_cmos_diff_aug_prob", None)
         payload = json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 

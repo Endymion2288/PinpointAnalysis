@@ -1361,6 +1361,7 @@ class DynamicRNLALoss(nn.Module):
         charm_loss_weight: float = 0.18,
         charm_pos_weight: float = 3.0,
         gen741_calib_inbore: bool = False,
+        gen75_clean_taumu_unbiased_proc5: bool = False,
         w_mu_sub: float = 0.50,
         w_tau_sub: float = 0.15,
     ) -> None:
@@ -1370,8 +1371,14 @@ class DynamicRNLALoss(nn.Module):
         self.charm_loss_weight = float(charm_loss_weight)
         self.charm_pos_weight = float(charm_pos_weight)
         self.gen741_calib_inbore = bool(gen741_calib_inbore)
+        self.gen75_clean_taumu_unbiased_proc5 = bool(gen75_clean_taumu_unbiased_proc5)
         self.w_mu_sub = float(w_mu_sub)
         self.w_tau_sub = float(w_tau_sub)
+        self.register_buffer(
+            "_charm_pos_weight_t",
+            torch.tensor(self.charm_pos_weight, dtype=torch.float32),
+            persistent=False,
+        )
 
     @staticmethod
     def compute_rescued_tau_mu(
@@ -1380,7 +1387,7 @@ class DynamicRNLALoss(nn.Module):
         out: Mapping[str, torch.Tensor],
         obs_batch: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Exact Gen7.4.1 delta-ray tau->mu rescue mask (Catch A: ONLY flips tau_branch 1->0, NEVER tau_had!)."""
+        """Exact delta-ray tau->mu rescue mask (Catch A: ONLY flips tau_branch==0 (y7=3) -> y7=4, NEVER tau_had!)."""
         dev = y4.device
         tau_br = (
             train_meta["tau_branch"].long().to(dev)
@@ -1473,6 +1480,7 @@ class DynamicRNLALoss(nn.Module):
         *,
         sample_weight: torch.Tensor | None = None,
         l2_reg: float = 2e-4,
+        nwj_weight: float = 0.0,
     ) -> torch.Tensor:
         """Gen7.4.1 Unbiased-Focus 5-Background Density-Ratio Loss (fixes Catch D & Stage-1B Jensen bias!).
 
@@ -1527,8 +1535,26 @@ class DynamicRNLALoss(nn.Module):
             l_sig_c = (F.softplus(-lg5_c) * w_sig).sum() / sig_denom
             l_bg_c = (F.softplus(lg5_c) * w_bg).sum() / bg_denom
             total = total + has_both_c * 0.5 * (l_sig_c + l_bg_c)
+            if float(nwj_weight) > 0.0:
+                # Smooth C^2 capped exponential psi_M(z) at M=8.0 (r <= 2,981x): exact NWJ/KLIEP optimum
+                # log(p_tau/p_bg_c), ZERO small-batch Jensen bias, exponentially crushes bg outliers at
+                # lg5 > 8 -> pins E_bg[exp(lg5)] -> 1.00! Constant shift +(M+1) keeps term >= 0 (0 grad shift).
+                _m_cap = 8.0
+                z_bg = lg5_c.clamp(-15.0, 25.0)
+                dz = F.relu(z_bg - _m_cap)
+                psi_bg = torch.where(
+                    z_bg <= _m_cap,
+                    torch.exp(z_bg.clamp_max(_m_cap)),
+                    math.exp(_m_cap) * (1.0 + dz + 0.5 * dz * dz),
+                )
+                z_sig = lg5_c.clamp(-10.0, _m_cap)
+                l_nwj_c = ((psi_bg - 1.0) * is_bg_c).sum() / bg_denom - (z_sig * is_sig).sum() / sig_denom
+                total = total + has_both_c * float(nwj_weight) * (l_nwj_c + (_m_cap + 1.0))
             active_c = active_c + has_both_c
-        return total / active_c.clamp_min(1.0) + float(l2_reg) * (lg5.pow(2)).mean()
+        out_ratio = total / active_c.clamp_min(1.0) + float(l2_reg) * (lg5.pow(2)).mean()
+        if float(nwj_weight) > 0.0:
+            return out_ratio.clamp_min(1e-4)
+        return out_ratio
 
     @staticmethod
     def _menon_7_to_4_ce_zerosync(
@@ -1630,6 +1656,8 @@ class DynamicRNLALoss(nn.Module):
         self,
         out: Mapping[str, torch.Tensor],
         train_meta: Mapping[str, torch.Tensor],
+        *,
+        obs_batch: Mapping[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute exact RN-LA primary loss.
 
@@ -1702,7 +1730,7 @@ class DynamicRNLALoss(nn.Module):
                     if "is_labeled_mc" in train_meta
                     else torch.ones_like(y4, dtype=torch.float32)
                 )
-                rescued_tau_mu = self.compute_rescued_tau_mu(y4, train_meta, out)
+                rescued_tau_mu = self.compute_rescued_tau_mu(y4, train_meta, out, obs_batch)
                 l_ce_base = self._chain_rule_7_to_4_ce_zerosync(
                     logits7,
                     rn_log_u7,
@@ -1745,7 +1773,70 @@ class DynamicRNLALoss(nn.Module):
                     has_f30 = torch.zeros_like(y4, dtype=torch.bool)
                 charm_m = ((has_f30 | (y4 != 2)).float()) * w_lab
                 has_ch = (charm_m.sum() > 0.5).float()
-                pos_w = torch.tensor(self.charm_pos_weight, dtype=torch.float32, device=dev)
+                pos_w = self._charm_pos_weight_t.to(device=dev)
+                l_charm_per = F.binary_cross_entropy_with_logits(
+                    out["charm_logit"].float(), ch, pos_weight=pos_w, reduction="none"
+                )
+                l_charm = has_ch * (l_charm_per * charm_m).sum() / charm_m.sum().clamp_min(1.0)
+
+                total = l_ce + self.ratio_loss_weight * l_ratio + self.charm_loss_weight * l_charm
+                return total, {
+                    "rnla_ce": l_ce.detach(),
+                    "rnla_ratio": l_ratio.detach(),
+                    "rnla_charm": l_charm.detach(),
+                }
+            if self.gen75_clean_taumu_unbiased_proc5:
+                # Gen7.5 Rung 1B (G75-2a): Clean y7 delta-ray tau_mu rescue at FULL w_tau_sub=1.0
+                # (exact algebraic parity with legacy 1.0*CE7 + marginal_4_weight*CE4 -> 0.000 macro-4 shift, 0 l_z)
+                # paired with NWJ-guarded unbiased proc5 denominator (E_bg[exp(lg5)] -> 1.00)!
+                w_lab = (
+                    train_meta["is_labeled_mc"].float().to(dev)
+                    if "is_labeled_mc" in train_meta
+                    else torch.ones_like(y4, dtype=torch.float32)
+                )
+                rescued_tau_mu = self.compute_rescued_tau_mu(y4, train_meta, out, obs_batch)
+                l_ce = self._chain_rule_7_to_4_ce_zerosync(
+                    logits7,
+                    rn_log_u7,
+                    y7,
+                    y4,
+                    sample_weight=w_lab,
+                    rescued_tau_mu=rescued_tau_mu,
+                    w_macro4=1.0 + float(self.marginal_4_weight),
+                    w_mu_sub=1.00,
+                    w_tau_sub=1.00,
+                )
+
+                bg_pid = (
+                    train_meta["bg_proc_id"].long().to(dev)
+                    if "bg_proc_id" in train_meta
+                    else torch.where(y4 == 3, torch.full_like(y4, 4), y4.clamp(0, 3))
+                )
+                pid6 = torch.where(y4 == 2, torch.zeros_like(y4), (bg_pid + 1).clamp(1, 5))
+                l_ratio = self._unbiased_focus_process_ratio_zerosync(
+                    out["proc5_logits"],
+                    pid6,
+                    out["s_tau"].detach(),
+                    rn_log_u7,
+                    sample_weight=w_lab,
+                    l2_reg=2e-4,
+                    nwj_weight=0.005,
+                )
+
+                ch = (
+                    train_meta["charm_flag"].float().to(dev)
+                    if "charm_flag" in train_meta
+                    else torch.zeros_like(y4, dtype=torch.float32)
+                )
+                if "has_front30_obs" in train_meta:
+                    has_f30 = train_meta["has_front30_obs"].bool().to(dev)
+                elif "o_route" in out:
+                    has_f30 = out["o_route"][:, 0].to(dev) > 0.5
+                else:
+                    has_f30 = torch.zeros_like(y4, dtype=torch.bool)
+                charm_m = ((has_f30 | (y4 != 2)).float()) * w_lab
+                has_ch = (charm_m.sum() > 0.5).float()
+                pos_w = self._charm_pos_weight_t.to(device=dev)
                 l_charm_per = F.binary_cross_entropy_with_logits(
                     out["charm_logit"].float(), ch, pos_weight=pos_w, reduction="none"
                 )
@@ -1784,7 +1875,7 @@ class DynamicRNLALoss(nn.Module):
             else:
                 has_f30 = torch.zeros_like(y4, dtype=torch.bool)
             charm_m = (has_f30 | (y4 != 2)).float()
-            pos_w = torch.tensor(self.charm_pos_weight, dtype=torch.float32, device=dev)
+            pos_w = self._charm_pos_weight_t.to(device=dev)
             l_charm_per = F.binary_cross_entropy_with_logits(
                 out["charm_logit"].float(), ch, pos_weight=pos_w, reduction="none"
             )

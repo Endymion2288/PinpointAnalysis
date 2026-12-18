@@ -409,7 +409,7 @@ class TestGen6TrainersProductionPolish(unittest.TestCase):
             self.assertEqual(res2["start_epoch"], 1)
             self.assertEqual(res2["last_completed_epoch"], 2)
             self.assertEqual(res2["steps_executed"], 6)  # 2 previous + 4 new (epoch 0 NOT repeated!)
-            self.assertEqual(res2["ema_updates"], 6)     # 2 restored + 4 new
+            self.assertEqual(res2["ema_updates"], 4)     # ep=0 dropped (start_epoch==ema_start_epoch==1); 4 new
             self.assertEqual(res2["stable_checkpoint"], str(out_dir / "stage1a_stable.pt"))
             ckpt2 = torch.load(latest_p, map_location="cpu", weights_only=False)
             self.assertEqual(ckpt2["epoch"], 2)
